@@ -12,6 +12,8 @@ EMBEDDING_DIMENSIONS = 1024
 
 _OPENCODE_HOSTS = {"opencode.ai", "www.opencode.ai"}
 _OPENCODE_GO_PATH = re.compile(r"/(?:zen|inference)/go(?:/|$)")
+_FREE_TIER_MODEL_SUFFIX = re.compile(r"-free$")
+_FREE_TIER_MODEL_IDS = {"big-pickle"}
 
 
 class Settings(BaseSettings):
@@ -30,6 +32,14 @@ class Settings(BaseSettings):
     llm_max_output_tokens: int = 700
     llm_temperature: float = 0.7
     llm_system_suffix: str = ""
+    llm_disable_thinking: bool = False
+    llm_frequency_penalty: float = 0.0
+
+    moderation_model: str = "glm-5.3-flash"
+    moderation_enabled: bool = False
+    moderation_timeout_seconds: float = 15.0
+    moderation_max_tokens: int = 200
+    moderation_temperature: float = 0.0
 
     retrieval_top_k: int = 4
     recent_message_limit: int = 12
@@ -53,6 +63,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_deploy_safety(self) -> Settings:
         self._reject_opencode_go()
+        self._reject_free_tier_models()
 
         if self.session_cookie_samesite == "none" and not self.cookie_secure:
             raise ValueError(
@@ -91,6 +102,28 @@ class Settings(BaseSettings):
                 "LLM_BASE_URL указывает на OpenCode Go. Подписка Go разрешена "
                 "только для coding-агента, а трафик приложения к ней направлять "
                 "нельзя. Используйте локальную Ollama или другого провайдера "
+                "(см. OPENCODE_GO_POLICY.md)"
+            )
+
+    def _reject_free_tier_models(self) -> None:
+        models = (
+            ("LLM_CHAT_MODEL", self.llm_chat_model),
+            ("LLM_EMBEDDING_MODEL", self.llm_embedding_model),
+            ("MODERATION_MODEL", self.moderation_model),
+        )
+        for variable, model in models:
+            normalized = model.strip().casefold()
+            if not (
+                _FREE_TIER_MODEL_SUFFIX.search(normalized)
+                or normalized in _FREE_TIER_MODEL_IDS
+            ):
+                continue
+            raise ValueError(
+                f"{variable}={model} указывает на модель бесплатного tier. "
+                "Бесплатные чат-модели OpenCode доступны только внутри OpenCode, "
+                "а сторонние клиенты получают HTTP 403 даже с API-ключом. "
+                "Выберите платную модель Console (например, glm-5.3 или "
+                "glm-5.3-flash) либо другого провайдера "
                 "(см. OPENCODE_GO_POLICY.md)"
             )
 

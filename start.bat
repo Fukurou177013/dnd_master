@@ -94,7 +94,15 @@ for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command "(Start-Proces
 if defined FRONTEND_PID >"%FRONTEND_PID_FILE%" echo %FRONTEND_PID%
 :frontend_started
 
-powershell -NoProfile -Command "$ok = $false; for ($i = 0; $i -lt 60 -and -not $ok; $i++) { foreach ($h in @('localhost','127.0.0.1','::1')) { try { $tcp = New-Object Net.Sockets.TcpClient; $tcp.Connect($h, 5173); $tcp.Close(); $ok = $true; break } catch { } }; if (-not $ok) { Start-Sleep -Milliseconds 500 } }; if ($ok) { exit 0 } else { exit 1 }"
+set "WEB_READY="
+for /l %%i in (1,1,45) do (
+    if not defined WEB_READY (
+        curl.exe -s -f -o nul --max-time 1 http://localhost:5173/ >nul 2>&1
+        if not errorlevel 1 set "WEB_READY=1"
+        if not defined WEB_READY ping -n 2 127.0.0.1 >nul 2>&1
+    )
+)
+if not defined WEB_READY echo Внимание: frontend не ответил, смотрите окно frontend
 if not defined NO_BROWSER start "" http://localhost:5173
 
 echo.

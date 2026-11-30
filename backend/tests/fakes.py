@@ -3,6 +3,7 @@ from app.services.llm import ChatMessage
 
 SUMMARY_SYSTEM_MARKER = "Верни только JSON"
 INTRO_SYSTEM_MARKER = "Начни кампанию"
+DEFAULT_MODERATION_JSON = '{"blocked": false, "reason": null}'
 
 DEFAULT_SUMMARY_JSON = (
     '{"facts": ["Герой вошёл в подземелье"], '
@@ -62,8 +63,9 @@ class FakeChatProvider:
         *,
         temperature: float,
         max_tokens: int,
+        timeout: float | None = None,
     ) -> str:
-        del temperature
+        del temperature, timeout
         self.calls.append(list(messages))
         self.max_tokens.append(max_tokens)
         system = messages[0].content
@@ -82,6 +84,42 @@ class FakeChatProvider:
         if is_intro:
             return self.intro_response
         return self.answer
+
+
+class FakeModerationProvider:
+    def __init__(self) -> None:
+        self.calls: list[list[ChatMessage]] = []
+        self.timeouts: list[float | None] = []
+        self.block_next = False
+        self.fail_next: Exception | None = None
+        self.block_on_calls: set[int] = set()
+        self.fail_on_calls: dict[int, Exception] = {}
+        self.response: str | None = None
+
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float,
+        max_tokens: int,
+        timeout: float | None = None,
+    ) -> str:
+        del temperature, max_tokens
+        self.calls.append(list(messages))
+        self.timeouts.append(timeout)
+        call_index = len(self.calls)
+        if call_index in self.fail_on_calls:
+            raise self.fail_on_calls[call_index]
+        if self.fail_next is not None:
+            error = self.fail_next
+            self.fail_next = None
+            raise error
+        if call_index in self.block_on_calls or self.block_next:
+            self.block_next = False
+            return '{"blocked": true, "reason": "test_block"}'
+        if self.response is not None:
+            return self.response
+        return DEFAULT_MODERATION_JSON
 
 
 class FakeEmbeddingProvider:

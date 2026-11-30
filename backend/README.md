@@ -63,22 +63,46 @@ SESSION_TTL_DAYS=30
 SESSION_COOKIE_SAMESITE=lax
 CORS_ORIGINS=
 
-LLM_BASE_URL=http://localhost:11434/v1
-LLM_API_KEY=ollama
-LLM_CHAT_MODEL=qwen3:14b
-LLM_EMBEDDING_MODEL=qwen3-embedding-cpu
+LLM_BASE_URL=https://opencode.ai/inference/openai/v1
+LLM_API_KEY=CHANGE_ME_CONSOLE_KEY
+LLM_CHAT_MODEL=glm-5.3
+LLM_EMBEDDING_MODEL=qwen3-embedding-8b
 LLM_EMBEDDING_DIMENSIONS=1024
-LLM_TIMEOUT_SECONDS=120
-LLM_SYSTEM_SUFFIX=/no_think
+LLM_TIMEOUT_SECONDS=90
+LLM_TEMPERATURE=0.55
+LLM_DISABLE_THINKING=true
+LLM_FREQUENCY_PENALTY=0.4
+LLM_SYSTEM_SUFFIX=
+
+MODERATION_MODEL=glm-5.3-flash
+MODERATION_ENABLED=true
+MODERATION_MAX_TOKENS=600
 ```
+
+Активный провайдер — OpenCode Console pay-as-you-go (это **не** подписка Go; Go-эндпоинты
+запрещены и блокируются при старте). Ключ Console (`oc_sk_...`) храните только в
+gitignored `.env`. Бесплатные чат-модели (`*-free`, `big-pickle`) отдают HTTP 403
+сторонним клиентам, поэтому для backend они не подходят.
+
+`glm-5.3` и `glm-5.3-flash` — reasoning-модели: `max_tokens` расходуется и на скрытые
+`reasoning_tokens`. Без `LLM_DISABLE_THINKING=true` ответ мастера приходит пустым
+(`finish_reason=length`), а модератор не успевает вернуть JSON и молча уходит в fail-open.
+При включённом флаге в `/chat/completions` передаётся `{"thinking": {"type": "disabled"}}`;
+для локальной Ollama оставьте `LLM_DISABLE_THINKING=false`.
+
+При стохастическом срыве декодирования (петля повторов, обрыв на лимите токенов)
+провайдер не сохраняет мусор: он один раз повторяет запрос с чуть большей температурой,
+а при повторном сбое возвращает retryable `503`. `LLM_FREQUENCY_PENALTY` дополнительно
+снижает вероятность петель.
 
 `.env` уже в `.gitignore`. Не коммитьте ключи. Клиент фронтенда ключ не видит: все вызовы провайдера идут с backend.
 
-Важно: размерность embeddings в настройках должна совпадать с колонкой `srd_chunks.embedding` (`vector(1024)`) — иначе приложение не запустится, проверка выполняется при старте. Если меняете модель на другую размерность, обновите `EMBEDDING_DIMENSIONS` в `app/core/config.py`, создайте миграцию и заново импортируйте корпус.
+Важно: размерность embeddings в настройках должна совпадать с колонкой `srd_chunks.embedding` (`vector(1024)`) — иначе приложение не запустится, проверка выполняется при старте. После смены embedding-модели (например, `qwen3-embedding-cpu` → `qwen3-embedding-8b`) обязательно пересчитайте корпус с флагом `--reembed`: обычный импорт идемпотентен и пропускает уже сохранённые фрагменты, оставляя старые векторы.
 
-### Локальный режим без облачного LLM (Ollama)
+### Локальный режим без облачного LLM (Ollama, опционально)
 
-Проект по умолчанию рассчитан на локальные модели:
+Ниже — legacy/fallback-путь без платы за API. Проект по умолчанию (в коде) по-прежнему
+безопасно стартует с локальными defaults, но активный `backend/.env` указывает на Console.
 
 ```powershell
 ollama pull qwen3:14b
@@ -95,10 +119,11 @@ ollama create qwen3-embedding-cpu -f Modelfile.embedding
 - `qwen3:14b` отвечает в чате. `LLM_SYSTEM_SUFFIX=/no_think` отключает режим рассуждений Qwen3: ответ приходит примерно за 20 секунд вместо 70 и не упирается в `LLM_MAX_OUTPUT_TOKENS`. Для облачных моделей оставляйте суффикс пустым.
 - `qwen3-embedding:0.6b` — многоязычная embedding-модель на 1024 измерения: русский запрос находит английские разделы SRD. Вариант с `PARAMETER num_gpu 0` даёт те же векторы, но не занимает VRAM, поэтому модели не выгружают друг друга и ход остаётся быстрым.
 
-Чтобы перейти на облачного провайдера, укажите его `LLM_BASE_URL`, `LLM_API_KEY` и модель, затем поменяйте `EMBEDDING_DIMENSIONS` в `app/core/config.py` (например, 1536 для `text-embedding-3-small`), создайте миграцию под новую размерность и импортируйте корпус заново.
+Для другого облачного провайдера укажите его `LLM_BASE_URL`, `LLM_API_KEY` и модель, затем поменяйте `EMBEDDING_DIMENSIONS` в `app/core/config.py` (например, 1536 для `text-embedding-3-small`), создайте миграцию под новую размерность и импортируйте корпус заново.
 
 Особенности локального режима:
 
+- Выставите `MODERATION_ENABLED=false` и `LLM_DISABLE_THINKING=false`: у Ollama нет модели `glm-5.3-flash`, иначе каждый ход будет делать две неудачные попытки LLM-модерации. Regex-слой продолжит работать.
 - На Windows backend запускается с `--loop app.core.loop:selector_loop_factory`: psycopg не работает с ProactorEventLoop, который uvicorn использует по умолчанию.
 - Если включён квантованный KV-кэш (`OLLAMA_KV_CACHE_TYPE=q8_0`), Ollama нужно запускать с `OLLAMA_FLASH_ATTENTION=1`. Для RTX 3060 12 ГБ модель qwen3:14b целиком помещается в VRAM при `OLLAMA_CONTEXT_LENGTH=12288`.
 
@@ -129,7 +154,19 @@ uv run python -m app.scripts.import_srd data/srd/srd-5.2.1.md `
   --license "CC BY 4.0"
 ```
 
-Импорт идемпотентен: ключ фрагмента — SHA-256 от источника, раздела и текста. Повторный запуск пропускает уже сохранённые фрагменты. Атрибуция (`source`, `section`, `license`, `source_url`) хранится в БД и возвращается в ответах чата.
+Импорт идемпотентен: ключ фрагмента — SHA-256 от источника, раздела и текста. Повторный запуск пропускает уже сохранённые фрагменты. После смены embedding-модели добавьте флаг `--reembed`, чтобы пересчитать векторы существующих фрагментов:
+
+```powershell
+uv run python -m app.scripts.import_srd data/srd/srd-5.2.1.md --reembed
+```
+
+Провайдер может ответить HTTP 429 (лимит запросов или токенов). Импорт сам ждёт и
+повторяет до 8 раз, учитывая `Retry-After`; если лимит жёсткий, уменьшите
+`--batch-size 8`. Прерванный `--reembed` безопасно перезапустить: он пересчитает
+все фрагменты заново, потому что частично обновлённые векторы уже неотличимы от
+остальных. При большом корпусе импорт может идти 20–30 минут из-за пауз на лимитах.
+
+Атрибуция (`source`, `section`, `license`, `source_url`) хранится в БД и возвращается в ответах чата.
 
 ## Шаг 5. Запустить backend
 
@@ -250,6 +287,12 @@ npm run build
 | `LLM_EMBEDDING_DIMENSIONS` | Размерность вектора. Должна равняться `EMBEDDING_DIMENSIONS` (1024) из `app/core/config.py`, иначе приложение не запустится |
 | `LLM_TIMEOUT_SECONDS` | Тайм-аут запросов к провайдеру |
 | `LLM_MAX_OUTPUT_TOKENS` | Ограничение длины ответа |
+| `LLM_DISABLE_THINKING` | `true` отключает внутренние рассуждения GLM (`thinking: disabled`), иначе `max_tokens` уходит на `reasoning_tokens` |
+| `LLM_FREQUENCY_PENALTY` | Штраф за повторы; 0 отключает параметр (для локальной Ollama) |
+| `MODERATION_MODEL` | Модель-модератор ввода/вывода (Console `glm-5.3-flash`) |
+| `MODERATION_ENABLED` | `false` отключает LLM-модерацию, оставляя regex-слой |
+| `MODERATION_MAX_TOKENS` | Лимит ответа модератора; с рассуждениями нужен запас (~600) |
+| `MODERATION_TIMEOUT_SECONDS` | Тайм-аут модератора; при сбое срабатывает fail-open |
 | `RETRIEVAL_TOP_K` | Сколько фрагментов SRD передавать в prompt |
 | `RECENT_MESSAGE_LIMIT` | Сколько последних сообщений входит в prompt |
 | `CHAT_RATE_LIMIT_PER_MINUTE` | Лимит сообщений на пользователя в минуту |

@@ -25,7 +25,6 @@ from app.services.campaigns import (
     list_messages,
 )
 from app.services.characters import get_character
-from app.services.content_policy import check_content
 from app.services.dice import RollGenerator, get_roll_generator
 from app.services.game_master import generate_intro_scene, run_turn
 from app.services.llm import (
@@ -35,7 +34,9 @@ from app.services.llm import (
     ProviderUnavailableError,
     get_chat_provider,
     get_embedding_provider,
+    get_moderation_provider,
 )
+from app.services.moderation import moderate_content
 from app.services.rate_limit import allow_request
 
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
@@ -43,6 +44,7 @@ router = APIRouter(prefix="/campaigns", tags=["campaigns"])
 CurrentUser = Annotated[User, Depends(get_current_user)]
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 Chat = Annotated[ChatProvider, Depends(get_chat_provider)]
+Moderation = Annotated[ChatProvider, Depends(get_moderation_provider)]
 Embeddings = Annotated[EmbeddingProvider, Depends(get_embedding_provider)]
 Rolls = Annotated[RollGenerator, Depends(get_roll_generator)]
 
@@ -65,6 +67,7 @@ async def create_my_campaign(
     current_user: CurrentUser,
     db: DbSession,
     chat: Chat,
+    moderation: Moderation,
 ) -> object:
     if not allow_request(current_user.id, settings.chat_rate_limit_per_minute):
         raise HTTPException(
@@ -80,7 +83,9 @@ async def create_my_campaign(
         )
     await db.commit()
 
-    if payload.premise and not check_content(payload.premise).allowed:
+    if payload.premise and (
+        await moderate_content(payload.premise, moderation)
+    ).blocked:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
@@ -94,6 +99,7 @@ async def create_my_campaign(
             character=character,
             premise=payload.premise,
             chat=chat,
+            moderation=moderation,
         )
         return await create_campaign(
             db,
@@ -177,6 +183,7 @@ async def send_campaign_message(
     db: DbSession,
     background_tasks: BackgroundTasks,
     chat: Chat,
+    moderation: Moderation,
     embeddings: Embeddings,
     roll_generator: Rolls,
 ) -> CampaignExchange:
@@ -207,6 +214,7 @@ async def send_campaign_message(
             character=character,
             payload=payload,
             chat=chat,
+            moderation=moderation,
             embeddings=embeddings,
             roll_generator=roll_generator,
         )
