@@ -27,6 +27,7 @@ from app.services.campaigns import (
 )
 from app.services.content_policy import SAFE_REDIRECT, check_content
 from app.services.dice import RollGenerator, resolve_check
+from app.services.json_response import extract_json_object
 from app.services.llm import (
     ChatMessage,
     ChatProvider,
@@ -34,14 +35,15 @@ from app.services.llm import (
     ProviderError,
     ProviderUnavailableError,
 )
+from app.services.moderation import moderate_content
 from app.services.retrieval import retrieve_srd_chunks, source_payload
 
 logger = logging.getLogger(__name__)
 
 CAMPAIGN_LOCK_SEED = 20261116
 INTRO_MIN_LENGTH = 80
-INTRO_MAX_OUTPUT_TOKENS = 1200
-TURN_MAX_OUTPUT_TOKENS = 1200
+INTRO_MAX_OUTPUT_TOKENS = 800
+TURN_MAX_OUTPUT_TOKENS = 800
 
 CONTENT_POLICY_PROMPT = """Допустимы мрачное взрослое фэнтези, уместная грубая лексика,
 повествовательное насилие и конфликты между вымышленными группами.
@@ -222,6 +224,7 @@ async def generate_intro_scene(
     character: Any,
     premise: str | None,
     chat: ChatProvider,
+    moderation: ChatProvider,
 ) -> str:
     system = (
         "Ты — ведущий D&D 5e. Начни кампанию персональной вступительной сценой.\n"
@@ -254,30 +257,11 @@ async def generate_intro_scene(
         raise ProviderUnavailableError(
             "Мастер не смог начать кампанию: вступительная сцена слишком короткая"
         )
-    if not check_content(scene).allowed:
+    if (await moderate_content(scene, moderation)).blocked:
         raise ProviderUnavailableError(
             "Мастер не смог начать кампанию: сцена не прошла проверку контента"
         )
     return scene
-
-
-def _extract_json(raw: str) -> dict[str, Any]:
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        raise ValueError("В ответе нет JSON")
-    parsed = json.loads(text[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise TypeError("JSON не является объектом")
-    return parsed
 
 
 async def _summarize(
@@ -304,7 +288,7 @@ async def _summarize(
         temperature=0.2,
         max_tokens=1500,
     )
-    parsed = _extract_json(raw)
+    parsed = extract_json_object(raw)
     return CampaignSummary.model_validate(parsed).model_dump()
 
 
@@ -329,6 +313,7 @@ async def _ensure_user_message(
     character: Any,
     payload: CampaignMessageCreate,
     roll_generator: RollGenerator,
+    incoming_blocked: bool,
 ) -> tuple[CampaignMessage, dict[str, Any] | None, CampaignExchange | None]:
     await _lock_campaign(db, campaign.id)
     try:
@@ -358,7 +343,7 @@ async def _ensure_user_message(
             return user_message, roll, None
 
         intent = detect_search_intent(payload.content)
-        blocked = not check_content(payload.content).allowed
+        blocked = incoming_blocked or not check_content(payload.content).allowed
         roll = None
         if not blocked and intent.kind == "check":
             assert intent.ability is not None
@@ -468,15 +453,42 @@ async def run_turn(
     character: Any,
     payload: CampaignMessageCreate,
     chat: ChatProvider,
+    moderation: ChatProvider,
     embeddings: EmbeddingProvider,
     roll_generator: RollGenerator,
 ) -> CampaignExchange:
+    incoming_blocked: bool | None = None
+    if payload.client_message_id:
+        existing_user = await get_message_by_client_id(
+            db, campaign.id, payload.client_message_id
+        )
+        if existing_user is not None:
+            existing_assistant = await get_assistant_reply(
+                db, campaign.id, existing_user.id
+            )
+            if existing_assistant is not None:
+                await db.commit()
+                return CampaignExchange(
+                    user_message=_to_public(existing_user),
+                    assistant_message=_to_public(existing_assistant),
+                    memory_update_scheduled=False,
+                )
+            incoming_blocked = bool(
+                existing_user.message_metadata.get("policy_blocked")
+            )
+    await db.commit()
+    if incoming_blocked is None:
+        incoming_blocked = (
+            await moderate_content(payload.content, moderation)
+        ).blocked
+
     user_message, roll, replay = await _ensure_user_message(
         db,
         campaign=campaign,
         character=character,
         payload=payload,
         roll_generator=roll_generator,
+        incoming_blocked=incoming_blocked,
     )
     if replay is not None:
         return replay
@@ -533,8 +545,8 @@ async def run_turn(
         temperature=settings.llm_temperature,
         max_tokens=max(settings.llm_max_output_tokens, TURN_MAX_OUTPUT_TOKENS),
     )
-    if not check_content(answer).allowed:
-        logger.warning("Ответ мастера отклонён политикой контента")
+    if (await moderate_content(answer, moderation)).blocked:
+        logger.warning("Ответ мастера отклонён модерацией контента")
         answer = SAFE_REDIRECT
 
     assistant_message = await _ensure_assistant_message(

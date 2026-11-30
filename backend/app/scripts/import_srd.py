@@ -12,10 +12,14 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.session import SessionLocal
 from app.models import SrdChunk
 from app.services.llm import (
+    EmbeddingProvider,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
     create_http_client,
     get_embedding_provider,
     set_http_client,
@@ -190,51 +194,91 @@ def _embedding_text(chunk: ParsedChunk) -> str:
     return f"{chunk.section}\n{chunk.title}\n\n{chunk.content}"
 
 
+async def _embed_batch(
+    embedder: EmbeddingProvider,
+    texts: list[str],
+    *,
+    attempts: int = 8,
+) -> list[list[float]]:
+    delay = 5.0
+    for attempt in range(1, attempts + 1):
+        try:
+            return await embedder.embed(texts)
+        except (ProviderRateLimitError, ProviderTimeoutError) as exc:
+            if attempt == attempts:
+                raise
+            retry_after = (
+                exc.retry_after if isinstance(exc, ProviderRateLimitError) else None
+            )
+            wait = retry_after if retry_after is not None else delay
+            print(
+                f"{exc} — жду {wait:.0f} c и повторяю "
+                f"({attempt}/{attempts})",
+                flush=True,
+            )
+            await asyncio.sleep(wait)
+            delay = min(delay * 2, 60.0)
+    raise ProviderTimeoutError("Не удалось получить embeddings после повторов")
+
+
 async def import_corpus(
     chunks: list[ParsedChunk],
     *,
     batch_size: int = EMBED_BATCH_SIZE,
+    reembed: bool = False,
+    embeddings: EmbeddingProvider | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> tuple[int, int]:
     created = 0
-    skipped = 0
-    embeddings = get_embedding_provider()
+    updated = 0
+    embedder = embeddings or get_embedding_provider()
+    factory = session_factory or SessionLocal
 
-    async with SessionLocal() as db:
+    async with factory() as db:
         keys = [chunk.chunk_key for chunk in chunks]
-        existing: set[str] = set()
+        existing_rows: dict[str, SrdChunk] = {}
         for start in range(0, len(keys), 500):
-            result = await db.scalars(
-                select(SrdChunk.chunk_key).where(
+            rows = await db.scalars(
+                select(SrdChunk).where(
                     SrdChunk.chunk_key.in_(keys[start : start + 500])
                 )
             )
-            existing.update(result)
+            existing_rows.update({row.chunk_key: row for row in rows})
 
-        pending = [chunk for chunk in chunks if chunk.chunk_key not in existing]
-        skipped = len(chunks) - len(pending)
+        targets = (
+            list(chunks)
+            if reembed
+            else [chunk for chunk in chunks if chunk.chunk_key not in existing_rows]
+        )
 
-        for batch in _batches(pending, batch_size):
-            vectors = await embeddings.embed(
-                [_embedding_text(chunk) for chunk in batch]
+        for batch in _batches(targets, batch_size):
+            vectors = await _embed_batch(
+                embedder,
+                [_embedding_text(chunk) for chunk in batch],
             )
             for chunk, vector in zip(batch, vectors, strict=True):
-                db.add(
-                    SrdChunk(
-                        chunk_key=chunk.chunk_key,
-                        source=chunk.source,
-                        section=chunk.section,
-                        title=chunk.title,
-                        content=chunk.content,
-                        embedding=vector,
-                        license=chunk.license,
-                        chunk_metadata=chunk.metadata,
+                existing = existing_rows.get(chunk.chunk_key)
+                if existing is not None:
+                    existing.embedding = vector
+                    updated += 1
+                else:
+                    db.add(
+                        SrdChunk(
+                            chunk_key=chunk.chunk_key,
+                            source=chunk.source,
+                            section=chunk.section,
+                            title=chunk.title,
+                            content=chunk.content,
+                            embedding=vector,
+                            license=chunk.license,
+                            chunk_metadata=chunk.metadata,
+                        )
                     )
-                )
+                    created += 1
             await db.commit()
-            created += len(batch)
-            print(f"Импортировано: {created}, пропущено: {skipped}")
+            print(f"Импортировано: {created}, пересчитано: {updated}")
 
-    return created, skipped
+    return created, updated
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -251,7 +295,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default="https://www.dndbeyond.com/srd",
         help="Публичный URL источника",
     )
-    parser.add_argument("--batch-size", type=int, default=EMBED_BATCH_SIZE)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=EMBED_BATCH_SIZE,
+        help=(
+            "Сколько фрагментов отправлять в одном запросе embeddings. "
+            "При HTTP 429 уменьшите до 8-16"
+        ),
+    )
+    parser.add_argument(
+        "--reembed",
+        action="store_true",
+        help=(
+            "Пересчитать embeddings у уже импортированных фрагментов. "
+            "Обязательно после смены embedding-модели: старые векторы "
+            "несовместимы с новыми запросами"
+        ),
+    )
     return parser
 
 
@@ -271,11 +332,15 @@ async def _main() -> None:
     client = create_http_client()
     set_http_client(client)
     try:
-        created, skipped = await import_corpus(chunks, batch_size=args.batch_size)
+        created, updated = await import_corpus(
+            chunks,
+            batch_size=args.batch_size,
+            reembed=args.reembed,
+        )
     finally:
         set_http_client(None)
         await client.aclose()
-    print(f"Готово. Создано: {created}, уже существовало: {skipped}")
+    print(f"Готово. Создано: {created}, пересчитано: {updated}")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ BASE_SETTINGS = {
 
 
 def build_settings(**overrides: object) -> Settings:
-    return Settings(**{**BASE_SETTINGS, **overrides})
+    return Settings(_env_file=None, **{**BASE_SETTINGS, **overrides})
 
 
 def test_samesite_none_requires_secure_cookie() -> None:
@@ -102,3 +102,34 @@ def test_opencode_pay_as_you_go_endpoint_is_allowed() -> None:
 def test_local_ollama_endpoint_is_allowed() -> None:
     settings = build_settings(llm_base_url="http://localhost:11434/v1")
     assert settings.llm_base_url == "http://localhost:11434/v1"
+
+
+def test_moderation_defaults() -> None:
+    settings = build_settings()
+    assert settings.moderation_model == "glm-5.3-flash"
+    assert settings.moderation_enabled is False
+    assert settings.moderation_timeout_seconds == 15.0
+    assert settings.moderation_max_tokens == 200
+    assert settings.moderation_temperature == 0.0
+    assert settings.llm_disable_thinking is False
+    assert settings.llm_frequency_penalty == 0.0
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["llm_chat_model", "moderation_model", "llm_embedding_model"],
+)
+@pytest.mark.parametrize("model", ["some-model-free", "big-pickle"])
+def test_free_tier_model_id_is_rejected(variable: str, model: str) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        build_settings(**{variable: model})
+    assert "HTTP 403" in str(excinfo.value)
+
+
+def test_paid_console_model_ids_are_allowed() -> None:
+    settings = build_settings(
+        llm_chat_model="glm-5.3",
+        moderation_model="glm-5.3-flash",
+        llm_embedding_model="qwen3-embedding-8b",
+    )
+    assert settings.moderation_model == "glm-5.3-flash"

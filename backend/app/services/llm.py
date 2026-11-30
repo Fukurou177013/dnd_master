@@ -43,6 +43,43 @@ class ProviderTimeoutError(ProviderError):
     pass
 
 
+class ProviderRateLimitError(ProviderUnavailableError):
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    raw = response.headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        return None
+
+
+def _error_details(response: httpx.Response) -> str:
+    body = response.text.strip()
+    if not body:
+        return ""
+    return f": {body[:300]}"
+
+
+def _is_degenerate(content: str, finish_reason: str | None) -> bool:
+    if finish_reason == "length":
+        return True
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if not lines:
+        return False
+    counts: dict[str, int] = {}
+    for line in lines:
+        counts[line] = counts.get(line, 0) + 1
+    if max(counts.values()) >= 4:
+        return True
+    return sum(1 for line in lines if len(line) <= 5) >= 12
+
+
 @dataclass(frozen=True)
 class ChatMessage:
     role: str
@@ -56,6 +93,7 @@ class ChatProvider(Protocol):
         *,
         temperature: float,
         max_tokens: int,
+        timeout: float | None = None,
     ) -> str: ...
 
 
@@ -64,72 +102,116 @@ class EmbeddingProvider(Protocol):
 
 
 class OpenAIChatProvider:
+    def __init__(self, model: str | None = None) -> None:
+        self._model = model
+
     async def complete(
         self,
         messages: list[ChatMessage],
         *,
         temperature: float,
         max_tokens: int,
+        timeout: float | None = None,
     ) -> str:
         if not settings.llm_api_key:
             raise ProviderUnavailableError("LLM-провайдер не настроен")
 
-        payload = {
-            "model": settings.llm_chat_model,
-            "messages": [
-                {"role": message.role, "content": message.content}
-                for message in messages
-            ],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
+        request_kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            request_kwargs["timeout"] = timeout
 
-        try:
-            response = await get_http_client().post(
-                "/chat/completions", json=payload
+        attempts = 2
+        for attempt in range(attempts):
+            payload: dict[str, Any] = {
+                "model": self._model or settings.llm_chat_model,
+                "messages": [
+                    {"role": message.role, "content": message.content}
+                    for message in messages
+                ],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if settings.llm_disable_thinking:
+                payload["thinking"] = {"type": "disabled"}
+            if settings.llm_frequency_penalty:
+                payload["frequency_penalty"] = settings.llm_frequency_penalty
+            if attempt:
+                payload["temperature"] = min(temperature + 0.2, 1.0)
+
+            try:
+                response = await get_http_client().post(
+                    "/chat/completions", json=payload, **request_kwargs
+                )
+            except httpx.TimeoutException as exc:
+                raise ProviderTimeoutError("Превышено время ожидания LLM") from exc
+            except httpx.HTTPError as exc:
+                raise ProviderUnavailableError("LLM-провайдер недоступен") from exc
+
+            if response.status_code == 429:
+                raise ProviderRateLimitError(
+                    "LLM-провайдер ограничил частоту запросов (429)"
+                    + _error_details(response),
+                    retry_after=_retry_after(response),
+                )
+            if response.status_code >= 400:
+                raise ProviderUnavailableError(
+                    f"LLM-провайдер вернул ошибку {response.status_code}"
+                    + _error_details(response)
+                )
+
+            try:
+                payload_data = response.json()
+                choice = payload_data["choices"][0]
+                content = choice["message"]["content"]
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                raise ProviderUnavailableError(
+                    "LLM-провайдер вернул неожиданный ответ"
+                ) from exc
+
+            if not isinstance(content, str) or not content.strip():
+                raise ProviderUnavailableError("LLM-провайдер вернул пустой ответ")
+
+            finish_reason = choice.get("finish_reason")
+            usage = payload_data.get("usage")
+            completion_tokens = (
+                usage.get("completion_tokens") if isinstance(usage, dict) else None
             )
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError("Превышено время ожидания LLM") from exc
-        except httpx.HTTPError as exc:
-            raise ProviderUnavailableError("LLM-провайдер недоступен") from exc
-
-        if response.status_code >= 400:
-            raise ProviderUnavailableError(
-                f"LLM-провайдер вернул ошибку {response.status_code}"
+            details = (
+                usage.get("completion_tokens_details")
+                if isinstance(usage, dict)
+                else None
             )
-
-        try:
-            payload_data = response.json()
-            choice = payload_data["choices"][0]
-            content = choice["message"]["content"]
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise ProviderUnavailableError(
-                "LLM-провайдер вернул неожиданный ответ"
-            ) from exc
-
-        if not isinstance(content, str) or not content.strip():
-            raise ProviderUnavailableError("LLM-провайдер вернул пустой ответ")
-
-        finish_reason = choice.get("finish_reason")
-        usage = payload_data.get("usage")
-        completion_tokens = (
-            usage.get("completion_tokens") if isinstance(usage, dict) else None
-        )
-        logger.info(
-            "LLM completion metadata: finish_reason=%s completion_tokens=%s "
-            "content_chars=%d",
-            finish_reason,
-            completion_tokens,
-            len(content),
-        )
-        if finish_reason == "length":
-            logger.warning(
-                "LLM completion reached token limit: completion_tokens=%s "
-                "content_chars=%d",
+            reasoning_tokens = (
+                details.get("reasoning_tokens")
+                if isinstance(details, dict)
+                else None
+            )
+            logger.info(
+                "LLM completion metadata: finish_reason=%s completion_tokens=%s "
+                "reasoning_tokens=%s content_chars=%d attempt=%d",
+                finish_reason,
                 completion_tokens,
+                reasoning_tokens,
                 len(content),
+                attempt + 1,
             )
-        return content.strip()
+            if not _is_degenerate(content, finish_reason):
+                return content.strip()
+
+            logger.warning(
+                "LLM-провайдер вернул вырожденный ответ: finish_reason=%s "
+                "content_chars=%d attempt=%d/%d",
+                finish_reason,
+                len(content),
+                attempt + 1,
+                attempts,
+            )
+            if attempt + 1 == attempts:
+                raise ProviderUnavailableError(
+                    "Мастер дал сбойный ответ, попробуйте ещё раз"
+                )
+
+        raise ProviderUnavailableError("Мастер дал сбойный ответ, попробуйте ещё раз")
 
 
 class OpenAIEmbeddingProvider:
@@ -152,9 +234,16 @@ class OpenAIEmbeddingProvider:
         except httpx.HTTPError as exc:
             raise ProviderUnavailableError("Embedding-провайдер недоступен") from exc
 
+        if response.status_code == 429:
+            raise ProviderRateLimitError(
+                "Embedding-провайдер ограничил частоту запросов (429)"
+                + _error_details(response),
+                retry_after=_retry_after(response),
+            )
         if response.status_code >= 400:
             raise ProviderUnavailableError(
                 f"Embedding-провайдер вернул ошибку {response.status_code}"
+                + _error_details(response)
             )
 
         try:
@@ -179,11 +268,16 @@ class OpenAIEmbeddingProvider:
 
 
 _chat_provider = OpenAIChatProvider()
+_moderation_provider = OpenAIChatProvider(model=settings.moderation_model)
 _embedding_provider = OpenAIEmbeddingProvider()
 
 
 def get_chat_provider() -> ChatProvider:
     return _chat_provider
+
+
+def get_moderation_provider() -> ChatProvider:
+    return _moderation_provider
 
 
 def get_embedding_provider() -> EmbeddingProvider:

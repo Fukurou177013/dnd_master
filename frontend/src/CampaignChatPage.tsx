@@ -53,6 +53,8 @@ export function CampaignChatPage() {
   const [sendError, setSendError] = useState<string | null>(null);
   const [lastAttempt, setLastAttempt] = useState<MessageRequest | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const pollTokenRef = useRef(0);
 
   const load = useCallback(async () => {
     if (!campaignId) {
@@ -83,7 +85,11 @@ export function CampaignChatPage() {
   }, [campaignId]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void load();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [load]);
 
   useEffect(() => {
@@ -91,6 +97,30 @@ export function CampaignChatPage() {
   }, [messages.length]);
 
   const maxMessageLength = options?.limits.max_message_length;
+
+  async function refreshSummary(previous: string) {
+    const token = ++pollTokenRef.current;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await new Promise<void>((resolve) =>
+        window.setTimeout(() => resolve(), 2500),
+      );
+      if (!mountedRef.current || pollTokenRef.current !== token) {
+        return;
+      }
+      try {
+        const fresh = await api.campaign(campaignId);
+        if (!mountedRef.current || pollTokenRef.current !== token) {
+          return;
+        }
+        setCampaign(fresh);
+        if (JSON.stringify(fresh.summary) !== previous) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+  }
 
   async function send(request: MessageRequest) {
     setSending(true);
@@ -103,9 +133,13 @@ export function CampaignChatPage() {
           exchange.assistant_message,
         ]),
       );
-      setCampaign(await api.campaign(campaignId));
+      const current = await api.campaign(campaignId);
+      setCampaign(current);
       setContent("");
       setLastAttempt(null);
+      if (exchange.memory_update_scheduled) {
+        void refreshSummary(JSON.stringify(current.summary));
+      }
     } catch (sendFailure) {
       const retryable =
         !(sendFailure instanceof ApiError) || sendFailure.status >= 500;

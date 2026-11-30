@@ -8,6 +8,7 @@ from psycopg import sql
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.config import settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -21,9 +22,18 @@ from app.models import (  # noqa: F401
     UserSession,
 )
 from app.services.dice import get_roll_generator
-from app.services.llm import get_chat_provider, get_embedding_provider
+from app.services.llm import (
+    get_chat_provider,
+    get_embedding_provider,
+    get_moderation_provider,
+)
 from app.services.rate_limit import reset_rate_limits
-from tests.fakes import FakeChatProvider, FakeEmbeddingProvider, FixedRollGenerator
+from tests.fakes import (
+    FakeChatProvider,
+    FakeEmbeddingProvider,
+    FakeModerationProvider,
+    FixedRollGenerator,
+)
 
 
 def pytest_asyncio_loop_factories(
@@ -103,6 +113,12 @@ def fake_embeddings() -> FakeEmbeddingProvider:
 
 
 @pytest.fixture
+def fake_moderation(monkeypatch: pytest.MonkeyPatch) -> FakeModerationProvider:
+    monkeypatch.setattr(settings, "moderation_enabled", True)
+    return FakeModerationProvider()
+
+
+@pytest.fixture
 def roll_generator() -> FixedRollGenerator:
     return FixedRollGenerator()
 
@@ -112,6 +128,7 @@ async def client(
     db_session,
     fake_chat: FakeChatProvider,
     fake_embeddings: FakeEmbeddingProvider,
+    fake_moderation: FakeModerationProvider,
     roll_generator: FixedRollGenerator,
 ):
     async def override_get_db():
@@ -120,6 +137,7 @@ async def client(
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_chat_provider] = lambda: fake_chat
     app.dependency_overrides[get_embedding_provider] = lambda: fake_embeddings
+    app.dependency_overrides[get_moderation_provider] = lambda: fake_moderation
     app.dependency_overrides[get_roll_generator] = lambda: roll_generator
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

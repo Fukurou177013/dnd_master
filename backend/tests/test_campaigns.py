@@ -15,7 +15,7 @@ from app.services.game_master import (
     _ensure_assistant_message,
 )
 from app.services.llm import ProviderTimeoutError, ProviderUnavailableError
-from tests.fakes import FakeChatProvider, FixedRollGenerator
+from tests.fakes import FakeChatProvider, FakeModerationProvider, FixedRollGenerator
 
 PASSWORD = "correct horse battery staple"
 
@@ -978,3 +978,159 @@ async def test_replayed_turn_does_not_duplicate_assistant_message(
 
     after = await list_messages(db_session, campaign.id, limit=10)
     assert len(after) == 3
+
+
+async def test_input_blocked_by_llm_moderation_returns_safe_redirect(
+    client: AsyncClient,
+    db_session,
+    fake_chat: FakeChatProvider,
+    fake_moderation: FakeModerationProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    answer_calls_before = len(fake_chat.answer_calls)
+    fake_moderation.block_next = True
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={"content": "Я осматриваюсь.", "client_message_id": "llm-blocked"},
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert exchange["assistant_message"]["content"] == SAFE_REDIRECT
+    assert exchange["memory_update_scheduled"] is False
+    assert len(fake_chat.answer_calls) == answer_calls_before
+    assert len(fake_moderation.calls) == 2
+
+    messages = await list_messages(db_session, UUID(campaign_id), limit=10)
+    user_message = next(message for message in messages if message.role == "user")
+    assert user_message.message_metadata["policy_blocked"] is True
+
+
+async def test_create_campaign_rejects_premise_blocked_by_llm(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+    fake_moderation: FakeModerationProvider,
+) -> None:
+    await register_and_login(client, "hero@example.com")
+    character_id = await create_character(client)
+    fake_moderation.block_next = True
+
+    response = await client.post(
+        "/api/v1/campaigns",
+        json=campaign_payload(
+            character_id,
+            premise="Тёмное городское фэнтези без нарушений.",
+        ),
+    )
+    assert response.status_code == 422
+    assert "правила контента" in response.json()["detail"]
+    assert fake_chat.intro_calls == []
+
+    response = await client.get("/api/v1/campaigns")
+    assert response.json() == []
+
+
+async def test_create_campaign_rejects_intro_blocked_by_llm(
+    client: AsyncClient,
+    fake_moderation: FakeModerationProvider,
+) -> None:
+    await register_and_login(client, "hero@example.com")
+    character_id = await create_character(client)
+    fake_moderation.block_on_calls = {1}
+
+    response = await client.post(
+        "/api/v1/campaigns",
+        json=campaign_payload(character_id),
+    )
+    assert response.status_code == 503
+
+    response = await client.get("/api/v1/campaigns")
+    assert response.json() == []
+
+
+async def test_answer_blocked_by_llm_moderation_is_replaced(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+    fake_moderation: FakeModerationProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_moderation.block_on_calls = {3}
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={"content": "Я оглядываюсь.", "client_message_id": "llm-answer"},
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert exchange["assistant_message"]["content"] == SAFE_REDIRECT
+    assert fake_chat.answer not in exchange["assistant_message"]["content"]
+
+
+async def test_replay_does_not_run_moderation_again(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+    fake_moderation: FakeModerationProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    payload = {
+        "content": "Я иду вперёд.",
+        "client_message_id": "replay-moderation",
+    }
+
+    first = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json=payload,
+    )
+    assert first.status_code == 200, first.text
+    moderation_calls = len(fake_moderation.calls)
+    assert moderation_calls == 3
+
+    second = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json=payload,
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["assistant_message"]["id"] == (
+        first.json()["assistant_message"]["id"]
+    )
+    assert len(fake_moderation.calls) == moderation_calls
+    assert len(fake_chat.answer_calls) == 1
+
+
+async def test_moderation_failure_does_not_break_turn(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+    fake_moderation: FakeModerationProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_moderation.fail_next = ProviderUnavailableError("moderation down")
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={"content": "Я иду вперёд.", "client_message_id": "moderation-down"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["assistant_message"]["content"] == fake_chat.answer
+
+    response = await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
+    assert [message["role"] for message in response.json()] == [
+        "assistant",
+        "user",
+        "assistant",
+    ]
+
+
+async def test_moderation_timeout_on_output_is_fail_open(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+    fake_moderation: FakeModerationProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_moderation.fail_on_calls = {3: ProviderTimeoutError("timeout")}
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={"content": "Я иду вперёд.", "client_message_id": "moderation-timeout"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["assistant_message"]["content"] == fake_chat.answer
