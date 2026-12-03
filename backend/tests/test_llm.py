@@ -1,4 +1,5 @@
 import json
+import logging
 
 import httpx
 import pytest
@@ -85,6 +86,45 @@ async def test_chat_payload_controls_thinking(
         assert seen["thinking"] == {"type": "disabled"}
     assert seen["temperature"] == 0.5
     assert seen["max_tokens"] == 100
+
+
+async def test_completion_metadata_logs_model_and_tokens(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "ok"}, "finish_reason": "stop"}
+                ],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 3,
+                    "total_tokens": 14,
+                },
+            },
+        )
+
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1",
+        transport=_CaptureTransport(handler),
+    )
+    set_http_client(client)
+    try:
+        with caplog.at_level(logging.INFO, logger="app.services.llm"):
+            await OpenAIChatProvider(model="glm-5.3-flash").complete(
+                [ChatMessage(role="user", content="hi")],
+                temperature=0.5,
+                max_tokens=100,
+            )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert "model=glm-5.3-flash" in caplog.text
+    assert "prompt_tokens=11" in caplog.text
+    assert "total_tokens=14" in caplog.text
 
 
 async def test_moderation_provider_overrides_model_and_timeout(

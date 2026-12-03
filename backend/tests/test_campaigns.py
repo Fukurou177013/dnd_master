@@ -22,6 +22,7 @@ from app.services.llm import ProviderTimeoutError, ProviderUnavailableError
 from tests.fakes import (
     INTRO_SYSTEM_MARKER,
     FakeChatProvider,
+    FakeEmbeddingProvider,
     FakeModerationProvider,
     FixedRollGenerator,
 )
@@ -112,6 +113,25 @@ async def add_srd_chunk(db_session) -> SrdChunk:
         section="Using Ability Scores / Ability Checks",
         title="Ability Checks",
         content="An ability check tests a character's or monster's innate talent.",
+        embedding=vector,
+        license="CC BY 4.0",
+        chunk_metadata={"source_url": "https://example.com/srd"},
+    )
+    db_session.add(chunk)
+    await db_session.commit()
+    await db_session.refresh(chunk)
+    return chunk
+
+
+async def add_distant_srd_chunk(db_session) -> SrdChunk:
+    vector = [0.0] * EMBEDDING_DIMENSIONS
+    vector[1] = 1.0
+    chunk = SrdChunk(
+        chunk_key="test-chunk-far",
+        source="SRD 5.2.1",
+        section="Spells / Unrelated",
+        title="Unrelated Spell",
+        content="A spell woven from different concepts.",
         embedding=vector,
         license="CC BY 4.0",
         chunk_metadata={"source_url": "https://example.com/srd"},
@@ -540,6 +560,126 @@ async def test_chat_returns_server_roll_sources_and_memory(
     summary = response.json()["summary"]
     assert summary["facts"] == ["Герой вошёл в подземелье"]
     assert summary["open_threads"] == ["Дверь заперта"]
+
+
+async def test_distant_srd_chunk_is_not_used_as_source(
+    client: AsyncClient,
+    db_session,
+    fake_chat: FakeChatProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "retrieval_max_distance", 0.6)
+    monkeypatch.setattr(settings, "retrieval_relative_margin", 0.12)
+
+    _, campaign_id = await setup_campaign(client)
+    await add_distant_srd_chunk(db_session)
+
+    payload = {
+        "content": "Я ищу следы на полу.",
+        "client_message_id": "no-sources-1",
+    }
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json=payload,
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert exchange["assistant_message"]["sources"] == []
+    assert "[1]" not in fake_chat.answer_calls[-1][0].content
+
+    repeated = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json=payload,
+    )
+    assert repeated.status_code == 200, repeated.text
+    assert (
+        repeated.json()["assistant_message"]["id"]
+        == exchange["assistant_message"]["id"]
+    )
+    assert len(fake_chat.answer_calls) == 1
+
+
+async def test_narrative_turn_skips_srd_retrieval(
+    client: AsyncClient,
+    db_session,
+    fake_chat: FakeChatProvider,
+    fake_embeddings: FakeEmbeddingProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    await add_srd_chunk(db_session)
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я беру свиток из его рук",
+            "client_message_id": "narrative-turn",
+        },
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert exchange["assistant_message"]["roll"] is None
+    assert exchange["assistant_message"]["sources"] == []
+    assert fake_embeddings.calls == 0
+    assert "Фрагменты SRD не найдены" in fake_chat.answer_calls[-1][0].content
+
+
+async def test_intimidation_turn_uses_server_roll_and_rules_query(
+    client: AsyncClient,
+    db_session,
+    fake_chat: FakeChatProvider,
+    fake_embeddings: FakeEmbeddingProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    chunk = await add_srd_chunk(db_session)
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я хочу попытаться запугать стражника.",
+            "client_message_id": "intimidation-turn",
+        },
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    roll = exchange["assistant_message"]["roll"]
+    assert roll is not None
+    assert roll["skill"] == "Intimidation"
+    assert roll["ability"] == "charisma"
+    assert roll["dc"] == 15
+    assert exchange["assistant_message"]["sources"][0]["id"] == str(chunk.id)
+    assert fake_embeddings.calls == 1
+    assert "Influence" in fake_embeddings.texts[0][0]
+    assert "Проверка не выполнялась" not in fake_chat.answer_calls[-1][0].content
+
+
+async def test_spell_turn_attaches_srd_sources_without_check(
+    client: AsyncClient,
+    db_session,
+    fake_embeddings: FakeEmbeddingProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    chunk = await add_srd_chunk(db_session)
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": (
+                'Бонусным действием я кастую "Hex" на мудрость, а потом '
+                'основным действием "eldritch blast" в грузчика'
+            ),
+            "client_message_id": "spell-turn",
+        },
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert exchange["assistant_message"]["roll"] is None
+    assert exchange["assistant_message"]["sources"][0]["id"] == str(chunk.id)
+    assert fake_embeddings.calls == 1
+    query = fake_embeddings.texts[0][0].casefold()
+    assert "hex" in query
+    assert "eldritch blast" in query
 
 
 async def test_turn_generation_has_minimum_token_budget(

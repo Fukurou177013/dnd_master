@@ -58,6 +58,50 @@ _AMBIGUOUS = re.compile(
     r")"
 )
 
+_SOCIAL_ATTEMPT = re.compile(
+    r"\b(?:хочу|хочется|пытаюсь|попробую|попытаюсь|собираюсь|решаю|"
+    r"начинаю|попытка|попытаться|попробовать)\b"
+)
+
+_SOCIAL_ACTIVE_FORMS = (
+    (
+        "Intimidation",
+        re.compile(r"\b(?:запугиваю|угрожаю|грожу|пугаю|напугаю)\b"),
+    ),
+    (
+        "Persuasion",
+        re.compile(r"\b(?:убеждаю|уговариваю|склоняю|увещеваю)\b"),
+    ),
+    (
+        "Deception",
+        re.compile(r"\b(?:обманываю|притворяюсь|лгу|вру)\b"),
+    ),
+)
+
+_SOCIAL_INFINITIVE_FORMS = (
+    (
+        "Intimidation",
+        re.compile(
+            r"\b(?:запугать|запугивать|припугнуть|напугать|угрожать|"
+            r"пригрозить|пугать|грозить)\b"
+        ),
+    ),
+    (
+        "Persuasion",
+        re.compile(
+            r"\b(?:убедить|убеждать|уговорить|уговаривать|склонить|"
+            r"склонять|увещевать)\b"
+        ),
+    ),
+    (
+        "Deception",
+        re.compile(
+            r"\b(?:обмануть|обманывать|соврать|солгать|притвориться|"
+            r"притворяться)\b"
+        ),
+    ),
+)
+
 
 def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.casefold().replace("ё", "е")).strip()
@@ -71,12 +115,27 @@ def _skill_check(skill: str) -> SearchIntent:
     )
 
 
+def _detect_social(normalized: str) -> str | None:
+    for skill, pattern in _SOCIAL_ACTIVE_FORMS:
+        if pattern.search(normalized):
+            return skill
+    if _SOCIAL_ATTEMPT.search(normalized) is None:
+        return None
+    for skill, pattern in _SOCIAL_INFINITIVE_FORMS:
+        if pattern.search(normalized):
+            return skill
+    return None
+
+
 def detect_search_intent(text: str) -> SearchIntent:
     normalized = _normalize(text)
     if _INVESTIGATION.search(normalized):
         return _skill_check("Investigation")
     if _PERCEPTION.search(normalized):
         return _skill_check("Perception")
+    social_skill = _detect_social(normalized)
+    if social_skill is not None:
+        return _skill_check(social_skill)
     if _PASSIVE.search(normalized):
         return SearchIntent(kind="passive")
     if _AMBIGUOUS.search(normalized):

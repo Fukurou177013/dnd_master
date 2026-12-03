@@ -133,3 +133,41 @@ def test_paid_console_model_ids_are_allowed() -> None:
         llm_embedding_model="qwen3-embedding-8b",
     )
     assert settings.moderation_model == "glm-5.3-flash"
+
+
+def test_retrieval_defaults() -> None:
+    settings = build_settings()
+    assert settings.retrieval_top_k == 4
+    assert settings.retrieval_max_distance == 0.6
+    assert settings.retrieval_relative_margin == 0.12
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["retrieval_max_distance", "retrieval_relative_margin"],
+)
+@pytest.mark.parametrize("value", [-0.01, 2.01])
+def test_retrieval_threshold_out_of_range_is_rejected(
+    variable: str, value: float
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        build_settings(**{variable: value})
+    assert "0..2" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["retrieval_max_distance", "retrieval_relative_margin"],
+)
+@pytest.mark.parametrize("value", [0.0, 2.0])
+def test_retrieval_threshold_boundaries_are_allowed(
+    variable: str, value: float
+) -> None:
+    settings = build_settings(**{variable: value})
+    assert getattr(settings, variable) == value
+
+
+def test_retrieval_top_k_must_be_positive() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        build_settings(retrieval_top_k=0)
+    assert "RETRIEVAL_TOP_K" in str(excinfo.value)

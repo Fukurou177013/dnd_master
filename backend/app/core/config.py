@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     moderation_temperature: float = 0.0
 
     retrieval_top_k: int = 4
+    retrieval_max_distance: float = 0.6
+    retrieval_relative_margin: float = 0.12
     recent_message_limit: int = 12
     max_message_length: int = 4000
     chat_rate_limit_per_minute: int = 30
@@ -88,6 +90,22 @@ class Settings(BaseSettings):
                 "размерности обновите EMBEDDING_DIMENSIONS, создайте миграцию "
                 "и заново импортируйте SRD-корпус"
             )
+
+        if self.retrieval_top_k < 1:
+            raise ValueError(
+                f"RETRIEVAL_TOP_K={self.retrieval_top_k} должен быть не меньше 1"
+            )
+        for variable, value in (
+            ("RETRIEVAL_MAX_DISTANCE", self.retrieval_max_distance),
+            ("RETRIEVAL_RELATIVE_MARGIN", self.retrieval_relative_margin),
+        ):
+            if not 0.0 <= value <= 2.0:
+                raise ValueError(
+                    f"{variable}={value} должен быть в диапазоне 0..2: "
+                    "граница отсекает нерелевантные фрагменты SRD; значение 2 "
+                    "отключает только этот порог, оба порога 2 отключают лишь "
+                    "фильтрацию по расстоянию"
+                )
 
         return self
 

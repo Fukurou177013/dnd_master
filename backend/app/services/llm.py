@@ -226,8 +226,14 @@ class OpenAIChatProvider:
 
             finish_reason = choice.get("finish_reason")
             usage = payload_data.get("usage")
+            prompt_tokens = (
+                usage.get("prompt_tokens") if isinstance(usage, dict) else None
+            )
             completion_tokens = (
                 usage.get("completion_tokens") if isinstance(usage, dict) else None
+            )
+            total_tokens = (
+                usage.get("total_tokens") if isinstance(usage, dict) else None
             )
             details = (
                 usage.get("completion_tokens_details")
@@ -240,10 +246,14 @@ class OpenAIChatProvider:
                 else None
             )
             logger.info(
-                "LLM completion metadata: finish_reason=%s completion_tokens=%s "
+                "LLM completion metadata: model=%s finish_reason=%s "
+                "prompt_tokens=%s completion_tokens=%s total_tokens=%s "
                 "reasoning_tokens=%s content_chars=%d attempt=%d",
+                payload.get("model"),
                 finish_reason,
+                prompt_tokens,
                 completion_tokens,
+                total_tokens,
                 reasoning_tokens,
                 len(content),
                 attempt + 1,
