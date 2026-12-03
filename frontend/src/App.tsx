@@ -5,6 +5,7 @@ import { useAuth } from "./AuthContext";
 import { CampaignPage } from "./CampaignPage";
 import { CampaignChatPage } from "./CampaignChatPage";
 import { CharacterPage } from "./CharacterPage";
+import { CharacterSheetPage } from "./CharacterSheetPage";
 import { Layout } from "./Layout";
 
 export function App() {
@@ -27,6 +28,10 @@ export function App() {
       />
       <Route element={user ? <Layout /> : <Navigate to="/login" replace />}>
         <Route path="/characters" element={<CharacterPage />} />
+        <Route
+          path="/characters/:characterId"
+          element={<CharacterSheetPage />}
+        />
         <Route path="/campaigns" element={<CampaignPage />} />
         <Route path="/campaigns/:campaignId" element={<CampaignChatPage />} />
       </Route>

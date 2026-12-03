@@ -11,6 +11,8 @@ from app.rules.character_options import CharacterRulesError
 from app.schemas.character import (
     CharacterCreate,
     CharacterPublic,
+    CharacterSheetUpdate,
+    CharacterSummary,
     CharacterUpdate,
 )
 from app.services.characters import (
@@ -19,6 +21,7 @@ from app.services.characters import (
     get_character,
     list_characters,
     update_character,
+    update_character_sheet,
 )
 
 router = APIRouter(prefix="/characters", tags=["characters"])
@@ -27,7 +30,7 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 
 
-@router.get("", response_model=list[CharacterPublic])
+@router.get("", response_model=list[CharacterSummary])
 async def list_my_characters(
     current_user: CurrentUser,
     db: DbSession,
@@ -60,7 +63,12 @@ async def get_my_character(
     current_user: CurrentUser,
     db: DbSession,
 ) -> Character:
-    character = await get_character(db, current_user.id, character_id)
+    character = await get_character(
+        db,
+        current_user.id,
+        character_id,
+        with_sheet=True,
+    )
     if character is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -88,6 +96,27 @@ async def update_my_character(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+    if character is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Персонаж не найден",
+        )
+    return character
+
+
+@router.patch("/{character_id}/sheet", response_model=CharacterPublic)
+async def update_my_character_sheet(
+    character_id: uuid.UUID,
+    payload: CharacterSheetUpdate,
+    current_user: CurrentUser,
+    db: DbSession,
+) -> Character:
+    character = await update_character_sheet(
+        db,
+        current_user.id,
+        character_id,
+        payload,
+    )
     if character is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

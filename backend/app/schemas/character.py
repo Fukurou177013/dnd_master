@@ -2,9 +2,10 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 AbilityScoreMethod = Literal["manual", "standard_array", "point_buy", "roll_4d6"]
+MAX_SHEET_ROWS = 100
 
 REQUIRED_UPDATE_FIELDS = {
     "name",
@@ -86,8 +87,78 @@ class CharacterUpdate(BaseModel):
         return self
 
 
+class CharacterSheetEntryIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Название не может быть пустым")
+        return stripped
+
+
+class CharacterItemIn(CharacterSheetEntryIn):
+    quantity: int = Field(ge=0, le=9999)
+
+
+class CharacterSpellIn(CharacterSheetEntryIn):
+    level: int = Field(ge=0, le=9)
+
+
+class CharacterAttackIn(CharacterSheetEntryIn):
+    attack_bonus: int = Field(ge=-10, le=30)
+    damage: str = Field(min_length=1, max_length=100)
+
+
+class CharacterItemPublic(CharacterItemIn):
+    id: uuid.UUID
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CharacterSpellPublic(CharacterSpellIn):
+    id: uuid.UUID
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CharacterAttackPublic(CharacterAttackIn):
+    id: uuid.UUID
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CharacterSheetUpdate(BaseModel):
+    inspiration: bool | None = None
+    inventory: list[CharacterItemIn] | None = Field(
+        default=None, max_length=MAX_SHEET_ROWS
+    )
+    spells: list[CharacterSpellIn] | None = Field(
+        default=None, max_length=MAX_SHEET_ROWS
+    )
+    attacks: list[CharacterAttackIn] | None = Field(
+        default=None, max_length=MAX_SHEET_ROWS
+    )
+
+
 class CharacterPublic(CharacterBase):
     id: uuid.UUID
+    inspiration: bool = False
+    inventory: list[CharacterItemPublic] = Field(default_factory=list)
+    spells: list[CharacterSpellPublic] = Field(default_factory=list)
+    attacks: list[CharacterAttackPublic] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CharacterSummary(CharacterBase):
+    id: uuid.UUID
+    inspiration: bool = False
     created_at: datetime
     updated_at: datetime
 

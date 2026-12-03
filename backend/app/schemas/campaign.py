@@ -85,3 +85,4 @@ class CampaignExchange(BaseModel):
     user_message: CampaignMessagePublic
     assistant_message: CampaignMessagePublic
     memory_update_scheduled: bool
+    inspiration_awarded: bool = False

@@ -12,8 +12,9 @@ import { api, ApiError } from "./api";
 import type {
   Campaign,
   CampaignMessage,
-  Character,
+  CampaignSummary,
   CharacterOptions,
+  CharacterSummary,
   MessageRequest,
   Roll,
 } from "./types";
@@ -39,10 +40,20 @@ function mergeMessages(
   return [...byId.values()].sort((left, right) => left.sequence - right.sequence);
 }
 
+function summaryIsEmpty(summary: CampaignSummary): boolean {
+  return (
+    summary.facts.length === 0 &&
+    summary.goals.length === 0 &&
+    summary.npcs.length === 0 &&
+    summary.locations.length === 0 &&
+    summary.open_threads.length === 0
+  );
+}
+
 export function CampaignChatPage() {
   const { campaignId = "" } = useParams();
   const [campaign, setCampaign] = useState<Campaign | null>(null);
-  const [character, setCharacter] = useState<Character | null>(null);
+  const [character, setCharacter] = useState<CharacterSummary | null>(null);
   const [options, setOptions] = useState<CharacterOptions | null>(null);
   const [messages, setMessages] = useState<CampaignMessage[]>([]);
   const [loading, setLoading] = useState(true);
@@ -51,10 +62,41 @@ export function CampaignChatPage() {
   const [content, setContent] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [inspirationNotice, setInspirationNotice] = useState<string | null>(
+    null,
+  );
   const [lastAttempt, setLastAttempt] = useState<MessageRequest | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const pollTokenRef = useRef(0);
+  const initialSummaryPollRef = useRef(false);
+
+  const refreshSummary = useCallback(
+    async (previous: string) => {
+      const token = ++pollTokenRef.current;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        await new Promise<void>((resolve) =>
+          window.setTimeout(() => resolve(), 2500),
+        );
+        if (!mountedRef.current || pollTokenRef.current !== token) {
+          return;
+        }
+        try {
+          const fresh = await api.campaign(campaignId);
+          if (!mountedRef.current || pollTokenRef.current !== token) {
+            return;
+          }
+          setCampaign(fresh);
+          if (JSON.stringify(fresh.summary) !== previous) {
+            return;
+          }
+        } catch {
+          return;
+        }
+      }
+    },
+    [campaignId],
+  );
 
   const load = useCallback(async () => {
     if (!campaignId) {
@@ -96,35 +138,29 @@ export function CampaignChatPage() {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages.length]);
 
-  const maxMessageLength = options?.limits.max_message_length;
+  useEffect(() => {
+    initialSummaryPollRef.current = false;
+  }, [campaignId]);
 
-  async function refreshSummary(previous: string) {
-    const token = ++pollTokenRef.current;
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      await new Promise<void>((resolve) =>
-        window.setTimeout(() => resolve(), 2500),
-      );
-      if (!mountedRef.current || pollTokenRef.current !== token) {
-        return;
-      }
-      try {
-        const fresh = await api.campaign(campaignId);
-        if (!mountedRef.current || pollTokenRef.current !== token) {
-          return;
-        }
-        setCampaign(fresh);
-        if (JSON.stringify(fresh.summary) !== previous) {
-          return;
-        }
-      } catch {
-        return;
-      }
+  const hasOnlyIntro = messages.length === 1 && messages[0].role === "assistant";
+
+  useEffect(() => {
+    if (initialSummaryPollRef.current) {
+      return;
     }
-  }
+    if (!campaign || !hasOnlyIntro || !summaryIsEmpty(campaign.summary)) {
+      return;
+    }
+    initialSummaryPollRef.current = true;
+    void refreshSummary(JSON.stringify(campaign.summary));
+  }, [campaign, hasOnlyIntro, refreshSummary]);
+
+  const maxMessageLength = options?.limits.max_message_length;
 
   async function send(request: MessageRequest) {
     setSending(true);
     setSendError(null);
+    setInspirationNotice(null);
     try {
       const exchange = await api.sendMessage(campaignId, request);
       setMessages((previous) =>
@@ -137,6 +173,24 @@ export function CampaignChatPage() {
       setCampaign(current);
       setContent("");
       setLastAttempt(null);
+      if (exchange.inspiration_awarded) {
+        setInspirationNotice(
+          "Мастер выдал вдохновение. Флаг уже выставлен на листе персонажа.",
+        );
+        try {
+          const fresh = await api.character(current.character_id);
+          setCharacter(fresh);
+          if (!fresh.inspiration) {
+            setInspirationNotice(
+              "Вдохновение было выдано за этот ход, но флаг сейчас не поднят.",
+            );
+          }
+        } catch {
+          setInspirationNotice(
+            "Мастер выдал вдохновение, но лист не удалось перечитать.",
+          );
+        }
+      }
       if (exchange.memory_update_scheduled) {
         void refreshSummary(JSON.stringify(current.summary));
       }
@@ -166,6 +220,10 @@ export function CampaignChatPage() {
     event.preventDefault();
     const text = content.trim();
     if (!text || sending) {
+      return;
+    }
+    if (lastAttempt && lastAttempt.content === text) {
+      await send(lastAttempt);
       return;
     }
     await send({
@@ -214,6 +272,9 @@ export function CampaignChatPage() {
       </header>
 
       {error && <p className="alert error">{error}</p>}
+      {inspirationNotice && (
+        <p className="alert inspiration-notice">{inspirationNotice}</p>
+      )}
 
       <div className="chat-layout">
         <section className="card chat-card">
@@ -308,7 +369,8 @@ export function CampaignChatPage() {
         <aside className="card memory-card">
           <h3>Память кампании</h3>
           <p className="muted small">
-            Резюме обновляется после каждого ответа и не заменяет историю.
+            Резюме обновляется после вступления и каждого ответа и не заменяет
+            историю.
           </p>
           <MemorySection title="Факты" values={campaign.summary.facts} />
           <MemorySection title="Цели" values={campaign.summary.goals} />

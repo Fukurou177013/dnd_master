@@ -2,7 +2,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.deps import get_current_user
 from app.core.config import settings
@@ -26,7 +26,11 @@ from app.services.campaigns import (
 )
 from app.services.characters import get_character
 from app.services.dice import RollGenerator, get_roll_generator
-from app.services.game_master import generate_intro_scene, run_turn
+from app.services.game_master import (
+    _update_campaign_summary,
+    generate_intro_scene,
+    run_turn,
+)
 from app.services.llm import (
     ChatProvider,
     EmbeddingProvider,
@@ -34,6 +38,7 @@ from app.services.llm import (
     ProviderUnavailableError,
     get_chat_provider,
     get_embedding_provider,
+    get_inspiration_provider,
     get_moderation_provider,
 )
 from app.services.moderation import moderate_content
@@ -45,6 +50,7 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 Chat = Annotated[ChatProvider, Depends(get_chat_provider)]
 Moderation = Annotated[ChatProvider, Depends(get_moderation_provider)]
+Inspiration = Annotated[ChatProvider, Depends(get_inspiration_provider)]
 Embeddings = Annotated[EmbeddingProvider, Depends(get_embedding_provider)]
 Rolls = Annotated[RollGenerator, Depends(get_roll_generator)]
 
@@ -66,6 +72,7 @@ async def create_my_campaign(
     payload: CampaignCreate,
     current_user: CurrentUser,
     db: DbSession,
+    background_tasks: BackgroundTasks,
     chat: Chat,
     moderation: Moderation,
 ) -> object:
@@ -101,12 +108,20 @@ async def create_my_campaign(
             chat=chat,
             moderation=moderation,
         )
-        return await create_campaign(
+        campaign = await create_campaign(
             db,
             current_user.id,
             payload,
             intro=intro,
         )
+        session_factory = async_sessionmaker(db.bind, expire_on_commit=False)
+        background_tasks.add_task(
+            _update_campaign_summary,
+            campaign.id,
+            chat,
+            session_factory,
+        )
+        return campaign
     except CharacterNotOwnedError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -184,6 +199,7 @@ async def send_campaign_message(
     background_tasks: BackgroundTasks,
     chat: Chat,
     moderation: Moderation,
+    inspiration: Inspiration,
     embeddings: Embeddings,
     roll_generator: Rolls,
 ) -> CampaignExchange:
@@ -215,6 +231,7 @@ async def send_campaign_message(
             payload=payload,
             chat=chat,
             moderation=moderation,
+            inspiration=inspiration,
             embeddings=embeddings,
             roll_generator=roll_generator,
         )

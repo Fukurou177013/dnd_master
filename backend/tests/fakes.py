@@ -4,6 +4,7 @@ from app.services.llm import ChatMessage
 SUMMARY_SYSTEM_MARKER = "Верни только JSON"
 INTRO_SYSTEM_MARKER = "Начни кампанию"
 DEFAULT_MODERATION_JSON = '{"blocked": false, "reason": null}'
+DEFAULT_INSPIRATION_JSON = '{"award": false}'
 
 DEFAULT_SUMMARY_JSON = (
     '{"facts": ["Герой вошёл в подземелье"], '
@@ -120,6 +121,35 @@ class FakeModerationProvider:
         if self.response is not None:
             return self.response
         return DEFAULT_MODERATION_JSON
+
+
+class FakeInspirationProvider:
+    def __init__(self) -> None:
+        self.calls: list[list[ChatMessage]] = []
+        self.award_next = False
+        self.fail_next: Exception | None = None
+        self.response: str | None = None
+
+    async def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        temperature: float,
+        max_tokens: int,
+        timeout: float | None = None,
+    ) -> str:
+        del temperature, max_tokens, timeout
+        self.calls.append(list(messages))
+        if self.fail_next is not None:
+            error = self.fail_next
+            self.fail_next = None
+            raise error
+        if self.award_next:
+            self.award_next = False
+            return '{"award": true}'
+        if self.response is not None:
+            return self.response
+        return DEFAULT_INSPIRATION_JSON
 
 
 class FakeEmbeddingProvider:

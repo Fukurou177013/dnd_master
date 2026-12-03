@@ -7,6 +7,8 @@ import type {
   Character,
   CharacterCreatePayload,
   CharacterOptions,
+  CharacterSheetUpdatePayload,
+  CharacterSummary,
   CharacterUpdatePayload,
   MessageRequest,
   User,
@@ -101,13 +103,18 @@ export const api = {
   rollAbilityScores: () =>
     request<AbilityScoreRoll>("/rules/ability-scores/roll", { method: "POST" }),
 
-  characters: () => request<Character[]>("/characters"),
+  characters: () => request<CharacterSummary[]>("/characters"),
+
+  character: (id: string) => request<Character>(`/characters/${id}`),
 
   createCharacter: (body: CharacterCreatePayload) =>
     request<Character>("/characters", postJson(body)),
 
   updateCharacter: (id: string, body: CharacterUpdatePayload) =>
     request<Character>(`/characters/${id}`, patchJson(body)),
+
+  updateCharacterSheet: (id: string, body: CharacterSheetUpdatePayload) =>
+    request<Character>(`/characters/${id}/sheet`, patchJson(body)),
 
   deleteCharacter: (id: string) =>
     request<void>(`/characters/${id}`, { method: "DELETE" }),

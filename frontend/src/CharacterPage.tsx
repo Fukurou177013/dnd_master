@@ -1,18 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 
 import { api, ApiError } from "./api";
 import { CharacterForm, draftFromCharacter, emptyDraft } from "./CharacterForm";
+import { CharacterOverview, clampHp } from "./CharacterOverview";
 import type {
-  AbilityKey,
-  Character,
   CharacterCreatePayload,
   CharacterOptions,
+  CharacterSummary,
   CharacterUpdatePayload,
 } from "./types";
-
-function signed(value: number): string {
-  return value >= 0 ? `+${value}` : `${value}`;
-}
 
 function errorMessage(error: unknown): string {
   return error instanceof ApiError
@@ -20,18 +17,9 @@ function errorMessage(error: unknown): string {
     : "Не удалось выполнить запрос";
 }
 
-const ABILITIES: AbilityKey[] = [
-  "strength",
-  "dexterity",
-  "constitution",
-  "intelligence",
-  "wisdom",
-  "charisma",
-];
-
 export function CharacterPage() {
   const [options, setOptions] = useState<CharacterOptions | null>(null);
-  const [characters, setCharacters] = useState<Character[]>([]);
+  const [characters, setCharacters] = useState<CharacterSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -99,11 +87,8 @@ export function CharacterPage() {
     }
   }
 
-  async function handleAdjustHp(character: Character, delta: number) {
-    const next = Math.min(
-      character.max_hp,
-      Math.max(0, character.current_hp + delta),
-    );
+  async function handleAdjustHp(character: CharacterSummary, delta: number) {
+    const next = clampHp(character, delta);
     if (next === character.current_hp) {
       return;
     }
@@ -236,27 +221,11 @@ function CharacterSheet({
   onDelete,
   onAdjustHp,
 }: {
-  character: Character;
+  character: CharacterSummary;
   onEdit: () => void;
   onDelete: () => void;
   onAdjustHp: (delta: number) => Promise<void>;
 }) {
-  const [hpPending, setHpPending] = useState(false);
-
-  const modifiers = character.data.ability_modifiers;
-  const skills = character.data.skill_proficiencies ?? [];
-  const skillModifiers = character.data.skill_modifiers ?? {};
-  const savingThrows = character.data.saving_throws;
-
-  async function adjustHp(delta: number) {
-    setHpPending(true);
-    try {
-      await onAdjustHp(delta);
-    } finally {
-      setHpPending(false);
-    }
-  }
-
   return (
     <article className="sheet">
       <header className="sheet-header">
@@ -268,6 +237,9 @@ function CharacterSheet({
           </p>
         </div>
         <div className="sheet-actions">
+          <Link className="button primary" to={`/characters/${character.id}`}>
+            Открыть лист
+          </Link>
           <button className="button ghost" type="button" onClick={onEdit}>
             Редактировать
           </button>
@@ -281,106 +253,7 @@ function CharacterSheet({
         </div>
       </header>
 
-      <div className="stat-row">
-        <div className="stat">
-          <span className="stat-label">HP</span>
-          <strong>
-            {character.current_hp}/{character.max_hp}
-          </strong>
-          <div className="hp-controls">
-            <button
-              className="button ghost"
-              type="button"
-              aria-label="Урон"
-              disabled={hpPending || character.current_hp <= 0}
-              onClick={() => void adjustHp(-1)}
-            >
-              −
-            </button>
-            <button
-              className="button ghost"
-              type="button"
-              aria-label="Лечение"
-              disabled={hpPending || character.current_hp >= character.max_hp}
-              onClick={() => void adjustHp(1)}
-            >
-              +
-            </button>
-          </div>
-        </div>
-        <div className="stat">
-          <span className="stat-label">КБ</span>
-          <strong>{character.armor_class}</strong>
-        </div>
-        <div className="stat">
-          <span className="stat-label">Скорость</span>
-          <strong>{character.speed} фт</strong>
-        </div>
-        <div className="stat">
-          <span className="stat-label">Тёмное зрение</span>
-          <strong>
-            {character.data.darkvision
-              ? `${character.data.darkvision} фт`
-              : "—"}
-          </strong>
-        </div>
-        <div className="stat">
-          <span className="stat-label">Инициатива</span>
-          <strong>{signed(character.data.initiative ?? 0)}</strong>
-        </div>
-        <div className="stat">
-          <span className="stat-label">Бонус владения</span>
-          <strong>{signed(character.data.proficiency_bonus ?? 2)}</strong>
-        </div>
-        <div className="stat">
-          <span className="stat-label">Пасс. внимательность</span>
-          <strong>{character.data.passive_perception ?? 10}</strong>
-        </div>
-      </div>
-
-      <div className="ability-grid">
-        {ABILITIES.map((ability) => (
-          <div key={ability} className="ability">
-            <span>{ability.slice(0, 3).toUpperCase()}</span>
-            <strong>{character[ability]}</strong>
-            <small>
-              {signed(
-                modifiers?.[ability] ??
-                  Math.floor((character[ability] - 10) / 2),
-              )}
-            </small>
-          </div>
-        ))}
-      </div>
-
-      <div>
-        <p className="stat-label">Спасброски</p>
-        <div className="tag-row">
-          {ABILITIES.map((ability) => (
-            <span key={ability} className="tag">
-              {ability.slice(0, 3).toUpperCase()}{" "}
-              {savingThrows ? signed(savingThrows[ability] ?? 0) : "—"}
-            </span>
-          ))}
-        </div>
-      </div>
-
-      <div>
-        <p className="stat-label">Навыки с владением</p>
-        <div className="tag-row">
-          {skills.length === 0 ? (
-            <span className="muted small">Нет выбранных навыков</span>
-          ) : (
-            skills.map((skill) => (
-              <span key={skill} className="tag">
-                {skill} {signed(skillModifiers[skill] ?? 0)}
-              </span>
-            ))
-          )}
-        </div>
-      </div>
-
-      {character.notes && <p className="notes">{character.notes}</p>}
+      <CharacterOverview character={character} onAdjustHp={onAdjustHp} />
     </article>
   );
 }

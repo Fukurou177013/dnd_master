@@ -1,8 +1,11 @@
+from __future__ import annotations
+
 import uuid
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -14,7 +17,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
 
@@ -67,9 +70,117 @@ class Character(Base):
     data: Mapped[dict[str, Any]] = mapped_column(
         JSONB, server_default=text("'{}'::jsonb")
     )
+    inspiration: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+    items: Mapped[list[CharacterItem]] = relationship(
+        back_populates="character",
+        cascade="all, delete-orphan",
+        order_by="CharacterItem.position",
+        lazy="selectin",
+    )
+    spells: Mapped[list[CharacterSpell]] = relationship(
+        back_populates="character",
+        cascade="all, delete-orphan",
+        order_by="CharacterSpell.position",
+        lazy="selectin",
+    )
+    attacks: Mapped[list[CharacterAttack]] = relationship(
+        back_populates="character",
+        cascade="all, delete-orphan",
+        order_by="CharacterAttack.position",
+        lazy="selectin",
+    )
+
+    @property
+    def inventory(self) -> list[CharacterItem]:
+        return self.items
+
+
+class CharacterItem(Base):
+    __tablename__ = "character_items"
+    __table_args__ = (
+        CheckConstraint(
+            "quantity BETWEEN 0 AND 9999",
+            name="ck_character_items_quantity_range",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    character_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("characters.id", ondelete="CASCADE"),
+        index=True,
+    )
+    position: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(120))
+    quantity: Mapped[int] = mapped_column(Integer)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    character: Mapped[Character] = relationship(back_populates="items")
+
+
+class CharacterSpell(Base):
+    __tablename__ = "character_spells"
+    __table_args__ = (
+        CheckConstraint(
+            "level BETWEEN 0 AND 9",
+            name="ck_character_spells_level_range",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    character_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("characters.id", ondelete="CASCADE"),
+        index=True,
+    )
+    position: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(120))
+    level: Mapped[int] = mapped_column(SmallInteger)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    character: Mapped[Character] = relationship(back_populates="spells")
+
+
+class CharacterAttack(Base):
+    __tablename__ = "character_attacks"
+    __table_args__ = (
+        CheckConstraint(
+            "attack_bonus BETWEEN -10 AND 30",
+            name="ck_character_attacks_bonus_range",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    character_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("characters.id", ondelete="CASCADE"),
+        index=True,
+    )
+    position: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(120))
+    attack_bonus: Mapped[int] = mapped_column(SmallInteger)
+    damage: Mapped[str] = mapped_column(String(100))
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    character: Mapped[Character] = relationship(back_populates="attacks")

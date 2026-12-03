@@ -185,6 +185,85 @@ async def test_degenerate_repetition_is_retried(
     assert transport.requests[1]["temperature"] == 0.7
 
 
+async def test_repeated_sentence_is_retried() -> None:
+    repeated = (
+        "Вы видите тёмный коридор и слышите шаги за спиной. "
+        "Вы видите тёмный коридор и слышите шаги за спиной."
+    )
+    transport = _SequenceTransport(
+        [_completion(repeated), _completion("Чистый ответ мастера.")]
+    )
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.5,
+            max_tokens=800,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == "Чистый ответ мастера."
+    assert len(transport.requests) == 2
+
+
+async def test_repeated_phrase_inside_new_sentences_is_retried() -> None:
+    repeated = (
+        "Стены коридора покрыты мхом, а факелы давно погасли и пахнут "
+        "сыростью. Впереди стены коридора покрыты мхом, а факелы давно "
+        "погасли и пахнут сыростью."
+    )
+    transport = _SequenceTransport(
+        [_completion(repeated), _completion("Чистый ответ мастера.")]
+    )
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.5,
+            max_tokens=800,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == "Чистый ответ мастера."
+    assert len(transport.requests) == 2
+
+
+async def test_varied_narrative_is_not_degenerate() -> None:
+    answer = (
+        "Дождь стучит по черепице, и внизу гудит таверна. "
+        "За окном мелькает фонарь, а на столе лежит записка с незнакомой "
+        "печатью.\n\n"
+        "Хозяин поднимает глаза и спрашивает, что вы будете делать дальше."
+    )
+    transport = _SequenceTransport([_completion(answer)])
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.5,
+            max_tokens=800,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == answer
+    assert len(transport.requests) == 1
+
+
 async def test_truncated_response_raises_after_retry() -> None:
     transport = _SequenceTransport(
         [

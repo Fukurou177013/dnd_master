@@ -5,9 +5,9 @@ import type {
   AbilityKey,
   AbilityScoreMethod,
   BackgroundBonusMode,
-  Character,
   CharacterCreatePayload,
   CharacterOptions,
+  CharacterSummary,
   SpeciesOption,
 } from "./types";
 
@@ -53,7 +53,7 @@ export interface CharacterDraft {
 }
 
 function bonusSelectionFromCharacter(
-  character: Character,
+  character: CharacterSummary,
 ): BackgroundBonusSelection {
   const allocation = character.data.background_ability_bonus ?? {};
   const positive = ABILITIES.filter((ability) => (allocation[ability] ?? 0) > 0);
@@ -71,7 +71,7 @@ function bonusSelectionFromCharacter(
   return { mode: "two_one", plus_two: null, plus_one: null };
 }
 
-export function draftFromCharacter(character: Character): CharacterDraft {
+export function draftFromCharacter(character: CharacterSummary): CharacterDraft {
   const legacySkills = Array.isArray(character.data.skills)
     ? (character.data.skills as string[])
     : [];

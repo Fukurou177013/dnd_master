@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { api, ApiError } from "./api";
-import type { Campaign, Character } from "./types";
+import type { Campaign, CharacterSummary } from "./types";
 
 function errorMessage(error: unknown): string {
   return error instanceof ApiError
@@ -21,7 +21,7 @@ function formatDate(value: string): string {
 export function CampaignPage() {
   const navigate = useNavigate();
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
-  const [characters, setCharacters] = useState<Character[]>([]);
+  const [characters, setCharacters] = useState<CharacterSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 

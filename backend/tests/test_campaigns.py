@@ -1,21 +1,30 @@
+import asyncio
 from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import EMBEDDING_DIMENSIONS
 from app.main import app
-from app.models import SrdChunk
-from app.services.campaigns import get_campaign, list_messages
+from app.models import Campaign, SrdChunk, User
+from app.services.campaigns import add_message, get_campaign, list_messages
 from app.services.content_policy import SAFE_REDIRECT
 from app.services.game_master import (
     CONTENT_POLICY_PROMPT,
     INTRO_MAX_OUTPUT_TOKENS,
     TURN_MAX_OUTPUT_TOKENS,
     _ensure_assistant_message,
+    _update_campaign_summary,
 )
 from app.services.llm import ProviderTimeoutError, ProviderUnavailableError
-from tests.fakes import FakeChatProvider, FakeModerationProvider, FixedRollGenerator
+from tests.fakes import (
+    INTRO_SYSTEM_MARKER,
+    FakeChatProvider,
+    FakeModerationProvider,
+    FixedRollGenerator,
+)
 
 PASSWORD = "correct horse battery staple"
 
@@ -137,7 +146,8 @@ async def test_create_and_list_campaign(
     assert campaigns[0]["id"] == campaign_id
     assert campaigns[0]["character_id"] == character_id
     assert campaigns[0]["premise"] is None
-    assert campaigns[0]["summary"]["facts"] == []
+    assert campaigns[0]["summary"]["facts"] == ["Герой вошёл в подземелье"]
+    assert campaigns[0]["summary"]["open_threads"] == ["Дверь заперта"]
 
     response = await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
     assert response.status_code == 200
@@ -154,6 +164,53 @@ async def test_create_and_list_campaign(
 
     response = await client.get(f"/api/v1/campaigns/{campaign_id}")
     assert response.status_code == 404
+
+
+async def test_campaign_creation_populates_memory_from_intro(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    await register_and_login(client, "intro-memory@example.com")
+    character_id = await create_character(client)
+
+    response = await client.post(
+        "/api/v1/campaigns",
+        json=campaign_payload(character_id),
+    )
+    assert response.status_code == 201, response.text
+    campaign_id = response.json()["id"]
+
+    assert len(fake_chat.summary_calls) == 1
+    summary_prompt = fake_chat.summary_calls[0][1].content
+    assert f"assistant: {fake_chat.intro_response}" in summary_prompt
+    assert "user:" not in summary_prompt
+
+    response = await client.get(f"/api/v1/campaigns/{campaign_id}")
+    summary = response.json()["summary"]
+    assert summary["facts"] == ["Герой вошёл в подземелье"]
+    assert summary["npcs"] == ["Страж ворот"]
+    assert summary["locations"] == ["Подземелье"]
+
+
+async def test_campaign_creation_survives_summary_failure(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    await register_and_login(client, "intro-memory-fail@example.com")
+    character_id = await create_character(client)
+    fake_chat.fail_next_summary = ProviderUnavailableError("summary down")
+
+    response = await client.post(
+        "/api/v1/campaigns",
+        json=campaign_payload(character_id),
+    )
+    assert response.status_code == 201, response.text
+    campaign_id = response.json()["id"]
+    assert fake_chat.fail_next_summary is None
+    assert len(fake_chat.summary_calls) == 1
+
+    response = await client.get(f"/api/v1/campaigns/{campaign_id}")
+    assert response.json()["summary"]["facts"] == []
 
 
 async def test_intro_generation_has_minimum_token_budget(
@@ -173,7 +230,10 @@ async def test_intro_generation_has_minimum_token_budget(
     )
 
     assert response.status_code == 201, response.text
-    assert fake_chat.max_tokens[-1] == INTRO_MAX_OUTPUT_TOKENS
+    intro_call = fake_chat.intro_calls[-1]
+    assert fake_chat.max_tokens[fake_chat.calls.index(intro_call)] == (
+        INTRO_MAX_OUTPUT_TOKENS
+    )
 
 
 async def test_create_campaign_saves_premise(
@@ -243,7 +303,7 @@ async def test_campaign_creation_releases_db_transaction_before_llm(
     await register_and_login(client, "hero@example.com")
     character_id = await create_character(client)
     original_complete = fake_chat.complete
-    transaction_states: list[bool] = []
+    transaction_states: list[tuple[bool, bool]] = []
 
     async def inspect_transaction(
         messages,
@@ -251,7 +311,12 @@ async def test_campaign_creation_releases_db_transaction_before_llm(
         temperature: float,
         max_tokens: int,
     ) -> str:
-        transaction_states.append(db_session.in_transaction())
+        transaction_states.append(
+            (
+                INTRO_SYSTEM_MARKER in messages[0].content,
+                db_session.in_transaction(),
+            )
+        )
         return await original_complete(
             messages,
             temperature=temperature,
@@ -264,7 +329,8 @@ async def test_campaign_creation_releases_db_transaction_before_llm(
         json=campaign_payload(character_id),
     )
     assert response.status_code == 201, response.text
-    assert transaction_states == [False]
+    intro_states = [state for is_intro, state in transaction_states if is_intro]
+    assert intro_states == [False]
 
 
 async def test_intro_and_turn_share_the_same_content_policy(
@@ -852,7 +918,7 @@ async def test_memory_failure_does_not_remove_messages(
     assert len(response.json()) == 3
 
     response = await client.get(f"/api/v1/campaigns/{campaign_id}")
-    assert response.json()["summary"]["facts"] == []
+    assert response.json()["summary"]["facts"] == ["Герой вошёл в подземелье"]
 
 
 async def test_failed_check_is_recorded(
@@ -936,7 +1002,67 @@ async def test_malformed_summary_does_not_break_successful_exchange(
     ]
 
     response = await client.get(f"/api/v1/campaigns/{campaign_id}")
-    assert response.json()["summary"]["facts"] == []
+    assert response.json()["summary"]["facts"] == ["Герой вошёл в подземелье"]
+
+
+class _GatedSummaryChat:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def complete(
+        self,
+        messages,
+        *,
+        temperature: float,
+        max_tokens: int,
+        timeout: float | None = None,
+    ) -> str:
+        del messages, temperature, max_tokens, timeout
+        self.started.set()
+        await self.release.wait()
+        return (
+            '{"facts": ["Устаревшее резюме"], "goals": [], '
+            '"npcs": [], "locations": [], "open_threads": []}'
+        )
+
+
+async def test_stale_summary_does_not_overwrite_newer_history(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    user = await db_session.scalar(
+        select(User).where(User.email == "hero@example.com")
+    )
+    assert user is not None
+    campaign = await get_campaign(db_session, user.id, UUID(campaign_id))
+    assert campaign is not None
+
+    gated = _GatedSummaryChat()
+    session_factory = async_sessionmaker(
+        db_session.bind, expire_on_commit=False
+    )
+    task = asyncio.create_task(
+        _update_campaign_summary(campaign.id, gated, session_factory)
+    )
+    await asyncio.wait_for(gated.started.wait(), timeout=2)
+
+    await add_message(
+        db_session,
+        campaign_id=campaign.id,
+        role="user",
+        content="Новое действие",
+        metadata={"intent": {"kind": "observe"}},
+    )
+
+    gated.release.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    async with session_factory() as verify:
+        refreshed = await verify.get(Campaign, campaign.id)
+        assert refreshed is not None
+        assert refreshed.summary["facts"] == ["Герой вошёл в подземелье"]
 
 
 async def test_replayed_turn_does_not_duplicate_assistant_message(

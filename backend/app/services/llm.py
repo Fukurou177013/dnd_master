@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -10,6 +12,11 @@ from app.core.config import settings
 
 _http_client: httpx.AsyncClient | None = None
 logger = logging.getLogger(__name__)
+
+_WORD_RE = re.compile(r"[0-9a-zA-Z\u0400-\u04FF]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_PUNCTUATION_RE = re.compile(r"[^\w\s]", re.UNICODE)
 
 
 def create_http_client() -> httpx.AsyncClient:
@@ -66,18 +73,64 @@ def _error_details(response: httpx.Response) -> str:
     return f": {body[:300]}"
 
 
+def _normalize_fragment(text: str) -> str:
+    lowered = _WHITESPACE_RE.sub(" ", text).strip().casefold()
+    return _PUNCTUATION_RE.sub("", lowered).strip()
+
+
+def _has_repeated_fragment(
+    fragments: list[str],
+    *,
+    min_length: int,
+    min_repeats: int,
+) -> bool:
+    normalized = [
+        value
+        for fragment in fragments
+        if len(value := _normalize_fragment(fragment)) >= min_length
+    ]
+    counts = Counter(normalized)
+    return any(count >= min_repeats for count in counts.values())
+
+
+def _has_repeated_ngram(
+    tokens: list[str],
+    *,
+    size: int,
+    min_repeats: int,
+) -> bool:
+    if len(tokens) < size * min_repeats:
+        return False
+    counts = Counter(
+        tuple(tokens[index : index + size])
+        for index in range(len(tokens) - size + 1)
+    )
+    return any(count >= min_repeats for count in counts.values())
+
+
 def _is_degenerate(content: str, finish_reason: str | None) -> bool:
     if finish_reason == "length":
         return True
     lines = [line.strip() for line in content.splitlines() if line.strip()]
     if not lines:
         return False
-    counts: dict[str, int] = {}
-    for line in lines:
-        counts[line] = counts.get(line, 0) + 1
-    if max(counts.values()) >= 4:
+    line_counts = Counter(
+        normalized
+        for line in lines
+        if (normalized := _normalize_fragment(line))
+    )
+    if line_counts and max(line_counts.values()) >= 4:
         return True
-    return sum(1 for line in lines if len(line) <= 5) >= 12
+    if sum(1 for line in lines if len(line) <= 5) >= 12:
+        return True
+    if _has_repeated_fragment(
+        _SENTENCE_SPLIT_RE.split(content),
+        min_length=40,
+        min_repeats=2,
+    ):
+        return True
+    words = _WORD_RE.findall(content.casefold())
+    return _has_repeated_ngram(words, size=10, min_repeats=2)
 
 
 @dataclass(frozen=True)
@@ -269,6 +322,7 @@ class OpenAIEmbeddingProvider:
 
 _chat_provider = OpenAIChatProvider()
 _moderation_provider = OpenAIChatProvider(model=settings.moderation_model)
+_inspiration_provider = OpenAIChatProvider(model=settings.moderation_model)
 _embedding_provider = OpenAIEmbeddingProvider()
 
 
@@ -278,6 +332,10 @@ def get_chat_provider() -> ChatProvider:
 
 def get_moderation_provider() -> ChatProvider:
     return _moderation_provider
+
+
+def get_inspiration_provider() -> ChatProvider:
+    return _inspiration_provider
 
 
 def get_embedding_provider() -> EmbeddingProvider:

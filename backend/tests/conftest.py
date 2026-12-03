@@ -25,12 +25,14 @@ from app.services.dice import get_roll_generator
 from app.services.llm import (
     get_chat_provider,
     get_embedding_provider,
+    get_inspiration_provider,
     get_moderation_provider,
 )
 from app.services.rate_limit import reset_rate_limits
 from tests.fakes import (
     FakeChatProvider,
     FakeEmbeddingProvider,
+    FakeInspirationProvider,
     FakeModerationProvider,
     FixedRollGenerator,
 )
@@ -119,6 +121,11 @@ def fake_moderation(monkeypatch: pytest.MonkeyPatch) -> FakeModerationProvider:
 
 
 @pytest.fixture
+def fake_inspiration() -> FakeInspirationProvider:
+    return FakeInspirationProvider()
+
+
+@pytest.fixture
 def roll_generator() -> FixedRollGenerator:
     return FixedRollGenerator()
 
@@ -129,6 +136,7 @@ async def client(
     fake_chat: FakeChatProvider,
     fake_embeddings: FakeEmbeddingProvider,
     fake_moderation: FakeModerationProvider,
+    fake_inspiration: FakeInspirationProvider,
     roll_generator: FixedRollGenerator,
 ):
     async def override_get_db():
@@ -138,6 +146,7 @@ async def client(
     app.dependency_overrides[get_chat_provider] = lambda: fake_chat
     app.dependency_overrides[get_embedding_provider] = lambda: fake_embeddings
     app.dependency_overrides[get_moderation_provider] = lambda: fake_moderation
+    app.dependency_overrides[get_inspiration_provider] = lambda: fake_inspiration
     app.dependency_overrides[get_roll_generator] = lambda: roll_generator
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

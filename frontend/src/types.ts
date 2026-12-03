@@ -105,6 +105,47 @@ export interface CharacterData {
   [key: string]: unknown;
 }
 
+export interface InventoryItem {
+  id: string;
+  name: string;
+  quantity: number;
+  notes: string | null;
+}
+
+export interface CharacterSpell {
+  id: string;
+  name: string;
+  level: number;
+  notes: string | null;
+}
+
+export interface CharacterAttack {
+  id: string;
+  name: string;
+  attack_bonus: number;
+  damage: string;
+  notes: string | null;
+}
+
+export interface InventoryItemInput {
+  name: string;
+  quantity: number;
+  notes: string | null;
+}
+
+export interface CharacterSpellInput {
+  name: string;
+  level: number;
+  notes: string | null;
+}
+
+export interface CharacterAttackInput {
+  name: string;
+  attack_bonus: number;
+  damage: string;
+  notes: string | null;
+}
+
 export interface Character {
   id: string;
   name: string;
@@ -124,9 +165,18 @@ export interface Character {
   speed: number;
   notes: string | null;
   data: CharacterData;
+  inspiration: boolean;
+  inventory: InventoryItem[];
+  spells: CharacterSpell[];
+  attacks: CharacterAttack[];
   created_at: string;
   updated_at: string;
 }
+
+export type CharacterSummary = Omit<
+  Character,
+  "inventory" | "spells" | "attacks"
+>;
 
 export interface CampaignSummary {
   facts: string[];
@@ -182,6 +232,7 @@ export interface CampaignExchange {
   user_message: CampaignMessage;
   assistant_message: CampaignMessage;
   memory_update_scheduled: boolean;
+  inspiration_awarded: boolean;
 }
 
 export interface MessageRequest {
@@ -229,4 +280,11 @@ export interface CharacterUpdatePayload {
   current_hp?: number;
   notes?: string | null;
   data?: { skill_proficiencies: string[] };
+}
+
+export interface CharacterSheetUpdatePayload {
+  inspiration?: boolean;
+  inventory?: InventoryItemInput[];
+  spells?: CharacterSpellInput[];
+  attacks?: CharacterAttackInput[];
 }

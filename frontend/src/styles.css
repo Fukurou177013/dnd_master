@@ -607,6 +607,65 @@ summary:focus-visible {
   white-space: pre-wrap;
 }
 
+.sheet-tabs {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-radius: 12px;
+}
+
+.sheet-tabs .tab {
+  border-radius: 9px;
+}
+
+.sheet-actions select {
+  width: auto;
+  min-width: 12rem;
+}
+
+.inspiration-check {
+  align-self: flex-start;
+}
+
+.sheet-table-wrap {
+  overflow-x: auto;
+}
+
+.sheet-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+.sheet-table th {
+  padding: 0.4rem 0.35rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.sheet-table td {
+  padding: 0.3rem 0.35rem;
+  vertical-align: middle;
+}
+
+.sheet-table input {
+  min-width: 6rem;
+  padding: 0.45rem 0.55rem;
+}
+
+.sheet-table td:last-child {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.inspiration-notice {
+  border-color: rgb(215 168 91 / 45%);
+  background: rgb(215 168 91 / 12%);
+  color: var(--accent-strong);
+}
+
 .empty {
   display: flex;
   flex-direction: column;
@@ -838,6 +897,10 @@ summary:focus-visible {
   .topbar {
     flex-wrap: wrap;
     gap: 0.6rem;
+  }
+
+  .sheet-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .main-nav {
