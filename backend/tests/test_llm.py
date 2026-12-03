@@ -11,6 +11,7 @@ from app.services.llm import (
     OpenAIEmbeddingProvider,
     ProviderRateLimitError,
     ProviderUnavailableError,
+    _is_degenerate,
     set_http_client,
 )
 
@@ -302,6 +303,74 @@ async def test_varied_narrative_is_not_degenerate() -> None:
 
     assert result == answer
     assert len(transport.requests) == 1
+
+
+def test_degenerate_footer_with_service_fragments_is_rejected() -> None:
+    answer = (
+        "Ты выходишь под дождь и слышишь шаги за спиной.\n\n"
+        "*Отыгрыш за Теста: уровень механика не выдумывается сервер "
+        "определяет сложность D&D 5e SRD 5.2.1 CC BY 4.0 механику "
+        "определяет сервер*"
+    )
+    assert _is_degenerate(answer, "stop") is True
+
+
+def test_two_service_fragments_outside_footer_are_rejected() -> None:
+    answer = (
+        "Я не выдумываю правила: механику определяет сервер. "
+        "Проверка не выполнялась, поэтому просто опиши сцену."
+    )
+    assert _is_degenerate(answer, "stop") is True
+
+
+def test_single_service_quote_is_not_degenerate() -> None:
+    answer = (
+        "Сервер передал мне только служебную строку: "
+        "«Проверка не выполнялась.» Дальше я описываю сцену сам."
+    )
+    assert _is_degenerate(answer, "stop") is False
+
+
+def test_latin_spell_names_are_not_degenerate() -> None:
+    answer = (
+        "Ты бросаешь Eldritch Blast в сыщика, а Hex искажает его тень. "
+        "Заклинание срывается с губ, и в воздухе пахнет серой."
+    )
+    assert _is_degenerate(answer, "stop") is False
+
+
+def test_plain_footer_without_service_fragments_is_allowed() -> None:
+    answer = (
+        "Дождь стихает.\n\n"
+        "*Отыгрыш за Теста: уровень 1 Warlock (Wayfarer). "
+        "Твои навыки — Insight и Stealth.*"
+    )
+    assert _is_degenerate(answer, "stop") is False
+
+
+async def test_service_fragment_leak_raises_after_retry() -> None:
+    leak = (
+        "Ты выходишь под дождь.\n\n"
+        "*Отыгрыш за Теста: механику определяет сервер "
+        "SRD 5.2.1 CC BY 4.0*"
+    )
+    transport = _SequenceTransport([_completion(leak), _completion(leak)])
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        with pytest.raises(ProviderUnavailableError, match="сбойный"):
+            await OpenAIChatProvider().complete(
+                [ChatMessage(role="user", content="hi")],
+                temperature=0.5,
+                max_tokens=800,
+            )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert len(transport.requests) == 2
 
 
 async def test_truncated_response_raises_after_retry() -> None:
