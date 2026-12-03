@@ -153,7 +153,16 @@ class FakeInspirationProvider:
 
 
 class FakeEmbeddingProvider:
+    def __init__(self, response_vector: list[float] | None = None) -> None:
+        self.response_vector = response_vector
+        self.calls = 0
+        self.texts: list[list[str]] = []
+
     async def embed(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        self.texts.append(list(texts))
+        if self.response_vector is not None:
+            return [list(self.response_vector) for _ in texts]
         vector = [0.0] * settings.llm_embedding_dimensions
         vector[0] = 1.0
         return [list(vector) for _ in texts]

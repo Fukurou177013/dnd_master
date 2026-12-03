@@ -38,7 +38,11 @@ from app.services.llm import (
     ProviderUnavailableError,
 )
 from app.services.moderation import moderate_content
-from app.services.retrieval import retrieve_srd_chunks, source_payload
+from app.services.retrieval import (
+    retrieve_srd_chunks,
+    source_payload,
+    turn_rules_query,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +68,10 @@ SYSTEM_PROMPT = f"""Ты — ведущий настольной ролевой 
 и не ссылайся на несуществующие разделы.
 Обычное описание окружения не требует проверки: если проверка не выполнялась,
 просто опиши, что персонаж видит, слышит и чувствует.
-Ссылайся на разделы SRD в квадратных скобках, только если используешь предоставленный фрагмент.
+Ссылайся на разделы SRD в квадратных скобках, только если фрагмент действительно
+подтверждает конкретное правило, которое ты применяешь. Отсутствие ссылок — нормальный
+ответ: не вставляй номера ссылок только потому, что фрагменты переданы, и не упоминай SRD,
+если ни один фрагмент не использован.
 Никогда не придумывай броски, значения d20, модификаторы или сложность.
 Если в запросе передан результат проверки, используй именно его и не меняй механику.
 Если намерение игрока неоднозначно, задай короткий уточняющий вопрос вместо выдуманной проверки.
@@ -161,7 +168,7 @@ def _format_premise(premise: str | None) -> str:
 def _format_intent(kind: str | None) -> str:
     if kind == "check":
         return (
-            "Сервер уже выполнил проверку поиска по намерению игрока: "
+            "Сервер уже выполнил проверку по намерению игрока: "
             "используй результат ниже и не меняй механику."
         )
     if kind == "ambiguous":
@@ -596,17 +603,21 @@ async def run_turn(
         limit=settings.recent_message_limit,
     )
     chunks: list[SrdChunk] = []
-    try:
-        chunks = await retrieve_srd_chunks(
-            db,
-            embeddings,
-            user_message.content,
-            limit=settings.retrieval_top_k,
-        )
-    except ProviderError as exc:
-        logger.warning(
-            "Поиск по SRD недоступен, отвечаю без источников: %s", exc
-        )
+    rules_query = turn_rules_query(user_message.content, roll)
+    if rules_query is not None:
+        try:
+            chunks = await retrieve_srd_chunks(
+                db,
+                embeddings,
+                rules_query,
+                limit=settings.retrieval_top_k,
+                max_distance=settings.retrieval_max_distance,
+                relative_margin=settings.retrieval_relative_margin,
+            )
+        except ProviderError as exc:
+            logger.warning(
+                "Поиск по SRD недоступен, отвечаю без источников: %s", exc
+            )
     sources = _sources_payload(chunks)
     prompt = _chat_messages(
         history,

@@ -1,10 +1,105 @@
 from __future__ import annotations
 
+import logging
+import re
+from typing import Any
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import SrdChunk
 from app.services.llm import EmbeddingProvider
+
+logger = logging.getLogger(__name__)
+
+CHECK_RULES_QUERIES: dict[str, str] = {
+    "Investigation": (
+        "Investigation skill, searching for hidden objects, clues, secret doors "
+        "and traps, ability checks"
+    ),
+    "Perception": (
+        "Perception skill, noticing hidden creatures or objects, passive "
+        "Perception, ability checks"
+    ),
+    "Intimidation": (
+        "Social Interaction, Influence action, Intimidation skill, Hostile "
+        "attitude, Charisma check"
+    ),
+    "Persuasion": (
+        "Social Interaction, Influence action, Persuasion skill, Charisma check"
+    ),
+    "Deception": (
+        "Social Interaction, Influence action, Deception skill, Charisma check"
+    ),
+}
+
+
+def check_rules_query(roll: dict[str, Any] | None) -> str | None:
+    if roll is None:
+        return None
+    skill = roll.get("skill")
+    if skill:
+        return CHECK_RULES_QUERIES.get(
+            skill, f"{skill} skill, ability checks, difficulty class"
+        )
+    return "Ability checks, d20 roll, difficulty class, skill checks"
+
+
+SPELL_QUERY_SUFFIX = (
+    "ranged spell attack, necrotic damage, casting time, bonus action"
+)
+GENERIC_RULES_QUERY = (
+    "Ability checks, saving throws, difficulty class, d20 roll, "
+    "Actions in Combat, Bonus Action"
+)
+_RULES_TERM_STOPWORDS = {"srd", "dnd", "npc", "gm", "dc", "ac", "hp"}
+
+_MECHANIC_HINT = re.compile(
+    r"(?:"
+    r"\b(?:касту|каста|касти|накладыва|заклинани|спелл)\w*"
+    r"|\b(?:бонусн\w*|основн\w*)\s+действи\w*"
+    r"|\bреакци\w*"
+    r"|\bатак\w*"
+    r"|\bбросок\s+атаки"
+    r"|\bспасброс\w*"
+    r"|\bсложност\w*"
+    r"|\b(?:урон|урона|урону|уроном|уроне)\b"
+    r"|\b(?:как\s+работает|по\s+правилам|что\s+говорит\s+srd)\b"
+    r")"
+)
+
+_LATIN_TERMS = re.compile(
+    r"[A-Za-z][A-Za-z0-9'’\-]*(?:\s+[A-Za-z][A-Za-z0-9'’\-]*)*"
+)
+
+
+def turn_rules_query(text: str, roll: dict[str, Any] | None) -> str | None:
+    if roll is not None:
+        return check_rules_query(roll)
+    normalized = text.casefold().replace("ё", "е")
+    if _MECHANIC_HINT.search(normalized) is None:
+        return None
+    terms: list[str] = []
+    seen: set[str] = set()
+    for match in _LATIN_TERMS.findall(text):
+        term = match.strip()
+        key = term.casefold()
+        if (
+            len(term) < 3
+            or any(char.isdigit() for char in term)
+            or key in _RULES_TERM_STOPWORDS
+            or key in seen
+        ):
+            continue
+        seen.add(key)
+        terms.append(term.title())
+    if not terms:
+        return GENERIC_RULES_QUERY
+    return (
+        ", ".join(term + " spell description" for term in terms[:5])
+        + ", "
+        + SPELL_QUERY_SUFFIX
+    )
 
 
 async def retrieve_srd_chunks(
@@ -13,6 +108,8 @@ async def retrieve_srd_chunks(
     query: str,
     *,
     limit: int,
+    max_distance: float,
+    relative_margin: float,
 ) -> list[SrdChunk]:
     query = query.strip()
     if not query:
@@ -23,10 +120,43 @@ async def retrieve_srd_chunks(
         return []
 
     distance = SrdChunk.embedding.cosine_distance(vectors[0])
-    result = await db.scalars(
-        select(SrdChunk).order_by(distance, SrdChunk.id).limit(limit)
+    result = await db.execute(
+        select(SrdChunk, distance.label("distance"))
+        .order_by(distance, SrdChunk.id)
+        .limit(limit)
     )
-    return list(result)
+    candidates = [(row[0], float(row[1])) for row in result.all()]
+    if not candidates:
+        return []
+
+    best = min(candidate_distance for _, candidate_distance in candidates)
+    kept: list[SrdChunk] = []
+    for chunk, candidate_distance in candidates:
+        is_kept = (
+            candidate_distance <= max_distance
+            and candidate_distance <= best + relative_margin
+        )
+        logger.info(
+            "SRD retrieval candidate id=%s section=%s title=%s "
+            "distance=%.4f kept=%s",
+            chunk.id,
+            chunk.section,
+            chunk.title,
+            candidate_distance,
+            is_kept,
+        )
+        if is_kept:
+            kept.append(chunk)
+
+    logger.info(
+        "SRD retrieval summary best=%.4f limit=%d candidates=%d kept=%d dropped=%d",
+        best,
+        limit,
+        len(candidates),
+        len(kept),
+        len(candidates) - len(kept),
+    )
+    return kept
 
 
 def source_payload(chunk: SrdChunk) -> dict[str, str]:
