@@ -110,6 +110,50 @@ export interface InventoryItem {
   name: string;
   quantity: number;
   notes: string | null;
+  catalog_item_id: string | null;
+}
+
+export interface CatalogItemProperties {
+  weapon_category: string | null;
+  armor_category: string | null;
+  damage: string | null;
+  traits: string[];
+  mastery: string | null;
+  weight: string | null;
+  cost: string | null;
+  finesse: boolean;
+  ranged: boolean;
+  requires_attunement: boolean;
+  armor_class: string | null;
+  strength: string | null;
+  stealth_disadvantage: boolean;
+  classes: string[];
+  concentration: boolean;
+  ritual: boolean;
+  material: boolean;
+}
+
+export type CatalogCategory = "weapon" | "armor" | "gear" | "spell";
+
+export interface CatalogItem {
+  id: string;
+  category: CatalogCategory;
+  name: string;
+  name_ru: string | null;
+  level: number | null;
+  school: string | null;
+  properties: CatalogItemProperties;
+  license: string;
+}
+
+export interface CatalogQuery {
+  category?: CatalogCategory;
+  q?: string;
+  limit?: number;
+}
+
+export interface CatalogList {
+  items: CatalogItem[];
 }
 
 export interface CharacterSpell {
@@ -131,6 +175,7 @@ export interface InventoryItemInput {
   name: string;
   quantity: number;
   notes: string | null;
+  catalog_item_id: string | null;
 }
 
 export interface CharacterSpellInput {
@@ -144,6 +189,14 @@ export interface CharacterAttackInput {
   attack_bonus: number;
   damage: string;
   notes: string | null;
+}
+
+export interface DerivedAttack {
+  name: string;
+  attack_bonus: number;
+  damage: string;
+  ability: "strength" | "dexterity";
+  catalog_item_id: string | null;
 }
 
 export interface Character {
@@ -169,13 +222,14 @@ export interface Character {
   inventory: InventoryItem[];
   spells: CharacterSpell[];
   attacks: CharacterAttack[];
+  derived_attacks: DerivedAttack[];
   created_at: string;
   updated_at: string;
 }
 
 export type CharacterSummary = Omit<
   Character,
-  "inventory" | "spells" | "attacks"
+  "inventory" | "spells" | "attacks" | "derived_attacks"
 >;
 
 export interface CampaignSummary {

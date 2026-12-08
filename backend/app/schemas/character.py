@@ -102,6 +102,7 @@ class CharacterSheetEntryIn(BaseModel):
 
 class CharacterItemIn(CharacterSheetEntryIn):
     quantity: int = Field(ge=0, le=9999)
+    catalog_item_id: uuid.UUID | None = None
 
 
 class CharacterSpellIn(CharacterSheetEntryIn):
@@ -131,6 +132,14 @@ class CharacterAttackPublic(CharacterAttackIn):
     model_config = ConfigDict(from_attributes=True)
 
 
+class DerivedAttack(BaseModel):
+    name: str
+    attack_bonus: int
+    damage: str
+    ability: Literal["strength", "dexterity"]
+    catalog_item_id: uuid.UUID | None = None
+
+
 class CharacterSheetUpdate(BaseModel):
     inspiration: bool | None = None
     inventory: list[CharacterItemIn] | None = Field(
@@ -150,6 +159,7 @@ class CharacterPublic(CharacterBase):
     inventory: list[CharacterItemPublic] = Field(default_factory=list)
     spells: list[CharacterSpellPublic] = Field(default_factory=list)
     attacks: list[CharacterAttackPublic] = Field(default_factory=list)
+    derived_attacks: list[DerivedAttack] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

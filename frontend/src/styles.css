@@ -660,6 +660,47 @@ summary:focus-visible {
   white-space: nowrap;
 }
 
+.catalog-picker,
+.derived-attacks {
+  margin: 0.9rem 0 1rem;
+  padding: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.catalog-picker h4,
+.derived-attacks h4 {
+  margin: 0 0 0.6rem;
+  font-size: 0.95rem;
+}
+
+.catalog-picker input {
+  min-width: 12rem;
+}
+
+.catalog-results {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.7rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.catalog-results li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.catalog-results small {
+  display: block;
+}
+
 .inspiration-notice {
   border-color: rgb(215 168 91 / 45%);
   background: rgb(215 168 91 / 12%);

@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api, ApiError } from "./api";
 import { CharacterOverview, clampHp } from "./CharacterOverview";
 import type {
+  CatalogCategory,
+  CatalogItem,
   Character,
   CharacterAttackInput,
   CharacterSheetUpdatePayload,
   CharacterSpellInput,
   CharacterSummary,
+  DerivedAttack,
   InventoryItemInput,
 } from "./types";
 
@@ -45,6 +49,15 @@ const MAX_SHEET_ROWS = 100;
 const NAME_MAX_LENGTH = 120;
 const NOTES_MAX_LENGTH = 1000;
 const DAMAGE_MAX_LENGTH = 100;
+
+const CATEGORY_LABELS: Record<CatalogCategory, string> = {
+  weapon: "Оружие",
+  armor: "Доспехи",
+  gear: "Снаряжение",
+  spell: "Заклинания",
+};
+
+const INVENTORY_CATEGORIES: CatalogCategory[] = ["weapon", "armor", "gear"];
 
 const INVENTORY_FIELDS: ListField[] = [
   {
@@ -111,9 +124,11 @@ function numberValue(value: string | undefined): number {
 }
 
 function makeRow(fields: ListField[], values: Record<string, string> = {}) {
-  const initial: Record<string, string> = {};
+  const initial: Record<string, string> = { ...values };
   for (const field of fields) {
-    initial[field.key] = values[field.key] ?? "";
+    if (initial[field.key] === undefined) {
+      initial[field.key] = "";
+    }
   }
   return { uid: crypto.randomUUID(), values: initial };
 }
@@ -124,6 +139,7 @@ function toInventoryRows(character: Character): DraftRow[] {
       name: item.name,
       quantity: String(item.quantity),
       notes: item.notes ?? "",
+      catalog_item_id: item.catalog_item_id ?? "",
     }),
   );
 }
@@ -271,11 +287,33 @@ export function CharacterSheetPage() {
       name: row.values.name ?? "",
       quantity: numberValue(row.values.quantity),
       notes: nullableText(row.values.notes),
+      catalog_item_id: row.values.catalog_item_id
+        ? row.values.catalog_item_id
+        : null,
     }));
     const updated = await runUpdate({ inventory });
     if (updated) {
       setInventoryDraft(toInventoryRows(updated));
     }
+  }
+
+  function addCatalogItem(item: CatalogItem) {
+    if (inventoryDraft.length >= MAX_SHEET_ROWS) {
+      setActionError(
+        `В инвентаре уже ${MAX_SHEET_ROWS} строк — лимит листа исчерпан.`,
+      );
+      return;
+    }
+    setInventoryDraft((rows) => [
+      ...rows,
+      makeRow(INVENTORY_FIELDS, {
+        name: item.name,
+        quantity: "1",
+        notes: "",
+        catalog_item_id: item.id,
+      }),
+    ]);
+    setActionError(null);
   }
 
   async function saveSpells(rows: DraftRow[]) {
@@ -405,6 +443,13 @@ export function CharacterSheetPage() {
           onSave={saveInventory}
           pending={pending}
           saveLabel="Сохранить инвентарь"
+          extra={
+            <CatalogPicker
+              categories={INVENTORY_CATEGORIES}
+              disabled={pending}
+              onAdd={addCatalogItem}
+            />
+          }
         />
       )}
 
@@ -431,6 +476,7 @@ export function CharacterSheetPage() {
           onSave={saveAttacks}
           pending={pending}
           saveLabel="Сохранить атаки"
+          extra={<DerivedAttackList attacks={character.derived_attacks ?? []} />}
         />
       )}
     </div>
@@ -446,6 +492,7 @@ function SheetListEditor({
   onSave,
   pending,
   saveLabel,
+  extra,
 }: {
   title: string;
   hint: string;
@@ -455,6 +502,7 @@ function SheetListEditor({
   onSave: (rows: DraftRow[]) => Promise<void>;
   pending: boolean;
   saveLabel: string;
+  extra?: ReactNode;
 }) {
   function updateCell(index: number, key: string, value: string) {
     onRowsChange(
@@ -470,6 +518,7 @@ function SheetListEditor({
     <section className="card">
       <h3>{title}</h3>
       <p className="muted small">{hint}</p>
+      {extra}
 
       {rows.length === 0 ? (
         <p className="muted">Пока пусто. Добавьте первую строку.</p>
@@ -544,5 +593,188 @@ function SheetListEditor({
         </button>
       </div>
     </section>
+  );
+}
+
+function catalogCategoryLabel(category: CatalogCategory): string {
+  return CATEGORY_LABELS[category];
+}
+
+function CatalogPicker({
+  categories,
+  onAdd,
+  disabled,
+}: {
+  categories: CatalogCategory[];
+  onAdd: (item: CatalogItem) => void;
+  disabled: boolean;
+}) {
+  const [category, setCategory] = useState<CatalogCategory | "">("");
+  const [query, setQuery] = useState("");
+  const [items, setItems] = useState<CatalogItem[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const requestRef = useRef(0);
+
+  function resetResults() {
+    requestRef.current += 1;
+    setItems([]);
+    setSearched(false);
+    setSearchError(null);
+    setSearching(false);
+  }
+
+  async function search() {
+    const token = ++requestRef.current;
+    setSearching(true);
+    setSearchError(null);
+    try {
+      const result = await api.catalog({
+        category: category || undefined,
+        q: query.trim() || undefined,
+        limit: 20,
+      });
+      if (token !== requestRef.current) {
+        return;
+      }
+      setItems(result.items);
+      setSearched(true);
+    } catch (failure) {
+      if (token === requestRef.current) {
+        setSearchError(errorMessage(failure));
+      }
+    } finally {
+      if (token === requestRef.current) {
+        setSearching(false);
+      }
+    }
+  }
+
+  return (
+    <div className="catalog-picker">
+      <h4>Добавить из каталога SRD</h4>
+      <div className="button-row">
+        <select
+          value={category}
+          aria-label="Категория каталога"
+          disabled={disabled || searching}
+          onChange={(event) => {
+            resetResults();
+            setCategory(event.target.value as CatalogCategory | "");
+          }}
+        >
+          <option value="">Все категории</option>
+          {categories.map((key) => (
+            <option key={key} value={key}>
+              {CATEGORY_LABELS[key]}
+            </option>
+          ))}
+        </select>
+        <input
+          value={query}
+          placeholder="Название (англ.)"
+          aria-label="Поиск по каталогу"
+          maxLength={120}
+          disabled={disabled || searching}
+          onChange={(event) => {
+            resetResults();
+            setQuery(event.target.value);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              void search();
+            }
+          }}
+        />
+        <button
+          className="button ghost"
+          type="button"
+          disabled={disabled || searching}
+          onClick={() => void search()}
+        >
+          {searching ? "Ищем..." : "Найти"}
+        </button>
+      </div>
+      {searchError && <p className="alert error">{searchError}</p>}
+      {searched && items.length === 0 && (
+        <p className="muted small">
+          Ничего не найдено. Каталог мог не быть импортирован на сервере.
+        </p>
+      )}
+      {items.length > 0 && (
+        <ul className="catalog-results">
+          {items.map((item) => (
+            <li key={item.id}>
+              <span>
+                {item.name}
+                <small className="muted">
+                  {" "}
+                  {catalogCategoryLabel(item.category)}
+                  {item.properties.damage
+                    ? ` · ${item.properties.damage}`
+                    : ""}
+                  {item.properties.cost ? ` · ${item.properties.cost}` : ""}
+                </small>
+              </span>
+              <button
+                className="button ghost"
+                type="button"
+                disabled={disabled || searching}
+                aria-label={`Добавить ${item.name}`}
+                onClick={() => onAdd(item)}
+              >
+                Добавить
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function DerivedAttackList({ attacks }: { attacks: DerivedAttack[] }) {
+  return (
+    <div className="derived-attacks">
+      <h4>Атаки из каталога (рассчитано сервером)</h4>
+      {attacks.length === 0 ? (
+        <p className="muted small">
+          Связанных с каталогом атак нет. Добавьте оружие из каталога в
+          инвентарь и сохраните лист.
+        </p>
+      ) : (
+        <div className="sheet-table-wrap">
+          <table className="sheet-table">
+            <thead>
+              <tr>
+                <th>Оружие</th>
+                <th>Бонус</th>
+                <th>Урон</th>
+                <th>Характеристика</th>
+              </tr>
+            </thead>
+            <tbody>
+              {attacks.map((attack, index) => (
+                <tr
+                  key={`${attack.catalog_item_id ?? attack.name}-${index}`}
+                >
+                  <td>{attack.name}</td>
+                  <td>
+                    {attack.attack_bonus >= 0 ? "+" : ""}
+                    {attack.attack_bonus}
+                  </td>
+                  <td>{attack.damage}</td>
+                  <td>
+                    {attack.ability === "dexterity" ? "Ловкость" : "Сила"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
   );
 }

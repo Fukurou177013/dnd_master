@@ -4,6 +4,7 @@ from app.models.campaign import (
     CampaignMessage,
     SrdChunk,
 )
+from app.models.catalog import CatalogItem
 from app.models.character import (
     Character,
     CharacterAttack,
@@ -17,6 +18,7 @@ __all__ = [
     "Campaign",
     "CampaignMemory",
     "CampaignMessage",
+    "CatalogItem",
     "Character",
     "CharacterAttack",
     "CharacterItem",

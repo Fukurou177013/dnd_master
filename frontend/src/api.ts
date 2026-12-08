@@ -4,6 +4,8 @@ import type {
   CampaignExchange,
   CampaignMessage,
   CampaignSummary,
+  CatalogList,
+  CatalogQuery,
   Character,
   CharacterCreatePayload,
   CharacterOptions,
@@ -99,6 +101,23 @@ export const api = {
   me: () => request<User>("/auth/me"),
 
   characterOptions: () => request<CharacterOptions>("/rules/character-options"),
+
+  catalog: (params: CatalogQuery = {}) => {
+    const search = new URLSearchParams();
+    if (params.category) {
+      search.set("category", params.category);
+    }
+    if (params.q) {
+      search.set("q", params.q);
+    }
+    if (params.limit !== undefined) {
+      search.set("limit", String(params.limit));
+    }
+    const suffix = search.toString();
+    return request<CatalogList>(
+      `/rules/catalog${suffix ? `?${suffix}` : ""}`,
+    );
+  },
 
   rollAbilityScores: () =>
     request<AbilityScoreRoll>("/rules/ability-scores/roll", { method: "POST" }),

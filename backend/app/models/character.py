@@ -20,6 +20,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
+from app.models.catalog import CatalogItem
 
 
 class Character(Base):
@@ -127,8 +128,15 @@ class CharacterItem(Base):
     name: Mapped[str] = mapped_column(String(120))
     quantity: Mapped[int] = mapped_column(Integer)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    catalog_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("catalog_items.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     character: Mapped[Character] = relationship(back_populates="items")
+    catalog_item: Mapped[CatalogItem | None] = relationship(lazy="raise")
 
 
 class CharacterSpell(Base):

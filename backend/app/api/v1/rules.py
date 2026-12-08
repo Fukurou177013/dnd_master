@@ -1,12 +1,17 @@
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.config import settings
+from app.db.session import get_db
 from app.models import User
+from app.rules.catalog import CatalogCategory
 from app.rules.character_options import character_options
+from app.schemas.catalog import CatalogItemPublic, CatalogList
 from app.schemas.character import AbilityScoreRoll
+from app.services.catalog import list_catalog_items
 from app.services.dice import (
     RollGenerator,
     get_roll_generator,
@@ -17,6 +22,7 @@ router = APIRouter(prefix="/rules", tags=["rules"])
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
 Rolls = Annotated[RollGenerator, Depends(get_roll_generator)]
+DbSession = Annotated[AsyncSession, Depends(get_db)]
 
 
 @router.get("/character-options")
@@ -25,6 +31,26 @@ async def get_character_options(current_user: CurrentUser) -> dict[str, Any]:
     options = character_options()
     options["limits"] = {"max_message_length": settings.max_message_length}
     return options
+
+
+@router.get("/catalog", response_model=CatalogList)
+async def get_catalog(
+    current_user: CurrentUser,
+    db: DbSession,
+    category: CatalogCategory | None = None,
+    q: Annotated[str | None, Query(max_length=120)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> CatalogList:
+    del current_user
+    items = await list_catalog_items(
+        db,
+        category=category,
+        query=q,
+        limit=limit,
+    )
+    return CatalogList(
+        items=[CatalogItemPublic.model_validate(item) for item in items]
+    )
 
 
 @router.post("/ability-scores/roll", response_model=AbilityScoreRoll)

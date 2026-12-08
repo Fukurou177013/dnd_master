@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import CatalogItem
+from app.rules.catalog import CatalogCategory, CatalogReferenceError
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def list_catalog_items(
+    db: AsyncSession,
+    *,
+    category: CatalogCategory | None,
+    query: str | None,
+    limit: int,
+) -> list[CatalogItem]:
+    statement = select(CatalogItem)
+    if category is not None:
+        statement = statement.where(CatalogItem.category == category)
+    if query and query.strip():
+        pattern = f"%{_escape_like(query.strip())}%"
+        statement = statement.where(
+            or_(
+                CatalogItem.name.ilike(pattern, escape="\\"),
+                CatalogItem.name_ru.ilike(pattern, escape="\\"),
+            )
+        )
+    statement = statement.order_by(
+        CatalogItem.name,
+        CatalogItem.category,
+        CatalogItem.level,
+    ).limit(limit)
+    result = await db.scalars(statement)
+    return list(result)
+
+
+async def validate_catalog_ids(
+    db: AsyncSession,
+    catalog_ids: set[uuid.UUID],
+) -> None:
+    if not catalog_ids:
+        return
+    found = set(
+        (
+            await db.scalars(
+                select(CatalogItem.id).where(CatalogItem.id.in_(catalog_ids))
+            )
+        ).all()
+    )
+    if catalog_ids - found:
+        raise CatalogReferenceError("Неизвестный предмет каталога")

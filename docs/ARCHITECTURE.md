@@ -1,7 +1,7 @@
 # D&D Master: архитектура проекта
 
 **Статус:** канонический документ для coding-агента.
-**Обновлено:** 2026-12-03, сверено с кодом в `backend/app`, `frontend/src`, `backend/tests`.
+**Обновлено:** 2026-12-08, сверено с кодом в `backend/app`, `frontend/src`, `backend/tests`.
 **Правило:** если этот файл расходится с кодом или тестами — правда в коде; обнови этот файл в той же задаче.
 
 ## 1. Что это
@@ -49,12 +49,16 @@ backend/
     core/loop.py           selector event loop для Windows
     db/                    Base, async-подключение
     models/                users, sessions, characters (+ items/spells/attacks),
-                           campaigns, campaign_memories, campaign_messages, srd_chunks
+                           campaigns, campaign_memories, campaign_messages, srd_chunks,
+                           catalog_items
     rules/character_options.py  виды, классы, навыки, расчёты, валидация
     rules/intent.py     детерминированное распознавание проверки в свободном тексте
+    rules/catalog.py    категории каталога SRD и ошибки ссылок
+    rules/attacks.py    derived_attacks из связанного оружия каталога
     schemas/               Pydantic-контракты API
     services/
       auth.py sessions.py characters.py campaigns.py
+      catalog.py          поиск по каталогу и валидация catalog_item_id
       dice.py              d20 и проверки
       content_policy.py    regex-слой и безопасный отказ
       moderation.py        regex + облачная LLM-модерация с fail-open
@@ -65,8 +69,12 @@ backend/
       rate_limit.py        лимит сообщений в памяти процесса
     scripts/import_srd.py  разбиение корпуса, импорт и пересчёт (--reembed) embeddings;
                            повтор на 429/таймауте с учётом Retry-After
+    scripts/parse_catalog.py   dev-time разбор SRD в детерминированные JSONL каталога
+                               (LF, строгая проверка объёма: 38/13/82/342)
+    scripts/import_catalog.py  идемпотентный импорт JSONL в catalog_items
   alembic/                 миграции схемы
   data/srd/                локальный корпус SRD (не в Git, ~1.6 МБ)
+  data/catalog/            JSONL каталога SRD (в Git; корпуса в CI нет)
   tests/                   pytest + fake-провайдеры
 frontend/src/              api.ts, AuthContext, CharacterSheetPage, страницы, types.ts
 start.bat                  запуск БД + backend + frontend; `start.bat stop`
@@ -183,6 +191,7 @@ OPENCODE_GO_POLICY.md      политика провайдера
 | `GET/PATCH/DELETE /characters/{id}` | чтение, изменение, удаление |
 | `PATCH /characters/{id}/sheet` | вдохновение, инвентарь, заклинания и атаки листа |
 | `GET /rules/character-options` | доступные виды, классы, предыстории, навыки |
+| `GET /rules/catalog?category=&q=&limit=` | каталог SRD: оружие, доспехи, снаряжение, заклинания |
 | `POST /rules/ability-scores/roll` | серверный бросок 4d6 без худшего кубика для характеристик |
 | `GET/POST /campaigns` | список и создание личной кампании; `POST` вызывает LLM для вступления |
 | `GET/DELETE /campaigns/{id}` | чтение и удаление |
@@ -221,6 +230,24 @@ OPENCODE_GO_POLICY.md      политика провайдера
 сводку по персонажам без `inventory/spells/attacks`; полный лист — только в
 `GET /characters/{id}`.
 
+`GET /rules/catalog` доступен после входа и не требует владельца: `category` —
+`weapon`, `armor`, `gear` или `spell`; `q` ищет подстроку без учёта регистра по
+`name` и `name_ru`; `limit` — 1..100 (по умолчанию 20). Порядок детерминирован по
+имени. Пустой каталог (импорт ещё не выполнен) — это `200` с `{"items": []}`, не
+ошибка. Поле `properties` типизировано и не отдаёт сырой JSONB со служебной
+атрибуцией. Endpoint не вызывает embeddings.
+`PATCH /characters/{id}/sheet` принимает у строки инвентаря необязательный
+`catalog_item_id`; неизвестный id даёт `422` с русским сообщением, `null` допустим
+для ручных строк. Список инвентаря заменяется целиком, поэтому клиент обязан
+вернуть `catalog_item_id` при каждом сохранении: старые клиенты без этого поля
+совместимы, но связь с каталогом у их строк теряется и `derived_attacks` не
+появляется. `GET /characters/{id}` дополнительно отдаёт вычисляемое поле
+`derived_attacks` (его нет в БД): для строк инвентаря, связанных с оружием каталога,
+сервер считает `attack_bonus = proficiency_bonus + modifier` (DEX для дальнобойного
+оружия, большее из STR/DEX для `finesse`, иначе STR) и берёт `damage` из каталога.
+Строки с `quantity = 0` пропускаются. `character_attacks` остаётся описательным и
+не меняется; `GET /characters` сводку не расширяет.
+
 ## 6. Данные
 
 - `users` — email в нижнем регистре, Argon2-хеш пароля.
@@ -238,7 +265,14 @@ OPENCODE_GO_POLICY.md      политика провайдера
   Строки без `data.background_ability_bonus` считаются legacy с нулевым бонусом.
   `inspiration` — отдельная булева колонка (флаг награды), а не часть JSONB.
 - `character_items` — строки инвентаря персонажа: `position`, `name`, `quantity`,
-  необязательные `notes`; FK на `characters.id` с `ON DELETE CASCADE`.
+  необязательные `notes` и `catalog_item_id` (nullable FK на `catalog_items.id`,
+  `ON DELETE SET NULL`); FK на `characters.id` с `ON DELETE CASCADE`.
+- `catalog_items` — канонический справочник SRD, без embeddings: `category`
+  (`weapon`/`armor`/`gear`/`spell`), английский `name`, nullable `name_ru`,
+  `level`/`school` для заклинаний, `properties` JSONB (урон, свойства, mastery,
+  вес, цена, finesse, классы заклинаний, атрибуция CC BY 4.0), уникальный
+  `chunk_key`, `license`. Данные приходят только из закоммиченных
+  `backend/data/catalog/*.jsonl`, а не из корпуса SRD.
 - `character_spells` — строки заклинаний персонажа: `position`, `name`, `level` (0..9),
   `notes`.
 - `character_attacks` — `position`, `name`, `attack_bonus` (−10..30), `damage` (текст),
@@ -283,7 +317,14 @@ OPENCODE_GO_POLICY.md      политика провайдера
 11. Вдохновение — серверный флаг-награда, а не бросок и не решение мастера: отдельная
     модель-арбитр возвращает только строгий JSON, сервер валидирует его и применяет
     один раз за ход; при ошибке награда не выдаётся. Инвентарь, заклинания и атаки —
-    описательные заметки игрока без серверных бросков и вычислений урона.
+    описательные заметки игрока без серверных бросков и вычислений урона. Если строка
+    инвентаря связана с оружием каталога, сервер сам считает `derived_attacks`
+    (профишнси + модификатор STR/DEX: DEX для дальнобойного, большее из STR/DEX
+    для `finesse`), но d20 по ним не бросает.
+12. Каталог SRD — канонический справочник: категория, имя и свойства приходят только
+    из закоммиченного JSONL и таблицы `catalog_items`; клиент не подменяет урон и
+    свойства. Каталог не использует embeddings и не участвует в retrieval; атрибуция
+    CC BY 4.0 сохраняется в JSONL и в поле `license`.
 
 ## 8. Конфигурация (значения по умолчанию)
 
@@ -309,6 +350,15 @@ OPENCODE_GO_POLICY.md      политика провайдера
 | `MODERATION_TIMEOUT_SECONDS` | 15 | таймаут модератора |
 | `MODERATION_MAX_TOKENS` | 200 | лимит ответа модератора |
 | `MODERATION_TEMPERATURE` | 0.0 | детерминированный вердикт |
+
+Каталог SRD не добавляет переменных `.env`. Развёртывание каталога — два шага после
+миграции: `uv run alembic upgrade head`, затем из `backend`
+`uv run python -m app.scripts.import_catalog` (идемпотентный upsert по `chunk_key`).
+По умолчанию импорт удаляет записи, чьих `chunk_key` нет в JSONL, чтобы каталог
+совпадал с файлами; `--keep-stale` оставляет их. Удаление записи каталога обнуляет
+`character_items.catalog_item_id` через `ON DELETE SET NULL`. Если импорт не выполнен,
+`GET /rules/catalog` отдаёт пустой список, а `derived_attacks` — `[]`; это описанное
+состояние развёртывания, а не ошибка старта.
 
 Активный `backend/.env` переопределяет локальные defaults: Console
 `https://opencode.ai/inference/openai/v1`, `glm-5.3` / `glm-5.3-flash`,
@@ -379,10 +429,19 @@ per-request timeout, отклонение вырожденных ответов 
 проверки прикрепляет описания заклинаний), детерминированный признак механики,
 социальные намерения и регрессии на тексты из игрового лога, а также реимпорт
 `--reembed`.
+Каталог SRD покрыт отдельно (`tests/test_catalog.py`): разбор фикстурных таблиц
+оружия/доспехов/снаряжения/заклинаний (включая bold-уровни Paladin, non-bold
+таблицу Cleric и слияние классов), детерминизм JSONL с LF, явный отказ парсера
+без якорей/таблиц и при несовпадении ожидаемого объёма (38/13/82/342),
+идемпотентный `load_catalog` (включая `prune` устаревших строк),
+фильтры/лимит/пустой каталог/`401` API, вычисление `derived_attacks`
+(Finesse → большее из STR/DEX, ranged → DEX, `quantity = 0` пропускается,
+legacy fallback профишнси), сохранение `catalog_item_id` при повторном `PATCH`,
+`422` на неизвестный id и неизменность сводки `GET /characters`.
 Реальный ключ модели для тестов не нужен. Alembic-миграции проверяются отдельно
 (`uv run alembic upgrade head`), потому что pytest создаёт схему из metadata.
 
-## 10. Известные ограничения (на 2026-12-03)
+## 10. Известные ограничения (на 2026-12-08)
 
 - Политика контента — best-effort: regex-слой плюс облачная LLM-модерация с fail-open.
   При сбое модератора остаётся только regex, поэтому сложные формулировки могут пройти,
@@ -401,10 +460,11 @@ per-request timeout, отклонение вырожденных ответов 
 - Детектор вырожденных ответов консервативен: одиночные цитаты служебных строк и
   смешение языков (латиница внутри русских слов) он не отсекает; их снижает только
   строка-запрет в системной инструкции.
-- Каталога SRD предметов, заклинаний и оружия нет: поля листа — свободные заметки
-  с проверкой формы. Combat engine, броски атак/урона, серверное разрешение попадания
-  заклинания и преимущество от вдохновения остаются в будущем: сейчас мастер описывает
-  попадание нарративно, без d20.
+- Каталог SRD оружия, доспехов, снаряжения и заклинаний теперь есть
+  (`catalog_items` + JSONL), но Magic Items A–Z (`requires_attunement`, редкость,
+  цены) отложены. `derived_attacks` считает только бонус атаки и урон из оружия;
+  бросков d20, структурированного состояния сцены, combat engine и преимущества
+  от вдохновения по-прежнему нет: попадание мастер описывает нарративно.
 - Формального стандарта сообщений коммитов нет.
 - `backend/data/srd/srd-5.2.1.md` — данные, а не документация: не читать целиком.
 
@@ -426,6 +486,8 @@ per-request timeout, отклонение вырожденных ответов 
 | Создание и ведение листа персонажа | `backend/app/rules/character_options.py`, `frontend/src/CharacterPage.tsx`, `frontend/src/CharacterForm.tsx` |
 | Лист персонажа: инвентарь, заклинания, атаки | `backend/app/models/character.py`, `backend/app/services/characters.py`, `backend/app/api/v1/characters.py`, `frontend/src/CharacterSheetPage.tsx` |
 | Импорт SRD | `backend/app/scripts/import_srd.py` |
+| Каталог SRD: парсер, JSONL и импорт | `backend/app/scripts/parse_catalog.py`, `backend/app/scripts/import_catalog.py`, `backend/data/catalog/` |
+| Каталог SRD: API, поиск и `derived_attacks` | `backend/app/api/v1/rules.py`, `backend/app/services/catalog.py`, `backend/app/rules/attacks.py`, `backend/app/schemas/catalog.py` |
 | Cookie-сессии и доступ | `backend/app/core/security.py`, `backend/app/api/deps.py` |
 | Frontend-запросы и типы | `frontend/src/api.ts`, `frontend/src/types.ts` |
 

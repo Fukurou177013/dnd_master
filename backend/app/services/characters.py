@@ -19,11 +19,12 @@ from app.schemas.character import (
     CharacterSpellIn,
     CharacterUpdate,
 )
+from app.services.catalog import validate_catalog_ids
 
 
 def _sheet_options() -> tuple:
     return (
-        selectinload(Character.items),
+        selectinload(Character.items).selectinload(CharacterItem.catalog_item),
         selectinload(Character.spells),
         selectinload(Character.attacks),
     )
@@ -111,6 +112,7 @@ def _replace_items(character: Character, inventory: list[CharacterItemIn]) -> No
             name=item.name,
             quantity=item.quantity,
             notes=item.notes,
+            catalog_item_id=item.catalog_item_id,
         )
         for index, item in enumerate(inventory)
     ]
@@ -154,6 +156,14 @@ async def update_character_sheet(
     if payload.inspiration is not None:
         character.inspiration = payload.inspiration
     if payload.inventory is not None:
+        await validate_catalog_ids(
+            db,
+            {
+                item.catalog_item_id
+                for item in payload.inventory
+                if item.catalog_item_id is not None
+            },
+        )
         _replace_items(character, payload.inventory)
     if payload.spells is not None:
         _replace_spells(character, payload.spells)

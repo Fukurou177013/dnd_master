@@ -94,7 +94,9 @@ def pytest_sessionstart(session) -> None:
 def clean_database():
     reset_rate_limits()
     with psycopg.connect(TEST_SYNC_DATABASE_URL, autocommit=True) as connection:
-        connection.execute("TRUNCATE TABLE users, srd_chunks CASCADE")
+        connection.execute(
+            "TRUNCATE TABLE users, srd_chunks, catalog_items CASCADE"
+        )
     yield
 
 
