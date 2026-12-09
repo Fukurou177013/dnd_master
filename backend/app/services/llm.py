@@ -160,8 +160,13 @@ def _is_degenerate(content: str, finish_reason: str | None) -> bool:
         for line in lines
         if (normalized := _normalize_fragment(line))
     )
-    if line_counts and max(line_counts.values()) >= 4:
-        return True
+    for normalized, count in line_counts.items():
+        if count >= 4:
+            return True
+        if count >= 2 and len(normalized) >= 8:
+            return True
+        if count >= 3 and len(normalized) >= 4:
+            return True
     if sum(1 for line in lines if len(line) <= 5) >= 12:
         return True
     if _has_repeated_fragment(

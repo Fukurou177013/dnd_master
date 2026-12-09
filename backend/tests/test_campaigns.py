@@ -16,6 +16,7 @@ from app.services.game_master import (
     INTRO_MAX_OUTPUT_TOKENS,
     TURN_MAX_OUTPUT_TOKENS,
     _ensure_assistant_message,
+    _has_fabricated_mechanics,
     _update_campaign_summary,
 )
 from app.services.llm import ProviderTimeoutError, ProviderUnavailableError
@@ -795,6 +796,139 @@ async def test_client_cannot_impose_check_or_dc(
     assert roll["dc"] == 15
     assert roll["skill"] == "Investigation"
     assert roll_generator.calls == 1
+
+
+def test_fabricated_attack_mechanics_are_detected() -> None:
+    answer = (
+        "Ты выхватываешь меч и обрушиваешь его на грузчика. "
+        "Итог атаки 17 против AC 10. Попадание!\n\n"
+        "Урон: 5 slashing.\n\n"
+        "**Инициатива:** ты бросил 17 — ты первый в этом раунде."
+    )
+    assert _has_fabricated_mechanics(answer) is True
+
+
+def test_fabricated_result_without_comparison_is_detected() -> None:
+    assert _has_fabricated_mechanics("Итог атаки: 17.") is True
+    assert _has_fabricated_mechanics("Итог атаки 17.") is True
+
+
+def test_narrative_and_rules_text_is_not_fabricated() -> None:
+    assert (
+        _has_fabricated_mechanics("Ты бросаешь взгляд на 2 стражников.")
+        is False
+    )
+    assert _has_fabricated_mechanics("Урон 1d8 + 3.") is False
+    assert _has_fabricated_mechanics("Бросьте d20 + 3.") is False
+
+
+def test_combat_fabrication_is_detected_even_with_server_roll() -> None:
+    answer = (
+        "Проверка Perception: итог 18. Ты также бьёшь грузчика: "
+        "итог атаки 17 против AC 10, урон 5."
+    )
+    assert (
+        _has_fabricated_mechanics(
+            answer,
+            {"d20": 18, "modifier": 3, "total": 21, "dc": 15},
+        )
+        is True
+    )
+
+
+def test_rules_explanation_without_results_is_not_fabricated() -> None:
+    answer = (
+        "Урон оружия записывается как 1d8, а DC проверки задаёт сервер. "
+        "Итог проверки сравнивается со сложностью 15. "
+        "Инициатива зависит от Ловкости."
+    )
+    assert _has_fabricated_mechanics(answer) is False
+
+
+async def test_master_fabricated_mechanics_is_retried(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_chat.answers = [
+        "Итог атаки 17 против AC 10. Урон: 5 slashing.",
+        "Ты замахиваешься мечом; исход пока не ясен.",
+    ]
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я атакую ближайшего грузчика.",
+            "client_message_id": "fabricated-attack",
+        },
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert (
+        exchange["assistant_message"]["content"]
+        == "Ты замахиваешься мечом; исход пока не ясен."
+    )
+    assert exchange["assistant_message"]["roll"] is None
+    assert len(fake_chat.answer_calls) == 2
+    assert (
+        "Предыдущий ответ выдумал механику"
+        in fake_chat.answer_calls[1][0].content
+    )
+
+
+async def test_master_fabrication_is_rejected_after_retry(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_chat.answers = [
+        "Итог атаки 17 против AC 10. Урон: 5 slashing.",
+        "Инициатива 12, урон 4.",
+    ]
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я атакую ближайшего грузчика.",
+            "client_message_id": "fabricated-attack-rejected",
+        },
+    )
+    assert response.status_code == 503
+    assert len(fake_chat.answer_calls) == 2
+    messages = (
+        await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
+    ).json()
+    assert messages[-1]["role"] == "user"
+
+
+async def test_combat_fabrication_with_server_roll_is_retried(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_chat.answers = [
+        (
+            "Итог проверки 20 против сложности 15. Ты также бьёшь грузчика: "
+            "итог атаки 17 против AC 10, урон 5."
+        ),
+        "Ты замахиваешься мечом; исход пока не ясен.",
+    ]
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я ищу следы на полу и атакую грузчика.",
+            "client_message_id": "fabricated-mixed-turn",
+        },
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert exchange["assistant_message"]["roll"] is not None
+    assert (
+        exchange["assistant_message"]["content"]
+        == "Ты замахиваешься мечом; исход пока не ясен."
+    )
+    assert len(fake_chat.answer_calls) == 2
 
 
 @pytest.mark.parametrize(

@@ -305,6 +305,32 @@ async def test_varied_narrative_is_not_degenerate() -> None:
     assert len(transport.requests) == 1
 
 
+def test_duplicated_footer_line_is_degenerate() -> None:
+    answer = (
+        "Багор — это длинный шест с крюком.\n\n"
+        "**Твоё действие?****\n\n"
+        "**Твоё действие?**"
+    )
+    assert _is_degenerate(answer, "stop") is True
+
+
+def test_repeated_short_wait_lines_are_degenerate() -> None:
+    answer = (
+        "| Боец | Инициатива |\n|---|---|\n| Сэр Калоглот | **17** |\n\n"
+        "Wait...\n\n"
+        "Таблица сбилась.\n\n"
+        "Wait...\n\n"
+        "Что за бред я несу?\n\n"
+        "Wait..."
+    )
+    assert _is_degenerate(answer, "stop") is True
+
+
+def test_single_footer_line_is_not_degenerate() -> None:
+    answer = "Багор — это длинный шест с крюком.\n\n**Твоё действие?**"
+    assert _is_degenerate(answer, "stop") is False
+
+
 def test_degenerate_footer_with_service_fragments_is_rejected() -> None:
     answer = (
         "Ты выходишь под дождь и слышишь шаги за спиной.\n\n"

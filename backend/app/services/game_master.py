@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from typing import Any
 
@@ -51,6 +52,53 @@ INTRO_MIN_LENGTH = 80
 INTRO_MAX_OUTPUT_TOKENS = 800
 TURN_MAX_OUTPUT_TOKENS = 800
 
+_RESULT_NUMBER = r"(?<![\w+\-−])(?<![+\-−]\s)\d+(?!\s*[dд]\d)"
+_RESULT_NUMBER_RE = re.compile(_RESULT_NUMBER)
+_ROLL_WORD_FORMS = (
+    r"(?:бросок|броска|броски|бросил|бросила|бросило|бросили|"
+    r"выбросил|выбросила|выбросило|выбросили)"
+)
+_ALWAYS_FABRICATION_PATTERNS = (
+    re.compile(
+        rf"\bитог\w*\s+атаки\b\s*[:=—–-]?\s*{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bпротив\s+ac\b\s*[:=—–-]?\s*{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bурон\w*\b[^\n.!?]{{0,15}}{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bинициатив\w*\b\s*[:=—–-]?\s*{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+)
+_ROLL_FABRICATION_PATTERNS = (
+    re.compile(
+        rf"\bитог\w*\s+(?:проверки|броска)\b\s*[:=—–-]?\s*{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bитог\b\s*[:=]\s*{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b{_ROLL_WORD_FORMS}\b[^\n.!?]{{0,25}}{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bd20\b[^\n.!?]{{0,20}}{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bпротив\s+(?:dc|сложност\w*)\b\s*[:=—–-]?\s*{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+)
+
 CONTENT_POLICY_PROMPT = """Допустимы мрачное взрослое фэнтези, уместная грубая лексика,
 повествовательное насилие и конфликты между вымышленными группами.
 Запрещены сексуальный контент с несовершеннолетними, груминг и эксплуатация,
@@ -73,6 +121,9 @@ SYSTEM_PROMPT = f"""Ты — ведущий настольной ролевой 
 ответ: не вставляй номера ссылок только потому, что фрагменты переданы, и не упоминай SRD,
 если ни один фрагмент не использован.
 Никогда не придумывай броски, значения d20, модификаторы или сложность.
+Если сервер не передал результат проверки или атаки, не называй исход: не описывай
+попадание, промах, урон, инициативу, AC или DC и не приводи числа механики.
+Опиши само действие и оставь результат открытым.
 Если в запросе передан результат проверки, используй именно его и не меняй механику.
 Если намерение игрока неоднозначно, задай короткий уточняющий вопрос вместо выдуманной проверки.
 Ты описываешь последствия, но не добавляешь новые проверки от себя.
@@ -135,7 +186,10 @@ def _format_summary(summary: dict[str, Any]) -> str:
 
 def _format_roll(roll: dict[str, Any] | None) -> str:
     if roll is None:
-        return "Проверка не выполнялась."
+        return (
+            "Проверка не выполнялась. Не называй d20, DC, AC, урон, "
+            "инициативу, попадание или промах и не выдумывай результат."
+        )
     skill = f" ({roll['skill']})" if roll.get("skill") else ""
     outcome = "успех" if roll["success"] else "провал"
     return (
@@ -317,6 +371,61 @@ async def _summarize(
     )
     parsed = extract_json_object(raw)
     return CampaignSummary.model_validate(parsed).model_dump()
+
+
+def _has_fabricated_mechanics(
+    content: str,
+    roll: dict[str, Any] | None = None,
+) -> bool:
+    patterns = _ALWAYS_FABRICATION_PATTERNS
+    if roll is None:
+        patterns = (*patterns, *_ROLL_FABRICATION_PATTERNS)
+    if any(pattern.search(content) for pattern in patterns):
+        return True
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        if "инициатив" not in line.casefold():
+            continue
+        window = " ".join(lines[index : index + 6])
+        if len(_RESULT_NUMBER_RE.findall(window)) >= 2:
+            return True
+    return False
+
+
+async def _complete_master(
+    chat: ChatProvider,
+    prompt: list[ChatMessage],
+    *,
+    roll: dict[str, Any] | None,
+) -> str:
+    max_tokens = max(settings.llm_max_output_tokens, TURN_MAX_OUTPUT_TOKENS)
+    answer = await chat.complete(
+        prompt,
+        temperature=settings.llm_temperature,
+        max_tokens=max_tokens,
+    )
+    if not _has_fabricated_mechanics(answer, roll):
+        return answer
+    logger.warning("Ответ мастера содержал выдуманную механику, повторяю запрос")
+    reminder = (
+        "\n\nПредыдущий ответ выдумал механику. Перепиши ответ без чисел "
+        "механики: не называй d20, DC, AC, инициативу, урон, попадание или "
+        "промах, если сервер не передал результат. Опиши только действие и сцену."
+    )
+    corrected_prompt = [
+        ChatMessage(role="system", content=f"{prompt[0].content}{reminder}"),
+        *prompt[1:],
+    ]
+    answer = await chat.complete(
+        corrected_prompt,
+        temperature=min(settings.llm_temperature + 0.2, 1.0),
+        max_tokens=max_tokens,
+    )
+    if _has_fabricated_mechanics(answer, roll):
+        raise ProviderUnavailableError(
+            "Мастер дал сбойный ответ, попробуйте ещё раз"
+        )
+    return answer
 
 
 def _to_public(message: CampaignMessage) -> CampaignMessagePublic:
@@ -633,11 +742,7 @@ async def run_turn(
     )
     await db.commit()
 
-    answer = await chat.complete(
-        prompt,
-        temperature=settings.llm_temperature,
-        max_tokens=max(settings.llm_max_output_tokens, TURN_MAX_OUTPUT_TOKENS),
-    )
+    answer = await _complete_master(chat, prompt, roll=roll)
     if (await moderate_content(answer, moderation)).blocked:
         logger.warning("Ответ мастера отклонён модерацией контента")
         answer = SAFE_REDIRECT

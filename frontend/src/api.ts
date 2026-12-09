@@ -151,8 +151,16 @@ export const api = {
   deleteCampaign: (id: string) =>
     request<void>(`/campaigns/${id}`, { method: "DELETE" }),
 
-  messages: (campaignId: string) =>
-    request<CampaignMessage[]>(`/campaigns/${campaignId}/messages`),
+  messages: (campaignId: string, limit?: number) => {
+    const search = new URLSearchParams();
+    if (limit !== undefined) {
+      search.set("limit", String(limit));
+    }
+    const suffix = search.toString();
+    return request<CampaignMessage[]>(
+      `/campaigns/${campaignId}/messages${suffix ? `?${suffix}` : ""}`,
+    );
+  },
 
   sendMessage: (campaignId: string, body: MessageRequest) =>
     request<CampaignExchange>(

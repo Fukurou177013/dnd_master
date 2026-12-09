@@ -524,7 +524,7 @@ function SheetListEditor({
         <p className="muted">Пока пусто. Добавьте первую строку.</p>
       ) : (
         <div className="sheet-table-wrap">
-          <table className="sheet-table">
+          <table className="sheet-table sheet-table--editor">
             <thead>
               <tr>
                 {fields.map((field) => (

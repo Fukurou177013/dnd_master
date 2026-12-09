@@ -29,6 +29,7 @@ class FakeChatProvider:
         self.fail_next: Exception | None = None
         self.fail_next_summary: Exception | None = None
         self.answer = "Мастер описывает исход. Источник: [1]."
+        self.answers: list[str] | None = None
         self.intro_response = DEFAULT_INTRO
         self.summary_response: str = DEFAULT_SUMMARY_JSON
 
@@ -84,6 +85,8 @@ class FakeChatProvider:
             return self.summary_response
         if is_intro:
             return self.intro_response
+        if self.answers:
+            return self.answers.pop(0)
         return self.answer
 
 

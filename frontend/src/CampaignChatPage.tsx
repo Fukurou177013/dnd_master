@@ -29,6 +29,20 @@ function signed(value: number): string {
   return value >= 0 ? `+${value}` : `${value}`;
 }
 
+const LOG_EXPORT_LIMIT = 500;
+
+function rollTitle(roll: Roll): string {
+  return `${roll.ability_label}${roll.skill ? ` · ${roll.skill}` : ""}`;
+}
+
+function rollDiceText(roll: Roll): string {
+  return `d20 ${roll.d20} ${signed(roll.modifier)} = ${roll.total} против DC ${roll.dc}`;
+}
+
+function rollOutcomeText(roll: Roll): string {
+  return `${roll.success ? "Успех" : "Провал"}${roll.proficient ? " · владение" : ""}`;
+}
+
 function mergeMessages(
   current: CampaignMessage[],
   incoming: CampaignMessage[],
@@ -50,6 +64,65 @@ function summaryIsEmpty(summary: CampaignSummary): boolean {
   );
 }
 
+function logFileName(name: string): string {
+  const safe = Array.from(name.trim())
+    .map((char) =>
+      /[<>:"/\\|?*]/.test(char) || char.charCodeAt(0) < 32 ? "-" : char,
+    )
+    .join("")
+    .replace(/\s+/g, "_")
+    .slice(0, 80);
+  return `${safe || "campaign"}-log.txt`;
+}
+
+function buildLogText(
+  campaign: Campaign,
+  character: CharacterSummary | null,
+  messages: CampaignMessage[],
+  notice: string | null = null,
+): string {
+  const header = [
+    campaign.name,
+    character
+      ? `${character.name} · ${character.species} · ${character.character_class} · уровень ${character.level}`
+      : null,
+    `Выгрузка: ${new Date().toLocaleString("ru-RU")}`,
+    notice,
+  ]
+    .filter((line): line is string => Boolean(line))
+    .join("\n");
+
+  const blocks = messages.map((message) => {
+    const lines = [
+      message.role === "user" ? "Вы" : "Мастер",
+      "",
+      message.content.trim(),
+    ];
+    if (message.roll) {
+      lines.push(
+        "",
+        rollTitle(message.roll),
+        rollDiceText(message.roll),
+        rollOutcomeText(message.roll),
+      );
+    }
+    if (message.sources.length > 0) {
+      lines.push("", `Источники SRD (${message.sources.length})`);
+      for (const source of message.sources) {
+        lines.push(
+          "",
+          source.title,
+          `${source.section} · ${source.source} · ${source.license}`,
+          source.excerpt,
+        );
+      }
+    }
+    return lines.join("\n");
+  });
+
+  return [header, ...blocks].join("\n\n---\n\n");
+}
+
 export function CampaignChatPage() {
   const { campaignId = "" } = useParams();
   const [campaign, setCampaign] = useState<Campaign | null>(null);
@@ -65,6 +138,7 @@ export function CampaignChatPage() {
   const [inspirationNotice, setInspirationNotice] = useState<string | null>(
     null,
   );
+  const [savingLog, setSavingLog] = useState(false);
   const [lastAttempt, setLastAttempt] = useState<MessageRequest | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
@@ -239,6 +313,44 @@ export function CampaignChatPage() {
     }
   }
 
+  async function handleSaveLog() {
+    if (!campaign || savingLog) {
+      return;
+    }
+    setSavingLog(true);
+    try {
+      let logMessages = messages;
+      let notice: string | null = null;
+      try {
+        logMessages = await api.messages(campaignId, LOG_EXPORT_LIMIT);
+        if (logMessages.length >= LOG_EXPORT_LIMIT) {
+          notice =
+            `Внимание: в выгрузку вошли последние ${LOG_EXPORT_LIMIT} ` +
+            "сообщений; более старые недоступны через API.";
+        }
+      } catch {
+        logMessages = messages;
+        notice =
+          "Внимание: полную историю загрузить не удалось; в выгрузку вошли " +
+          "только сообщения, уже открытые в кампании.";
+      }
+      const text = buildLogText(campaign, character, logMessages, notice);
+      const blob = new Blob(["\ufeff", text], {
+        type: "text/plain;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = logFileName(campaign.name);
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      setSavingLog(false);
+    }
+  }
+
   if (loading) {
     return <p className="muted">Открываем кампанию...</p>;
   }
@@ -266,9 +378,20 @@ export function CampaignChatPage() {
               : "Персонаж не найден"}
           </p>
         </div>
-        <Link className="button ghost" to="/campaigns">
-          К кампаниям
-        </Link>
+        <div className="button-row">
+          <button
+            className="button ghost"
+            type="button"
+            onClick={() => void handleSaveLog()}
+            disabled={messages.length === 0 || savingLog}
+            title="Скачать историю кампании в формате .txt"
+          >
+            {savingLog ? "Сохраняем..." : "Сохранить лог"}
+          </button>
+          <Link className="button ghost" to="/campaigns">
+            К кампаниям
+          </Link>
+        </div>
       </header>
 
       {error && <p className="alert error">{error}</p>}
@@ -401,18 +524,9 @@ function RollCard({ roll }: { roll: Roll }) {
       className={`roll-card ${roll.success ? "success" : "failure"}`}
       title="Бросок рассчитан сервером"
     >
-      <strong>
-        {roll.ability_label}
-        {roll.skill ? ` · ${roll.skill}` : ""}
-      </strong>
-      <span>
-        d20 {roll.d20} {signed(roll.modifier)} = {roll.total} против DC{" "}
-        {roll.dc}
-      </span>
-      <span className="roll-outcome">
-        {roll.success ? "Успех" : "Провал"}
-        {roll.proficient ? " · владение" : ""}
-      </span>
+      <strong>{rollTitle(roll)}</strong>
+      <span>{rollDiceText(roll)}</span>
+      <span className="roll-outcome">{rollOutcomeText(roll)}</span>
     </div>
   );
 }

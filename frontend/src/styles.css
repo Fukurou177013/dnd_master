@@ -655,7 +655,7 @@ summary:focus-visible {
   padding: 0.45rem 0.55rem;
 }
 
-.sheet-table td:last-child {
+.sheet-table--editor td:last-child {
   width: 1%;
   white-space: nowrap;
 }
@@ -672,6 +672,10 @@ summary:focus-visible {
 .derived-attacks h4 {
   margin: 0 0 0.6rem;
   font-size: 0.95rem;
+}
+
+.derived-attacks .sheet-table th {
+  white-space: nowrap;
 }
 
 .catalog-picker input {
