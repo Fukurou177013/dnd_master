@@ -480,8 +480,7 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
   проверка ответа.
 - Полный слой проверок (все навыки, спасброски, инструменты), состояния и концентрация,
   расовые/фоновые пассивки, классовые ресурсы, фиты и стартовое снаряжение пока не
-  реализованы. Возможный порядок и границы этого направления — в
-  `docs/human/ARCHITECTURE_GUIDE_2026.md`, §10.5.
+  реализованы. Порядок крупных фаз и границы этого направления — в `docs/ROADMAP.md`.
 - Формального стандарта сообщений коммитов нет.
 - `backend/data/srd/srd-5.2.1.md` — данные, а не документация: не читать целиком.
 
@@ -508,5 +507,6 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
 | Cookie-сессии и доступ | `backend/app/core/security.py`, `backend/app/api/deps.py` |
 | Frontend-запросы и типы | `frontend/src/api.ts`, `frontend/src/types.ts` |
 
-История решений и roadmap — в `docs/human/ARCHITECTURE_GUIDE_2026.md` (для человека,
-не для агента). Команды запуска и проверок — в `AGENTS.md`.
+Порядок крупных фаз и статус направления — в `docs/ROADMAP.md`. Человеческое
+объяснение roadmap — в `docs/human/ARCHITECTURE_GUIDE_2026.md`, §10.5.
+Детальные implementation-планы — в `.kilo/plans/`. Команды запуска и проверок — в `AGENTS.md`.
