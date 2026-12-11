@@ -475,13 +475,6 @@ summary:focus-visible {
   border-color: rgb(215 168 91 / 45%);
 }
 
-.check.inline {
-  border: 0;
-  background: transparent;
-  padding: 0;
-  white-space: nowrap;
-}
-
 .sheet {
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -598,6 +591,23 @@ summary:focus-visible {
   border: 1px solid var(--border);
   background: var(--panel);
   font-size: 0.8rem;
+}
+
+.rule-summary {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.75rem;
+  white-space: nowrap;
 }
 
 .notes {

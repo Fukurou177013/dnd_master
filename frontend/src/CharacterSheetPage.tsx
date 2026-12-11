@@ -140,6 +140,7 @@ function toInventoryRows(character: Character): DraftRow[] {
       quantity: String(item.quantity),
       notes: item.notes ?? "",
       catalog_item_id: item.catalog_item_id ?? "",
+      source: item.source,
     }),
   );
 }
@@ -283,14 +284,20 @@ export function CharacterSheetPage() {
   }
 
   async function saveInventory(rows: DraftRow[]) {
-    const inventory: InventoryItemInput[] = rows.map((row) => ({
-      name: row.values.name ?? "",
-      quantity: numberValue(row.values.quantity),
-      notes: nullableText(row.values.notes),
-      catalog_item_id: row.values.catalog_item_id
-        ? row.values.catalog_item_id
-        : null,
-    }));
+    const inventory: InventoryItemInput[] = rows
+      .filter(
+        (row) =>
+          row.values.source !== "granted" &&
+          (row.values.name ?? "").trim().length > 0,
+      )
+      .map((row) => ({
+        name: (row.values.name ?? "").trim(),
+        quantity: numberValue(row.values.quantity),
+        notes: nullableText(row.values.notes),
+        catalog_item_id: row.values.catalog_item_id
+          ? row.values.catalog_item_id
+          : null,
+      }));
     const updated = await runUpdate({ inventory });
     if (updated) {
       setInventoryDraft(toInventoryRows(updated));
@@ -298,9 +305,12 @@ export function CharacterSheetPage() {
   }
 
   function addCatalogItem(item: CatalogItem) {
-    if (inventoryDraft.length >= MAX_SHEET_ROWS) {
+    const manualCount = inventoryDraft.filter(
+      (row) => row.values.source !== "granted",
+    ).length;
+    if (manualCount >= MAX_SHEET_ROWS) {
       setActionError(
-        `В инвентаре уже ${MAX_SHEET_ROWS} строк — лимит листа исчерпан.`,
+        `В инвентаре уже ${MAX_SHEET_ROWS} ручных строк — лимит листа исчерпан.`,
       );
       return;
     }
@@ -311,17 +321,20 @@ export function CharacterSheetPage() {
         quantity: "1",
         notes: "",
         catalog_item_id: item.id,
+        source: "manual",
       }),
     ]);
     setActionError(null);
   }
 
   async function saveSpells(rows: DraftRow[]) {
-    const spells: CharacterSpellInput[] = rows.map((row) => ({
-      name: row.values.name ?? "",
-      level: numberValue(row.values.level),
-      notes: nullableText(row.values.notes),
-    }));
+    const spells: CharacterSpellInput[] = rows
+      .filter((row) => (row.values.name ?? "").trim().length > 0)
+      .map((row) => ({
+        name: (row.values.name ?? "").trim(),
+        level: numberValue(row.values.level),
+        notes: nullableText(row.values.notes),
+      }));
     const updated = await runUpdate({ spells });
     if (updated) {
       setSpellDraft(toSpellRows(updated));
@@ -329,12 +342,18 @@ export function CharacterSheetPage() {
   }
 
   async function saveAttacks(rows: DraftRow[]) {
-    const attacks: CharacterAttackInput[] = rows.map((row) => ({
-      name: row.values.name ?? "",
-      attack_bonus: numberValue(row.values.attack_bonus),
-      damage: row.values.damage ?? "",
-      notes: nullableText(row.values.notes),
-    }));
+    const attacks: CharacterAttackInput[] = rows
+      .filter(
+        (row) =>
+          (row.values.name ?? "").trim().length > 0 &&
+          (row.values.damage ?? "").trim().length > 0,
+      )
+      .map((row) => ({
+        name: (row.values.name ?? "").trim(),
+        attack_bonus: numberValue(row.values.attack_bonus),
+        damage: (row.values.damage ?? "").trim(),
+        notes: nullableText(row.values.notes),
+      }));
     const updated = await runUpdate({ attacks });
     if (updated) {
       setAttackDraft(toAttackRows(updated));
@@ -436,7 +455,7 @@ export function CharacterSheetPage() {
       {tab === "inventory" && (
         <SheetListEditor
           title="Инвентарь"
-          hint="Свободные заметки игрока: сервер проверяет только формат, а не правила SRD."
+          hint="Строки «выдано сервером» принадлежат серверу: их нельзя менять или удалять. Сохраняются только ручные строки."
           fields={INVENTORY_FIELDS}
           rows={inventoryDraft}
           onRowsChange={setInventoryDraft}
@@ -534,41 +553,48 @@ function SheetListEditor({
               </tr>
             </thead>
             <tbody>
-              {rows.map((row, index) => (
-                <tr key={row.uid}>
-                  {fields.map((field) => (
-                    <td key={field.key}>
-                      <input
-                        type={field.type}
-                        value={row.values[field.key] ?? ""}
-                        min={field.min}
-                        max={field.max}
-                        maxLength={field.maxLength}
-                        disabled={pending}
-                        onChange={(event) =>
-                          updateCell(index, field.key, event.target.value)
-                        }
-                      />
+              {rows.map((row, index) => {
+                const locked = row.values.source === "granted";
+                return (
+                  <tr key={row.uid}>
+                    {fields.map((field) => (
+                      <td key={field.key}>
+                        <input
+                          type={field.type}
+                          value={row.values[field.key] ?? ""}
+                          min={field.min}
+                          max={field.max}
+                          maxLength={field.maxLength}
+                          disabled={pending || locked}
+                          onChange={(event) =>
+                            updateCell(index, field.key, event.target.value)
+                          }
+                        />
+                      </td>
+                    ))}
+                    <td>
+                      {locked ? (
+                        <span className="badge">выдано сервером</span>
+                      ) : (
+                        <button
+                          className="button ghost danger"
+                          type="button"
+                          disabled={pending}
+                          onClick={() =>
+                            onRowsChange(
+                              rows.filter(
+                                (_row, rowIndex) => rowIndex !== index,
+                              ),
+                            )
+                          }
+                        >
+                          Удалить
+                        </button>
+                      )}
                     </td>
-                  ))}
-                  <td>
-                    <button
-                      className="button ghost danger"
-                      type="button"
-                      disabled={pending}
-                      onClick={() =>
-                        onRowsChange(
-                          rows.filter(
-                            (_row, rowIndex) => rowIndex !== index,
-                          ),
-                        )
-                      }
-                    >
-                      Удалить
-                    </button>
-                  </td>
-                </tr>
-              ))}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -578,7 +604,11 @@ function SheetListEditor({
         <button
           className="button ghost"
           type="button"
-          disabled={pending || rows.length >= MAX_SHEET_ROWS}
+          disabled={
+            pending ||
+            rows.filter((row) => row.values.source !== "granted").length >=
+              MAX_SHEET_ROWS
+          }
           onClick={() => onRowsChange([...rows, makeRow(fields)])}
         >
           Добавить строку

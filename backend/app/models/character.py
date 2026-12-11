@@ -112,6 +112,10 @@ class CharacterItem(Base):
             "quantity BETWEEN 0 AND 9999",
             name="ck_character_items_quantity_range",
         ),
+        CheckConstraint(
+            "source IN ('granted', 'manual')",
+            name="ck_character_items_source",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -133,6 +137,9 @@ class CharacterItem(Base):
         ForeignKey("catalog_items.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
+    )
+    source: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'manual'")
     )
 
     character: Mapped[Character] = relationship(back_populates="items")

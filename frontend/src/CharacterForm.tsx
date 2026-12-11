@@ -50,6 +50,10 @@ export interface CharacterDraft {
   stats: Stats;
   notes: string;
   skills: string[];
+  subspecies: string;
+  subclass: string;
+  feats: string[];
+  languages: string[];
 }
 
 function bonusSelectionFromCharacter(
@@ -94,6 +98,10 @@ export function draftFromCharacter(character: CharacterSummary): CharacterDraft 
     },
     notes: character.notes ?? "",
     skills: [...(character.data.skill_proficiencies ?? legacySkills)],
+    subspecies: character.data.rule_options?.subspecies ?? "",
+    subclass: character.data.rule_options?.subclass ?? "",
+    feats: [...(character.data.rule_options?.feats ?? [])],
+    languages: [...(character.data.rule_options?.languages ?? [])],
   };
 }
 
@@ -110,6 +118,10 @@ export function emptyDraft(options: CharacterOptions): CharacterDraft {
     stats: { ...DEFAULT_STATS },
     notes: "",
     skills: background ? [...background.skills] : [],
+    subspecies: "",
+    subclass: "",
+    feats: [],
+    languages: ["Common"],
   };
 }
 
@@ -223,6 +235,10 @@ export function CharacterForm({
   );
   const [notes, setNotes] = useState(initial.notes);
   const [selectedSkills, setSelectedSkills] = useState<string[]>(initial.skills);
+  const [subspecies, setSubspecies] = useState(initial.subspecies);
+  const [subclass, setSubclass] = useState(initial.subclass);
+  const [feats, setFeats] = useState<string[]>(initial.feats);
+  const [languages, setLanguages] = useState<string[]>(initial.languages);
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -251,6 +267,16 @@ export function CharacterForm({
     (skill) => classChoices.has(skill) && !backgroundSkills.has(skill),
   ).length;
   const maxClassSkills = classOption?.skill_count ?? 2;
+  const subspeciesOptions = options.subspecies.filter(
+    (item) => item.parent_key === species,
+  );
+  const subclassOptions = options.subclasses.filter(
+    (item) =>
+      item.parent_key === characterClass && item.level_requirement <= level,
+  );
+  const featOptions = options.feats.filter(
+    (item) => item.level_requirement <= level,
+  );
 
   const standardPickedCount = ABILITIES.filter(
     (ability) => standardPicks[ability] !== undefined,
@@ -376,7 +402,21 @@ export function CharacterForm({
     const nextOption = options.backgrounds.find(
       (item) => item.name === nextBackground,
     );
-    setSelectedSkills(nextOption ? [...nextOption.skills] : []);
+    const nextBackgroundSkills = nextOption?.skills ?? [];
+    const nextBackgroundSet = new Set(nextBackgroundSkills);
+    setSelectedSkills((previous) => {
+      const retainedClassSkills = previous
+        .filter(
+          (skill) => !backgroundSkills.has(skill) && classChoices.has(skill),
+        )
+        .slice(0, maxClassSkills);
+      return [
+        ...nextBackgroundSkills,
+        ...retainedClassSkills.filter(
+          (skill) => !nextBackgroundSet.has(skill),
+        ),
+      ];
+    });
     const nextAbilities = nextOption?.ability_scores ?? [];
     setBonusPlusTwo((previous) =>
       previous && nextAbilities.includes(previous) ? previous : null,
@@ -388,6 +428,7 @@ export function CharacterForm({
 
   function handleClassChange(nextClass: string) {
     setCharacterClass(nextClass);
+    setSubclass("");
     const nextClassOption = options.classes.find(
       (item) => item.name === nextClass,
     );
@@ -404,6 +445,56 @@ export function CharacterForm({
         .slice(0, maxSkills);
       return [...retainedBackgroundSkills, ...retainedClassSkills];
     });
+  }
+
+  function handleSpeciesChange(nextSpecies: string) {
+    setSpecies(nextSpecies);
+    setSubspecies("");
+  }
+
+  function handleLevelChange(nextLevel: number) {
+    if (!Number.isFinite(nextLevel)) {
+      return;
+    }
+    setLevel(
+      Math.min(
+        Math.max(Math.trunc(nextLevel), options.level.min),
+        options.level.max,
+      ),
+    );
+  }
+
+  function reconcileLevel() {
+    if (subclass) {
+      const selectedSubclass = options.subclasses.find(
+        (item) => item.key === subclass,
+      );
+      if (selectedSubclass && selectedSubclass.level_requirement > level) {
+        setSubclass("");
+      }
+    }
+    setFeats((previous) =>
+      previous.filter((key) => {
+        const feat = options.feats.find((item) => item.key === key);
+        return !feat || feat.level_requirement <= level;
+      }),
+    );
+  }
+
+  function toggleFeat(key: string) {
+    setFeats((previous) =>
+      previous.includes(key)
+        ? previous.filter((item) => item !== key)
+        : [...previous, key],
+    );
+  }
+
+  function toggleLanguage(language: string) {
+    setLanguages((previous) =>
+      previous.includes(language)
+        ? previous.filter((item) => item !== language)
+        : [...previous, language],
+    );
   }
 
   function toggleSkill(skill: string) {
@@ -557,7 +648,15 @@ export function CharacterForm({
       background_ability_bonus: allocation,
       ...statsWithBonus(allocation, baseStatsForSubmit),
       notes: notes.trim() ? notes.trim() : null,
-      data: { skill_proficiencies: selectedSkills },
+      data: {
+        skill_proficiencies: selectedSkills,
+        rule_selections: {
+          subspecies: subspecies || null,
+          subclass: subclass || null,
+          feats,
+          languages,
+        },
+      },
     });
   }
 
@@ -593,8 +692,13 @@ export function CharacterForm({
           <span>Вид</span>
           <select
             value={species}
-            onChange={(event) => setSpecies(event.target.value)}
+            onChange={(event) => handleSpeciesChange(event.target.value)}
           >
+            {species && !options.species.some((item) => item.name === species) && (
+              <option value={species}>
+                {species} — недоступно, выберите заново
+              </option>
+            )}
             {options.species.map((item) => (
               <option key={item.name} value={item.name}>
                 {speciesOptionLabel(item)}
@@ -609,6 +713,14 @@ export function CharacterForm({
             value={characterClass}
             onChange={(event) => handleClassChange(event.target.value)}
           >
+            {characterClass &&
+              !options.classes.some(
+                (item) => item.name === characterClass,
+              ) && (
+                <option value={characterClass}>
+                  {characterClass} — недоступно, выберите заново
+                </option>
+              )}
             {options.classes.map((item) => (
               <option key={item.name} value={item.name}>
                 {item.name} (d{item.hit_die})
@@ -623,6 +735,14 @@ export function CharacterForm({
             value={background}
             onChange={(event) => handleBackgroundChange(event.target.value)}
           >
+            {background &&
+              !options.backgrounds.some(
+                (item) => item.name === background,
+              ) && (
+                <option value={background}>
+                  {background} — недоступно, выберите заново
+                </option>
+              )}
             {options.backgrounds.map((item) => (
               <option key={item.name} value={item.name}>
                 {item.name}: {item.skills.join(", ")}
@@ -632,6 +752,82 @@ export function CharacterForm({
         </label>
       </div>
 
+      <fieldset className="fieldset">
+        <legend>Правила SRD</legend>
+        <div className="form-grid">
+          <label className="field">
+            <span>Подвид / происхождение</span>
+            <select
+              value={subspecies}
+              onChange={(event) => setSubspecies(event.target.value)}
+              disabled={subspeciesOptions.length === 0}
+            >
+              <option value="">—</option>
+              {subspeciesOptions.map((item) => (
+                <option key={item.key} value={item.key}>
+                  {item.name}
+                  {item.speed ? ` · скорость ${item.speed} фт` : ""}
+                  {item.darkvision ? ` · тёмное зрение ${item.darkvision} фт` : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="field">
+            <span>Подкласс</span>
+            <select
+              value={subclass}
+              onChange={(event) => setSubclass(event.target.value)}
+              disabled={subclassOptions.length === 0}
+            >
+              <option value="">—</option>
+              {subclassOptions.map((item) => (
+                <option key={item.key} value={item.key}>
+                  {item.name} (с {item.level_requirement} уровня)
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <div className="field">
+          <span>Черты (доступны с текущего уровня)</span>
+          {featOptions.length === 0 ? (
+            <p className="muted small">Нет доступных черт для этого уровня.</p>
+          ) : (
+            <div className="skill-grid">
+              {featOptions.map((feat) => (
+                <label key={feat.key} className="check">
+                  <input
+                    type="checkbox"
+                    checked={feats.includes(feat.key)}
+                    onChange={() => toggleFeat(feat.key)}
+                  />
+                  <span>{feat.name}</span>
+                  <small className="muted">{feat.category ?? "черта"}</small>
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="field">
+          <span>Языки</span>
+          <div className="skill-grid">
+            {options.languages.map((language) => (
+              <label key={language} className="check">
+                <input
+                  type="checkbox"
+                  checked={languages.includes(language)}
+                  onChange={() => toggleLanguage(language)}
+                />
+                <span>{language}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      </fieldset>
+
       <div className="form-grid">
         <label className="field">
           <span>Уровень</span>
@@ -640,7 +836,8 @@ export function CharacterForm({
             min={options.level.min}
             max={options.level.max}
             value={level}
-            onChange={(event) => setLevel(Number(event.target.value))}
+            onChange={(event) => handleLevelChange(Number(event.target.value))}
+            onBlur={reconcileLevel}
           />
         </label>
 

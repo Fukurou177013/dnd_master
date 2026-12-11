@@ -38,6 +38,77 @@ export interface BackgroundOption {
   ability_scores: AbilityKey[];
 }
 
+export interface SubspeciesOption {
+  key: string;
+  name: string;
+  parent_key: string | null;
+  speed: number | null;
+  darkvision: number | null;
+  resistances: string[];
+}
+
+export interface SubclassOption {
+  key: string;
+  name: string;
+  parent_key: string | null;
+  level_requirement: number;
+}
+
+export interface FeatOption {
+  key: string;
+  name: string;
+  category: string | null;
+  level_requirement: number;
+  prerequisites: string | null;
+  repeatable: boolean;
+}
+
+export interface Currency {
+  gp: number;
+  sp: number;
+  cp: number;
+}
+
+export interface StartingEquipmentEntry {
+  items: { name: string; quantity: number }[];
+  currency: Currency;
+}
+
+export interface StartingEquipmentOptions {
+  classes: Record<string, StartingEquipmentEntry>;
+  backgrounds: Record<string, StartingEquipmentEntry>;
+}
+
+export interface RuleSelections {
+  subspecies?: string | null;
+  subclass?: string | null;
+  feats?: string[];
+  languages?: string[];
+}
+
+export interface RuleOptions {
+  species: string;
+  subspecies: string | null;
+  background: string;
+  class: string;
+  subclass: string | null;
+  feats: string[];
+  languages: string[];
+}
+
+export interface PassiveEffects {
+  speed?: number;
+  darkvision?: number;
+  resistances?: string[];
+  languages?: string[];
+  weapon_proficiencies?: string | null;
+  armor_training?: string | null;
+  tool_proficiencies?: string[];
+  background_feature?: string | null;
+  subclass?: string | null;
+  feats?: string[];
+}
+
 export type BackgroundBonusMode = "two_one" | "one_one_one";
 
 export interface BackgroundBonusModeOption {
@@ -83,6 +154,11 @@ export interface CharacterOptions {
   species: SpeciesOption[];
   classes: ClassOption[];
   backgrounds: BackgroundOption[];
+  subspecies: SubspeciesOption[];
+  subclasses: SubclassOption[];
+  feats: FeatOption[];
+  languages: string[];
+  starting_equipment: StartingEquipmentOptions;
   skills: SkillOption[];
   level: { min: number; max: number };
   background_ability_bonus: BackgroundAbilityBonus;
@@ -102,6 +178,9 @@ export interface CharacterData {
   saving_throws?: Record<AbilityKey, number>;
   species_speed?: number;
   darkvision?: number;
+  rule_options?: RuleOptions;
+  currency?: Currency;
+  passive_effects?: PassiveEffects;
   [key: string]: unknown;
 }
 
@@ -111,6 +190,7 @@ export interface InventoryItem {
   quantity: number;
   notes: string | null;
   catalog_item_id: string | null;
+  source: "granted" | "manual";
 }
 
 export interface CatalogItemProperties {
@@ -314,7 +394,7 @@ export interface CharacterCreatePayload {
   wisdom: number;
   charisma: number;
   notes: string | null;
-  data: { skill_proficiencies: string[] };
+  data: { skill_proficiencies: string[]; rule_selections?: RuleSelections };
 }
 
 export interface CharacterUpdatePayload {
@@ -333,7 +413,7 @@ export interface CharacterUpdatePayload {
   charisma?: number;
   current_hp?: number;
   notes?: string | null;
-  data?: { skill_proficiencies: string[] };
+  data?: { skill_proficiencies?: string[]; rule_selections?: RuleSelections };
 }
 
 export interface CharacterSheetUpdatePayload {

@@ -10,6 +10,24 @@ from pathlib import Path
 from typing import Any
 
 from app.rules.catalog import CATALOG_CATEGORIES, CATEGORY_ORDER
+from app.scripts._markdown import (
+    dump_rows as _dump_rows,
+)
+from app.scripts._markdown import (
+    find_table as _find_table,
+)
+from app.scripts._markdown import (
+    section as _section,
+)
+from app.scripts._markdown import (
+    split_row as _split_row,
+)
+from app.scripts._markdown import (
+    strip_emphasis as _strip_emphasis,
+)
+from app.scripts._markdown import (
+    table_rows as _table_rows,
+)
 
 CATALOG_LICENSE = "CC BY 4.0"
 SRD_ATTRIBUTION = (
@@ -32,7 +50,6 @@ SPELL_FLAG_TOKENS = {"C", "R", "M"}
 SPELL_CANTRIP_RE = re.compile(r"^### Cantrips \(Level 0 ([A-Za-z]+) Spells\)$")
 SPELL_LEVEL_RE = re.compile(r"^### Level (\d+) ([A-Za-z]+) Spells$")
 SPELL_BOLD_RE = re.compile(r"^\*\*Level (\d+) ([A-Za-z]+) Spells\*\*$")
-HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 
 
 @dataclass(frozen=True)
@@ -68,19 +85,6 @@ class CatalogRow:
         }
 
 
-def _split_row(line: str) -> list[str]:
-    stripped = line.strip()
-    if not stripped.startswith("|"):
-        return []
-    return [cell.strip() for cell in stripped.strip("|").split("|")]
-
-
-def _is_separator(cells: list[str]) -> bool:
-    return bool(cells) and all(
-        re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in cells
-    )
-
-
 def _is_italic_marker(cell: str) -> bool:
     value = cell.strip()
     return len(value) > 2 and value.startswith("*") and value.endswith("*") and not value.startswith("**")
@@ -89,52 +93,6 @@ def _is_italic_marker(cell: str) -> bool:
 def _is_bold_marker(cell: str) -> bool:
     value = cell.strip()
     return len(value) > 4 and value.startswith("**") and value.endswith("**")
-
-
-def _strip_emphasis(cell: str) -> str:
-    value = cell.strip()
-    while len(value) >= 2 and value[0] == "*" and value[-1] == "*":
-        value = value[1:-1].strip()
-    return value
-
-
-def _section(markdown: str, heading: str) -> str:
-    lines = markdown.splitlines()
-    level = len(heading) - len(heading.lstrip("#"))
-    start: int | None = None
-    for index, line in enumerate(lines):
-        if line.strip() == heading:
-            start = index + 1
-            break
-    if start is None:
-        raise ValueError(f"Не найден раздел SRD: {heading}")
-    end = len(lines)
-    for index in range(start, len(lines)):
-        match = HEADING_RE.match(lines[index])
-        if match and len(match.group(1)) <= level:
-            end = index
-            break
-    return "\n".join(lines[start:end])
-
-
-def _find_table(lines: list[str], predicate) -> int:
-    for index, line in enumerate(lines):
-        cells = _split_row(line)
-        if cells and predicate(cells):
-            return index
-    raise ValueError("Не найдена ожидаемая таблица SRD")
-
-
-def _table_rows(lines: list[str], header_index: int) -> list[list[str]]:
-    rows: list[list[str]] = []
-    for line in lines[header_index + 1 :]:
-        cells = _split_row(line)
-        if not cells:
-            break
-        if _is_separator(cells):
-            continue
-        rows.append(cells)
-    return rows
 
 
 def _split_traits(cell: str) -> list[str]:
@@ -455,13 +413,6 @@ def parse_catalog(
             -1 if row.level is None else row.level,
             row.name.casefold(),
         ),
-    )
-
-
-def _dump_rows(rows: Iterable[CatalogRow]) -> str:
-    return "".join(
-        json.dumps(row.to_dict(), ensure_ascii=False, sort_keys=True) + "\n"
-        for row in rows
     )
 
 

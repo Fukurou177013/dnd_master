@@ -42,6 +42,11 @@ export function CharacterOverview({
   const skills = character.data.skill_proficiencies ?? [];
   const skillModifiers = character.data.skill_modifiers ?? {};
   const savingThrows = character.data.saving_throws;
+  const currency = character.data.currency;
+  const passive = character.data.passive_effects;
+  const toolProficiencies = (passive?.tool_proficiencies ?? []).filter(
+    (item): item is string => Boolean(item),
+  );
 
   async function adjustHp(delta: number) {
     setHpPending(true);
@@ -112,6 +117,81 @@ export function CharacterOverview({
           <strong>{character.data.passive_perception ?? 10}</strong>
         </div>
       </div>
+
+      {(currency || passive) && (
+        <div className="rule-summary">
+          {currency && (
+            <div>
+              <p className="stat-label">Валюта</p>
+              <div className="tag-row">
+                <span className="tag">{currency.gp} зм</span>
+                <span className="tag">{currency.sp} см</span>
+                <span className="tag">{currency.cp} мм</span>
+              </div>
+            </div>
+          )}
+
+          {(passive?.resistances?.length ?? 0) > 0 && (
+            <div>
+              <p className="stat-label">Сопротивления</p>
+              <div className="tag-row">
+                {passive?.resistances?.map((value) => (
+                  <span key={value} className="tag">
+                    {value}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(passive?.languages?.length ?? 0) > 0 && (
+            <div>
+              <p className="stat-label">Языки</p>
+              <div className="tag-row">
+                {passive?.languages?.map((value) => (
+                  <span key={value} className="tag">
+                    {value}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {passive?.weapon_proficiencies && (
+            <div>
+              <p className="stat-label">Оружие</p>
+              <p className="muted small">{passive.weapon_proficiencies}</p>
+            </div>
+          )}
+
+          {passive?.armor_training && (
+            <div>
+              <p className="stat-label">Доспехи</p>
+              <p className="muted small">{passive.armor_training}</p>
+            </div>
+          )}
+
+          {toolProficiencies.length > 0 && (
+            <div>
+              <p className="stat-label">Инструменты</p>
+              <div className="tag-row">
+                {toolProficiencies.map((value) => (
+                  <span key={value} className="tag">
+                    {value}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {passive?.background_feature && (
+            <div>
+              <p className="stat-label">Черта предыстории</p>
+              <p className="muted small">{passive.background_feature}</p>
+            </div>
+          )}
+        </div>
+      )}
 
       {extra}
 

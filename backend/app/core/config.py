@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     recent_message_limit: int = 12
     max_message_length: int = 4000
     chat_rate_limit_per_minute: int = 30
+    auth_rate_limit_per_minute: int = 60
 
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from typing import Any
+import re
+from typing import TYPE_CHECKING, Any
+
+from app.rules.rules_catalog import LANGUAGE_KEYS, LANGUAGES
+
+if TYPE_CHECKING:
+    from app.services.rules_catalog import RulesIndex
 
 ABILITIES = (
     "strength",
@@ -41,153 +47,6 @@ SKILL_ABILITIES = {
     "Survival": "wisdom",
 }
 
-SPECIES_SPEEDS = {
-    "Dragonborn": 30,
-    "Dwarf": 30,
-    "Elf": 30,
-    "Gnome": 30,
-    "Goliath": 35,
-    "Halfling": 30,
-    "Human": 30,
-    "Orc": 30,
-    "Tiefling": 30,
-}
-
-SPECIES_DARKVISION = {
-    "Dragonborn": 60,
-    "Dwarf": 120,
-    "Elf": 60,
-    "Gnome": 60,
-    "Goliath": 0,
-    "Halfling": 0,
-    "Human": 0,
-    "Orc": 120,
-    "Tiefling": 60,
-}
-
-CLASS_HIT_DICE = {
-    "Barbarian": 12,
-    "Bard": 8,
-    "Cleric": 8,
-    "Druid": 8,
-    "Fighter": 10,
-    "Monk": 8,
-    "Paladin": 10,
-    "Ranger": 10,
-    "Rogue": 8,
-    "Sorcerer": 6,
-    "Warlock": 8,
-    "Wizard": 6,
-}
-
-CLASS_SAVING_THROWS = {
-    "Barbarian": ("strength", "constitution"),
-    "Bard": ("dexterity", "charisma"),
-    "Cleric": ("wisdom", "charisma"),
-    "Druid": ("intelligence", "wisdom"),
-    "Fighter": ("strength", "constitution"),
-    "Monk": ("strength", "dexterity"),
-    "Paladin": ("wisdom", "charisma"),
-    "Ranger": ("strength", "dexterity"),
-    "Rogue": ("dexterity", "intelligence"),
-    "Sorcerer": ("constitution", "charisma"),
-    "Warlock": ("wisdom", "charisma"),
-    "Wizard": ("intelligence", "wisdom"),
-}
-
-BACKGROUND_SKILLS = {
-    "Acolyte": ("Insight", "Religion"),
-    "Criminal": ("Sleight of Hand", "Stealth"),
-    "Sage": ("Arcana", "History"),
-    "Soldier": ("Athletics", "Intimidation"),
-    "Wayfarer": ("Insight", "Stealth"),
-}
-
-BACKGROUND_ABILITY_SCORES = {
-    "Acolyte": ("intelligence", "wisdom", "charisma"),
-    "Criminal": ("dexterity", "constitution", "intelligence"),
-    "Sage": ("constitution", "intelligence", "wisdom"),
-    "Soldier": ("strength", "dexterity", "constitution"),
-    "Wayfarer": ("dexterity", "wisdom", "charisma"),
-}
-
-BACKGROUND_BONUS_MODES = (
-    {"key": "two_one", "label": "+2 / +1", "values": (2, 1)},
-    {"key": "one_one_one", "label": "+1 / +1 / +1", "values": (1, 1, 1)},
-)
-BACKGROUND_BONUS_MAX_SCORE = 20
-
-_ALL_SKILLS = tuple(SKILL_ABILITIES)
-
-CLASS_SKILL_CHOICES = {
-    "Barbarian": ("Animal Handling", "Athletics", "Intimidation", "Nature", "Perception", "Survival"),
-    "Bard": _ALL_SKILLS,
-    "Cleric": ("History", "Insight", "Medicine", "Persuasion", "Religion"),
-    "Druid": (
-        "Arcana",
-        "Animal Handling",
-        "Insight",
-        "Medicine",
-        "Nature",
-        "Perception",
-        "Religion",
-        "Survival",
-    ),
-    "Fighter": (
-        "Acrobatics",
-        "Animal Handling",
-        "Athletics",
-        "History",
-        "Insight",
-        "Intimidation",
-        "Perception",
-        "Persuasion",
-        "Survival",
-    ),
-    "Monk": ("Acrobatics", "Athletics", "History", "Insight", "Religion", "Stealth"),
-    "Paladin": ("Athletics", "Insight", "Intimidation", "Medicine", "Persuasion", "Religion"),
-    "Ranger": (
-        "Animal Handling",
-        "Athletics",
-        "Insight",
-        "Investigation",
-        "Nature",
-        "Perception",
-        "Stealth",
-        "Survival",
-    ),
-    "Rogue": (
-        "Acrobatics",
-        "Athletics",
-        "Deception",
-        "Insight",
-        "Intimidation",
-        "Investigation",
-        "Perception",
-        "Performance",
-        "Persuasion",
-        "Sleight of Hand",
-        "Stealth",
-    ),
-    "Sorcerer": ("Arcana", "Deception", "Insight", "Intimidation", "Persuasion", "Religion"),
-    "Warlock": (
-        "Arcana",
-        "Deception",
-        "History",
-        "Intimidation",
-        "Investigation",
-        "Nature",
-        "Religion",
-    ),
-    "Wizard": ("Arcana", "History", "Insight", "Investigation", "Medicine", "Nature", "Religion"),
-}
-
-CLASS_SKILL_COUNTS = {
-    "Bard": 3,
-    "Ranger": 3,
-    "Rogue": 4,
-}
-
 ABILITY_SCORE_METHODS = ("manual", "standard_array", "point_buy", "roll_4d6")
 STANDARD_ARRAY = (15, 14, 13, 12, 10, 8)
 ROLL_STAT_DICE_COUNT = 4
@@ -206,6 +65,13 @@ POINT_BUY_COSTS = {
     14: 7,
     15: 9,
 }
+
+BACKGROUND_BONUS_MODES = (
+    {"key": "two_one", "label": "+2 / +1", "values": (2, 1)},
+    {"key": "one_one_one", "label": "+1 / +1 / +1", "values": (1, 1, 1)},
+)
+BACKGROUND_BONUS_MAX_SCORE = 20
+MAX_SELECTED_FEATS = 20
 
 
 class CharacterRulesError(ValueError):
@@ -263,37 +129,74 @@ def ability_generation_options() -> dict[str, Any]:
     }
 
 
-def character_options() -> dict[str, Any]:
+def character_options(rules: RulesIndex) -> dict[str, Any]:
+    species_rows = rules.list("species")
+    class_rows = rules.list("class")
+    background_rows = rules.list("background")
     return {
         "abilities": [
             {"key": key, "label": ABILITY_LABELS[key]} for key in ABILITIES
         ],
         "species": [
             {
-                "name": name,
-                "speed": speed,
-                "darkvision": SPECIES_DARKVISION[name],
+                "name": row.key,
+                "speed": row.properties.get("speed", 30),
+                "darkvision": row.properties.get("darkvision", 0),
             }
-            for name, speed in sorted(SPECIES_SPEEDS.items())
+            for row in species_rows
         ],
         "classes": [
             {
-                "name": name,
-                "hit_die": hit_die,
-                "saving_throws": list(CLASS_SAVING_THROWS[name]),
-                "skill_choices": list(CLASS_SKILL_CHOICES[name]),
-                "skill_count": CLASS_SKILL_COUNTS.get(name, 2),
+                "name": row.key,
+                "hit_die": row.properties["hit_die"],
+                "saving_throws": list(row.properties["saving_throws"]),
+                "skill_choices": list(row.properties["skill_choices"]),
+                "skill_count": row.properties["skill_count"],
             }
-            for name, hit_die in sorted(CLASS_HIT_DICE.items())
+            for row in class_rows
         ],
         "backgrounds": [
             {
-                "name": name,
-                "skills": list(skills),
-                "ability_scores": list(BACKGROUND_ABILITY_SCORES[name]),
+                "name": row.key,
+                "skills": list(row.properties["skills"]),
+                "ability_scores": list(row.properties["ability_scores"]),
             }
-            for name, skills in sorted(BACKGROUND_SKILLS.items())
+            for row in background_rows
         ],
+        "subspecies": [
+            {
+                "key": row.key,
+                "name": row.name,
+                "parent_key": row.properties.get("parent_key"),
+                "speed": row.properties.get("effects", {}).get("speed"),
+                "darkvision": row.properties.get("effects", {}).get("darkvision"),
+                "resistances": list(
+                    row.properties.get("effects", {}).get("resistances", [])
+                ),
+            }
+            for row in rules.list("subspecies")
+        ],
+        "subclasses": [
+            {
+                "key": row.key,
+                "name": row.name,
+                "parent_key": row.properties.get("parent_key"),
+                "level_requirement": row.properties.get("level_requirement", 3),
+            }
+            for row in rules.list("subclass")
+        ],
+        "feats": [
+            {
+                "key": row.key,
+                "name": row.name,
+                "category": row.properties.get("feat_category"),
+                "level_requirement": row.properties.get("level_requirement", 1),
+                "prerequisites": row.properties.get("prerequisites"),
+                "repeatable": row.properties.get("repeatable", False),
+            }
+            for row in rules.list("feat")
+        ],
+        "languages": list(LANGUAGES),
         "skills": [
             {"name": name, "ability": ability}
             for name, ability in sorted(SKILL_ABILITIES.items())
@@ -311,6 +214,26 @@ def character_options() -> dict[str, Any]:
             ],
         },
         "ability_generation": ability_generation_options(),
+        "starting_equipment": {
+            "classes": {
+                row.key: {
+                    "items": list(row.properties.get("starting_equipment", [])),
+                    "currency": dict(
+                        row.properties.get("starting_currency", {})
+                    ),
+                }
+                for row in class_rows
+            },
+            "backgrounds": {
+                row.key: {
+                    "items": list(row.properties.get("starting_equipment", [])),
+                    "currency": dict(
+                        row.properties.get("starting_currency", {})
+                    ),
+                }
+                for row in background_rows
+            },
+        },
     }
 
 
@@ -324,12 +247,11 @@ def _read_skill_proficiencies(data: dict[str, Any]) -> list[str]:
 
 
 def _validate_skills(
-    species: str,
     character_class: str,
     background: str,
     data: dict[str, Any],
+    rules: RulesIndex,
 ) -> list[str]:
-    del species
     skills: list[str] = []
     seen: set[str] = set()
     for raw_skill in _read_skill_proficiencies(data):
@@ -339,22 +261,33 @@ def _validate_skills(
         seen.add(skill)
         skills.append(skill)
 
-    background_skills = set(BACKGROUND_SKILLS[background])
-    class_choices = set(CLASS_SKILL_CHOICES[character_class])
-    allowed = background_skills | class_choices
+    background_skills = list(
+        rules.require("background", background).properties["skills"]
+    )
+    background_set = set(background_skills)
+    class_props = rules.require("class", character_class).properties
+    class_choices = set(class_props["skill_choices"])
+    allowed = background_set | class_choices
+    class_selected: list[str] = []
     for skill in skills:
         if skill not in allowed:
             raise CharacterRulesError(
                 f"Навык {skill} недоступен для {character_class} / {background}"
             )
+        if skill not in background_set and skill not in class_selected:
+            class_selected.append(skill)
 
-    class_skill_count = len((set(skills) - background_skills) & class_choices)
-    max_class_skills = CLASS_SKILL_COUNTS.get(character_class, 2)
-    if class_skill_count > max_class_skills:
+    max_class_skills = class_props["skill_count"]
+    if len(class_selected) > max_class_skills:
         raise CharacterRulesError(
             f"{character_class} может выбрать не более {max_class_skills} классовых навыков"
         )
-    return skills
+
+    result = list(background_skills)
+    for skill in class_selected:
+        if skill not in result:
+            result.append(skill)
+    return result
 
 
 def _derive_max_hp(level: int, hit_die: int, constitution_modifier: int) -> int:
@@ -384,12 +317,13 @@ def _read_stored_background_bonus(data: Any) -> dict[str, int]:
 def _validate_background_ability_bonus(
     background: str,
     raw: Any,
+    rules: RulesIndex,
 ) -> dict[str, int]:
     if not isinstance(raw, dict):
         raise CharacterRulesError(
             "Бонусы характеристик от предыстории должны быть объектом"
         )
-    allowed = set(BACKGROUND_ABILITY_SCORES[background])
+    allowed = set(rules.require("background", background).properties["ability_scores"])
     bonus: dict[str, int] = {}
     for key, value in raw.items():
         if key not in ABILITIES:
@@ -468,13 +402,155 @@ def _resolve_ability_score_method(
     return method
 
 
+def _stored_selections(existing_data: Any) -> dict[str, Any]:
+    if not isinstance(existing_data, dict):
+        return {}
+    stored = existing_data.get("rule_options")
+    if not isinstance(stored, dict):
+        return {}
+    return {
+        "subspecies": stored.get("subspecies"),
+        "subclass": stored.get("subclass"),
+        "feats": _string_list(
+            stored.get("feats"),
+            "Черты персонажа должны быть списком строк",
+            max_items=MAX_SELECTED_FEATS,
+        ),
+        "languages": _string_list(
+            stored.get("languages"), "Языки персонажа должны быть списком строк"
+        ),
+    }
+
+
+def _read_rule_selections(
+    data: dict[str, Any],
+    *,
+    existing_data: Any,
+) -> dict[str, Any]:
+    raw = data.get("rule_selections")
+    if raw is not None and not isinstance(raw, dict):
+        raise CharacterRulesError("Выборы правил должны быть объектом")
+    merged = _stored_selections(existing_data)
+    if isinstance(raw, dict):
+        merged.update(raw)
+    return merged
+
+
+def _string_list(
+    raw: Any,
+    message: str,
+    *,
+    max_items: int = 64,
+    max_length: int = 120,
+) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise CharacterRulesError(message)
+    if len(raw) > max_items:
+        raise CharacterRulesError(f"{message}: не более {max_items} значений")
+    if any(len(item) > max_length for item in raw):
+        raise CharacterRulesError(
+            f"{message}: значение длиннее {max_length} символов"
+        )
+    return raw
+
+
+def _canonical_languages(raw: Any) -> list[str]:
+    languages: list[str] = []
+    for value in _string_list(
+        raw, "Языки персонажа должны быть списком строк"
+    ):
+        key = LANGUAGE_KEYS.get(value.strip().casefold())
+        if key is None:
+            raise CharacterRulesError(f"Недопустимый язык: {value}")
+        if key not in languages:
+            languages.append(key)
+    return languages
+
+
+def _class_has_feature(
+    rules: RulesIndex,
+    character_class: str,
+    keyword: str,
+) -> bool:
+    table = rules.get("resource_table", f"{character_class} Features")
+    if table is None:
+        return False
+    rows = table.properties.get("rows") or []
+    needle = keyword.casefold()
+    return any(
+        needle in str(cell).casefold()
+        for row in rows
+        for cell in row
+    )
+
+
+def _check_feat_prerequisites(
+    feat_name: str,
+    prerequisites: str | None,
+    *,
+    scores: dict[str, int],
+    rules: RulesIndex,
+    character_class: str,
+) -> None:
+    if not prerequisites:
+        return
+    remaining = prerequisites
+    ability_pattern = (
+        r"(?:Strength|Dexterity|Constitution|Intelligence|Wisdom|Charisma)"
+    )
+    for match in re.finditer(
+        rf"({ability_pattern}(?:\s+or\s+{ability_pattern})*)\s+(\d+)\+",
+        prerequisites,
+    ):
+        abilities = [
+            ability.casefold()
+            for ability in re.findall(
+                r"Strength|Dexterity|Constitution|Intelligence|Wisdom|Charisma",
+                match.group(1),
+            )
+        ]
+        required = int(match.group(2))
+        if max(scores.get(ability, 0) for ability in abilities) < required:
+            raise CharacterRulesError(
+                f"Черта {feat_name} требует одну из характеристик "
+                f"({', '.join(ABILITY_LABELS[ability] for ability in abilities)}) "
+                f"{required}+"
+            )
+        remaining = remaining.replace(match.group(0), " ")
+
+    remaining = re.sub(r"Level\s+\d+\+", " ", remaining, flags=re.IGNORECASE)
+
+    feature_checks = (
+        (r"Fighting Style Feature", "Fighting Style"),
+        (r"Spellcasting Feature", "Spellcasting"),
+    )
+    for pattern, keyword in feature_checks:
+        if re.search(pattern, remaining, flags=re.IGNORECASE):
+            if not _class_has_feature(rules, character_class, keyword):
+                raise CharacterRulesError(
+                    f"Черта {feat_name} требует особенность "
+                    f"«{keyword}», которой нет у класса {character_class}"
+                )
+            remaining = re.sub(pattern, " ", remaining, flags=re.IGNORECASE)
+
+    leftover = re.sub(r"[\s,;()]+", "", remaining)
+    if leftover:
+        raise CharacterRulesError(
+            f"Черта {feat_name} имеет неподдерживаемое условие: {prerequisites}"
+        )
+
+
 def build_character_values(
     values: dict[str, Any],
     *,
+    rules: RulesIndex,
     existing: Any | None = None,
 ) -> dict[str, Any]:
     existing_method: str | None = None
     existing_bonus: dict[str, int] = {}
+    existing_data: Any = None
     base: dict[str, Any] = {}
     if existing is not None:
         existing_data = getattr(existing, "data", None)
@@ -502,27 +578,30 @@ def build_character_values(
     if not isinstance(level, int) or not 1 <= level <= 20:
         raise CharacterRulesError("Уровень должен быть от 1 до 20")
 
-    species = _canonical_option(str(base["species"]), SPECIES_SPEEDS)
-    character_class = _canonical_option(str(base["character_class"]), CLASS_HIT_DICE)
-    background = _canonical_option(str(base["background"]), BACKGROUND_SKILLS)
+    species = rules.canonical("species", str(base["species"]))
+    character_class = rules.canonical("class", str(base["character_class"]))
+    background = rules.canonical("background", str(base["background"]))
+    species_props = rules.require("species", species).properties
+    class_props = rules.require("class", character_class).properties
+    background_props = rules.require("background", background).properties
 
     if "background_ability_bonus" in values:
         background_bonus = _validate_background_ability_bonus(
-            background, values["background_ability_bonus"]
+            background, values["background_ability_bonus"], rules
         )
     elif existing is None:
         raise CharacterRulesError(
             "Укажите бонусы характеристик от предыстории"
         )
+    elif existing.background != background:
+        raise CharacterRulesError(
+            "Укажите бонусы характеристик для новой предыстории"
+        )
     elif not any(existing_bonus.values()):
         background_bonus = {ability: 0 for ability in ABILITIES}
     else:
-        if existing.background != background:
-            raise CharacterRulesError(
-                "Укажите бонусы характеристик для новой предыстории"
-            )
         background_bonus = _validate_background_ability_bonus(
-            background, existing_bonus
+            background, existing_bonus, rules
         )
 
     scores: dict[str, int] = {}
@@ -551,7 +630,18 @@ def build_character_values(
         scores[ability] = final_score
         base_scores[ability] = base_score
 
-    data = dict(base.get("data") or {})
+    incoming_data = base.get("data")
+    if incoming_data is None:
+        incoming = {}
+    elif isinstance(incoming_data, dict):
+        incoming = dict(incoming_data)
+    else:
+        raise CharacterRulesError("Поле data должно быть объектом")
+    if existing is not None and isinstance(existing_data, dict):
+        data = dict(existing_data)
+        data.update(incoming)
+    else:
+        data = incoming
     ability_score_method = _resolve_ability_score_method(
         values,
         existing=existing,
@@ -564,14 +654,97 @@ def build_character_values(
     data["background_ability_bonus"] = background_bonus
 
     skill_proficiencies = _validate_skills(
-        species, character_class, background, data
+        character_class, background, data, rules
+    )
+
+    selections = _read_rule_selections(
+        data, existing_data=existing_data
+    )
+
+    subspecies = None
+    subspecies_key: str | None = None
+    raw_subspecies = selections.get("subspecies")
+    if raw_subspecies:
+        subspecies_key = rules.canonical("subspecies", str(raw_subspecies))
+        subspecies = rules.require(
+            "subspecies", subspecies_key, label="подвид"
+        )
+        if subspecies.properties.get("parent_key") != species:
+            raise CharacterRulesError(
+                f"Подвид {subspecies_key} не относится к виду {species}"
+            )
+        required_level = subspecies.properties.get("level_requirement", 1)
+        if level < required_level:
+            raise CharacterRulesError(
+                f"Подвид {subspecies_key} доступен с уровня {required_level}"
+            )
+
+    subclass_key: str | None = None
+    raw_subclass = selections.get("subclass")
+    if raw_subclass:
+        subclass_key = rules.canonical("subclass", str(raw_subclass))
+        subclass = rules.require(
+            "subclass", subclass_key, label="подкласс"
+        )
+        if subclass.properties.get("parent_key") != character_class:
+            raise CharacterRulesError(
+                f"Подкласс {subclass_key} не относится к классу {character_class}"
+            )
+        required_level = subclass.properties.get("level_requirement", 3)
+        if level < required_level:
+            raise CharacterRulesError(
+                f"Подкласс {subclass_key} доступен с уровня {required_level}"
+            )
+
+    feat_keys: list[str] = []
+    for raw_feat in _string_list(
+        selections.get("feats"),
+        "Черты персонажа должны быть списком строк",
+        max_items=MAX_SELECTED_FEATS,
+    ):
+        if len(feat_keys) >= MAX_SELECTED_FEATS:
+            raise CharacterRulesError(
+                f"Нельзя выбрать больше {MAX_SELECTED_FEATS} черт"
+            )
+        feat_key = rules.canonical("feat", raw_feat)
+        feat = rules.require("feat", feat_key, label="черта")
+        repeatable = bool(feat.properties.get("repeatable"))
+        if feat_key in feat_keys and not repeatable:
+            raise CharacterRulesError(f"Черта {feat_key} указана дважды")
+        required_level = feat.properties.get("level_requirement", 1)
+        if level < required_level:
+            raise CharacterRulesError(
+                f"Черта {feat_key} доступна с уровня {required_level}"
+            )
+        _check_feat_prerequisites(
+            feat_key,
+            feat.properties.get("prerequisites"),
+            scores=scores,
+            rules=rules,
+            character_class=character_class,
+        )
+        feat_keys.append(feat_key)
+
+    languages = _canonical_languages(selections.get("languages"))
+
+    sub_effects = (
+        dict(subspecies.properties.get("effects") or {})
+        if subspecies is not None
+        else {}
+    )
+    speed = int(sub_effects.get("speed", species_props.get("speed", 30)))
+    darkvision = int(
+        sub_effects.get("darkvision", species_props.get("darkvision", 0))
+    )
+    resistances = sorted(
+        set(species_props.get("resistances", []))
+        | set(sub_effects.get("resistances", []))
     )
 
     modifiers = {ability: ability_modifier(score) for ability, score in scores.items()}
     proficiency = proficiency_bonus(level)
-    max_hp = _derive_max_hp(level, CLASS_HIT_DICE[character_class], modifiers["constitution"])
+    max_hp = _derive_max_hp(level, class_props["hit_die"], modifiers["constitution"])
     armor_class = 10 + modifiers["dexterity"]
-    speed = SPECIES_SPEEDS[species]
 
     skill_modifiers = {}
     for skill, ability in SKILL_ABILITIES.items():
@@ -583,10 +756,58 @@ def build_character_values(
     saving_throws = {}
     for ability in ABILITIES:
         modifier = modifiers[ability]
-        if ability in CLASS_SAVING_THROWS[character_class]:
+        if ability in class_props["saving_throws"]:
             modifier += proficiency
         saving_throws[ability] = modifier
 
+    class_currency = class_props.get("starting_currency") or {}
+    background_currency = background_props.get("starting_currency") or {}
+    currency = {
+        "gp": int(class_currency.get("gp", 0))
+        + int(background_currency.get("gp", 0)),
+        "sp": int(class_currency.get("sp", 0))
+        + int(background_currency.get("sp", 0)),
+        "cp": int(class_currency.get("cp", 0))
+        + int(background_currency.get("cp", 0)),
+    }
+
+    tool_proficiencies: list[str] = []
+    for tool in (
+        class_props.get("tool_proficiencies"),
+        background_props.get("tool_proficiency"),
+    ):
+        if tool and tool not in tool_proficiencies:
+            tool_proficiencies.append(tool)
+
+    passive_effects = {
+        "speed": speed,
+        "darkvision": darkvision,
+        "resistances": resistances,
+        "languages": languages,
+        "weapon_proficiencies": class_props.get("weapon_proficiencies"),
+        "armor_training": class_props.get("armor_training"),
+        "tool_proficiencies": tool_proficiencies,
+        "background_feature": background_props.get("feat"),
+        "subclass": subclass_key,
+        "feats": feat_keys,
+    }
+
+    data.pop("skills", None)
+    data.pop("rule_selections", None)
+    data.pop("rule_options", None)
+    data.pop("currency", None)
+    data.pop("passive_effects", None)
+    data["rule_options"] = {
+        "species": species,
+        "subspecies": subspecies_key,
+        "background": background,
+        "class": character_class,
+        "subclass": subclass_key,
+        "feats": feat_keys,
+        "languages": languages,
+    }
+    data["currency"] = currency
+    data["passive_effects"] = passive_effects
     data.update(
         {
             "ability_modifiers": modifiers,
@@ -597,10 +818,9 @@ def build_character_values(
             "skill_modifiers": skill_modifiers,
             "saving_throws": saving_throws,
             "species_speed": speed,
-            "darkvision": SPECIES_DARKVISION[species],
+            "darkvision": darkvision,
         }
     )
-    data.pop("skills", None)
 
     result = {
         "name": base["name"],

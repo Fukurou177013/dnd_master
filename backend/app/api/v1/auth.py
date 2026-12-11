@@ -24,9 +24,19 @@ from app.services.auth import (
     get_user_by_email,
     register_user,
 )
+from app.services.rate_limit import allow_auth_request
 from app.services.sessions import create_session, delete_session_by_token_hash
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+def _enforce_auth_rate_limit(request: Request) -> None:
+    key = request.client.host if request.client else "unknown"
+    if not allow_auth_request(key, settings.auth_rate_limit_per_minute):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Слишком много попыток, попробуйте позже",
+        )
 
 
 @router.post(
@@ -36,8 +46,10 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 )
 async def register(
     payload: RegisterRequest,
+    request: Request,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> User:
+    _enforce_auth_rate_limit(request)
     password_hash = await run_in_threadpool(hash_password, payload.password)
 
     try:
@@ -61,6 +73,7 @@ async def login(
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> User:
+    _enforce_auth_rate_limit(request)
     user = await get_user_by_email(db, str(payload.email))
 
     if user is None:

@@ -1,3 +1,4 @@
+import json
 import uuid
 from datetime import datetime
 from typing import Any, Literal
@@ -6,6 +7,31 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 AbilityScoreMethod = Literal["manual", "standard_array", "point_buy", "roll_4d6"]
 MAX_SHEET_ROWS = 100
+MAX_DATA_CHARS = 20_000
+MAX_DATA_DEPTH = 8
+
+
+def _check_data_payload(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_DATA_DEPTH:
+            raise ValueError("Поле data слишком вложенное")
+        if isinstance(node, dict):
+            stack.extend((item, depth + 1) for item in node.values())
+        elif isinstance(node, list):
+            stack.extend((item, depth + 1) for item in node)
+    try:
+        dumped = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Поле data должно быть JSON-объектом") from exc
+    if len(dumped) > MAX_DATA_CHARS:
+        raise ValueError(
+            f"Поле data слишком большое (максимум {MAX_DATA_CHARS} символов)"
+        )
+    return value
 
 REQUIRED_UPDATE_FIELDS = {
     "name",
@@ -48,6 +74,13 @@ class CharacterBase(BaseModel):
     notes: str | None = Field(default=None, max_length=10000)
     data: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("data")
+    @classmethod
+    def validate_data(cls, value: dict[str, Any]) -> dict[str, Any]:
+        checked = _check_data_payload(value)
+        assert checked is not None
+        return checked
+
 
 class CharacterCreate(CharacterBase):
     ability_score_method: AbilityScoreMethod
@@ -78,6 +111,11 @@ class CharacterUpdate(BaseModel):
     speed: int | None = Field(default=None, ge=0)
     notes: str | None = Field(default=None, max_length=10000)
     data: dict[str, Any] | None = None
+
+    @field_validator("data")
+    @classmethod
+    def validate_data(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _check_data_payload(value)
 
     @model_validator(mode="after")
     def reject_null_required_fields(self) -> CharacterUpdate:
@@ -116,6 +154,7 @@ class CharacterAttackIn(CharacterSheetEntryIn):
 
 class CharacterItemPublic(CharacterItemIn):
     id: uuid.UUID
+    source: Literal["granted", "manual"] = "manual"
 
     model_config = ConfigDict(from_attributes=True)
 

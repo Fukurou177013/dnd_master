@@ -14,6 +14,7 @@ from app.models import (  # noqa: F401
     CampaignMemory,
     CampaignMessage,
     Character,
+    RuleOption,
     SrdChunk,
     User,
     UserSession,

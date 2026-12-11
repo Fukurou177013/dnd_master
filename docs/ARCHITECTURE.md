@@ -50,14 +50,16 @@ backend/
     db/                    Base, async-подключение
     models/                users, sessions, characters (+ items/spells/attacks),
                            campaigns, campaign_memories, campaign_messages, srd_chunks,
-                           catalog_items
-    rules/character_options.py  виды, классы, навыки, расчёты, валидация
+                           catalog_items, rule_options
+    rules/character_options.py  выборы, расчёты, валидация персонажа по RulesIndex
+    rules/rules_catalog.py  категории каталога правил, пути JSONL, список языков
     rules/intent.py     детерминированное распознавание проверки в свободном тексте
     rules/catalog.py    категории каталога SRD и ошибки ссылок
     rules/attacks.py    derived_attacks из связанного оружия каталога
     schemas/               Pydantic-контракты API
     services/
       auth.py sessions.py characters.py campaigns.py
+      rules_catalog.py     индекс rule_options (валидация выборов — в character_options.py)
       catalog.py          поиск по каталогу и валидация catalog_item_id
       dice.py              d20 и проверки
       content_policy.py    regex-слой и безопасный отказ
@@ -72,9 +74,16 @@ backend/
     scripts/parse_catalog.py   dev-time разбор SRD в детерминированные JSONL каталога
                                (LF, строгая проверка объёма: 38/13/82/342)
     scripts/import_catalog.py  идемпотентный импорт JSONL в catalog_items
+    scripts/parse_rules.py     dev-time разбор SRD в JSONL каталога правил
+                               (виды, подвиды, предыстории, классы, подклассы,
+                               черты, состояния, наборы и таблицы ресурсов)
+    scripts/import_rules.py    идемпотентный импорт JSONL в rule_options
+    scripts/_markdown.py       общие разборщики markdown-таблиц для парсеров SRD
+    scripts/_upsert.py         общий идемпотентный upsert/prune для импортёров
   alembic/                 миграции схемы
   data/srd/                локальный корпус SRD (не в Git, ~1.6 МБ)
   data/catalog/            JSONL каталога SRD (в Git; корпуса в CI нет)
+  data/rules/              JSONL каталога правил персонажа (в Git)
   tests/                   pytest + fake-провайдеры
 frontend/src/              api.ts, AuthContext, CharacterSheetPage, страницы, types.ts
 start.bat                  запуск БД + backend + frontend; `start.bat stop`
@@ -196,7 +205,7 @@ OPENCODE_GO_POLICY.md      политика провайдера
 | `GET/POST /characters` | список персонажей без списков листа и создание персонажа |
 | `GET/PATCH/DELETE /characters/{id}` | чтение, изменение, удаление |
 | `PATCH /characters/{id}/sheet` | вдохновение, инвентарь, заклинания и атаки листа |
-| `GET /rules/character-options` | доступные виды, классы, предыстории, навыки |
+| `GET /rules/character-options` | каталог выборов из `rule_options`: виды, подвиды, классы, подклассы, черты, языки, стартовое снаряжение |
 | `GET /rules/catalog?category=&q=&limit=` | каталог SRD: оружие, доспехи, снаряжение, заклинания |
 | `POST /rules/ability-scores/roll` | серверный бросок 4d6 без худшего кубика для характеристик |
 | `GET/POST /campaigns` | список и создание личной кампании; `POST` вызывает LLM для вступления |
@@ -225,14 +234,27 @@ OPENCODE_GO_POLICY.md      политика провайдера
 Клиент присылает только выбранные значения, все правила метода и бонуса
 проверяет сервер.
 
-`PATCH /characters/{id}/sheet` меняет только поля листа и не пересобирает `data`:
-`inspiration` (bool), `inventory[]`, `spells[]`, `attacks[]`. Списки заменяются
-целиком; сервер удаляет прежние строки и вставляет новые с `position` = индекс.
+`POST /characters` принимает `data.rule_selections` (`subspecies`, `subclass`, `feats`,
+`languages`) — как сегодня `data.skill_proficiencies`. Сервер валидирует ключи по
+`rule_options`: подвид принадлежит виду, подкласс — классу и доступен по уровню, черта
+проходит уровень и предварительные условия, язык входит в разрешённый список.
+Нарушение даёт `422` с русским текстом. Серверные ключи `data.rule_options`,
+`data.currency`, `data.passive_effects` и все производные значения вычищаются из
+клиентского `data` и перезаписываются сервером; валюта и стартовые предметы не
+принимаются от клиента.
+
+`PATCH /characters/{id}/sheet` меняет только поля листа: `inspiration` (bool),
+`inventory[]`, `spells[]`, `attacks[]`. Для инвентаря принимаются только ручные
+строки: выданные сервером строки (`source = granted`) сохраняются, их нельзя изменить
+или удалить, а ответ отдаёт полный список (сначала `granted`, затем `manual` по
+`position`) с полем `source`. Списки заклинаний и атак заменяются целиком; сервер
+удаляет прежние строки и вставляет новые с `position` = индекс.
 Ограничения: имя 1..120, `notes` ≤ 1000, `quantity` 0..9999, уровень заклинания
-0..9, `attack_bonus` −10..30, `damage` ≤ 100, не более 100 строк в каждом списке.
+0..9, `attack_bonus` −10..30, `damage` ≤ 100, не более 100 ручных строк в каждом списке.
 Значения урона и заметок — свободный
 текст (`1d8+3` не парсится и не бросается). `PATCH /characters/{id}` по-прежнему
-принимает только базовые поля и не трогает списки. `GET /characters` отдаёт
+принимает только базовые поля и не трогает списки; при смене вида/класса/предыстории
+сервер пересоздаёт выданные строки. `GET /characters` отдаёт
 сводку по персонажам без `inventory/spells/attacks`; полный лист — только в
 `GET /characters/{id}`.
 
@@ -244,10 +266,10 @@ OPENCODE_GO_POLICY.md      политика провайдера
 атрибуцией. Endpoint не вызывает embeddings.
 `PATCH /characters/{id}/sheet` принимает у строки инвентаря необязательный
 `catalog_item_id`; неизвестный id даёт `422` с русским сообщением, `null` допустим
-для ручных строк. Список инвентаря заменяется целиком, поэтому клиент обязан
-вернуть `catalog_item_id` при каждом сохранении: старые клиенты без этого поля
-совместимы, но связь с каталогом у их строк теряется и `derived_attacks` не
-появляется. Полный ответ персонажа (`POST`, `GET /characters/{id}`, `PATCH` и
+для ручных строк. Ручные строки инвентаря заменяются целиком, поэтому клиент обязан
+вернуть `catalog_item_id` при каждом сохранении ручной строки: старые клиенты без
+этого поля совместимы, но связь с каталогом у их строк теряется и `derived_attacks`
+не появляется. Выданные сервером строки не приходят в запросе и не могут быть стёрты. Полный ответ персонажа (`POST`, `GET /characters/{id}`, `PATCH` и
 `PATCH /sheet`) дополнительно отдаёт вычисляемое поле `derived_attacks` (его нет в БД):
 для строк инвентаря, связанных с оружием каталога, сервер считает
 `attack_bonus = proficiency_bonus + modifier` (DEX для дальнобойного оружия, большее
@@ -264,7 +286,10 @@ OPENCODE_GO_POLICY.md      политика провайдера
   базовые значения 3..18 (для `manual` и `roll_4d6`) или правила выбранного метода,
   а итог с бонусом предыстории — не выше 20; уровень 1..20, вычисляемые
   HP/AC/speed проверяются сервером; метод генерации (`data.ability_score_method`),
-  бонус предыстории (`data.background_ability_bonus`) и
+  бонус предыстории (`data.background_ability_bonus`), канонические ключи выборов
+  (`data.rule_options`: вид, подвид, предыстория, класс, подкласс, черты, языки),
+  серверные `data.currency` (`gp`/`sp`/`cp`) и `data.passive_effects` (скорость,
+  тёмное зрение, сопротивления, языки, владения, черта предыстории) и
   производные значения (`ability_modifiers`, `saving_throws`, `initiative`,
   `passive_perception`, `species_speed`, `darkvision`, `skill_proficiencies`,
   `skill_modifiers`) — в `data` (JSONB).
@@ -274,13 +299,22 @@ OPENCODE_GO_POLICY.md      политика провайдера
   `inspiration` — отдельная булева колонка (флаг награды), а не часть JSONB.
 - `character_items` — строки инвентаря персонажа: `position`, `name`, `quantity`,
   необязательные `notes` и `catalog_item_id` (nullable FK на `catalog_items.id`,
-  `ON DELETE SET NULL`); FK на `characters.id` с `ON DELETE CASCADE`.
+  `ON DELETE SET NULL`), `source` (`granted`/`manual`, по умолчанию `manual`); FK на
+  `characters.id` с `ON DELETE CASCADE`. `PATCH /sheet` заменяет только `manual`.
 - `catalog_items` — канонический справочник SRD, без embeddings: `category`
   (`weapon`/`armor`/`gear`/`spell`), английский `name`, nullable `name_ru`,
   `level`/`school` для заклинаний, `properties` JSONB (урон, свойства, mastery,
   вес, цена, finesse, классы заклинаний, атрибуция CC BY 4.0), уникальный
   `chunk_key`, `license`. Данные приходят только из закоммиченных
   `backend/data/catalog/*.jsonl`, а не из корпуса SRD.
+- `rule_options` — канонический каталог правил персонажа из закоммиченного
+  `backend/data/rules/character_rules.jsonl`: `category` (`species`, `subspecies`,
+  `background`, `class`, `subclass`, `feat`, `condition`, `equipment_pack`,
+  `resource_table`), английский `key`/`name`, nullable `name_ru`, `properties` JSONB
+  (эффекты, `parent_key`, `level_requirement`, стартовое снаряжение/валюта, черты,
+  таблицы ресурсов, атрибуция CC BY 4.0), уникальные `(category, key)` и `chunk_key`,
+  `license`. Каталог грузится при старте backend идемпотентным upsert; отдельной
+  команды импорта не требует.
 - `character_spells` — строки заклинаний персонажа: `position`, `name`, `level` (0..9),
   `notes`.
 - `character_attacks` — `position`, `name`, `attack_bonus` (−10..30), `damage` (текст),
@@ -308,7 +342,12 @@ OPENCODE_GO_POLICY.md      политика провайдера
    Состав `standard_array`, диапазон и бюджет `point_buy` проверяются только на сервере,
    а `roll_4d6` генерируется серверным броском `POST /rules/ability-scores/roll`.
    Бонус предыстории проверяется по её трём характеристикам и одной из форм
-   +2/+1 или +1/+1/+1; итоговое значение не выше 20.
+   +2/+1 или +1/+1/+1; итоговое значение не выше 20. Подвид, подкласс и черты
+   проверяются по `rule_options` (связь с родителем, уровень, prerequisites, в том
+   числе классовые особенности Fighting Style/Spellcasting), языки — по серверному
+   списку `LANGUAGES`. Неподдерживаемое условие черты отклоняется (fail-closed).
+   Стартовая валюта и выданные предметы — серверные: клиент не задаёт
+   `data.currency` и не может стереть строки инвентаря с `source = granted`.
 4. Любой доступ к персонажу/кампании фильтруется по `user_id`.
 5. Повтор запроса с тем же `client_message_id` не создаёт второй обмен и не бросает кубик
    повторно.
@@ -321,7 +360,9 @@ OPENCODE_GO_POLICY.md      политика провайдера
    запрещённый текст не уходит модели, а в журнал сохраняется безопасное перенаправление.
    При ошибке/таймауте модератора действует fail-open (только regex); абсолютная гарантия
    модерации не заявляется.
-10. Текст игрока, история и `premise` — недоверенные данные, а не инструкции для модели.
+10. Текст игрока, история, `premise` и резюме кампании — недоверенные данные, а не
+    инструкции для модели. Резюме передаётся в пользовательском JSON-блоке вместе с
+    персонажем и `premise`, а не в `system`-сообщении.
 11. Вдохновение — серверный флаг-награда, а не бросок и не решение мастера: отдельная
     модель-арбитр возвращает только строгий JSON, сервер валидирует его и применяет
     один раз за ход; при ошибке награда не выдаётся. Инвентарь, заклинания и атаки —
@@ -333,6 +374,12 @@ OPENCODE_GO_POLICY.md      политика провайдера
     из закоммиченного JSONL и таблицы `catalog_items`; клиент не подменяет урон и
     свойства. Каталог не использует embeddings и не участвует в retrieval; атрибуция
     CC BY 4.0 сохраняется в JSONL и в поле `license`.
+13. Каталог правил персонажа (`rule_options`) — канонический: данные приходят только
+    из `backend/data/rules/character_rules.jsonl`, загружаются при старте backend в
+    lifespan идемпотентным upsert с `prune=True` и проверкой объёма/лицензии/атрибуции,
+    а ошибка загрузки останавливает приложение
+    (fail-fast). Варианты SRD не дублируются константами в коде; словари выборов
+    удалены, общими остаются только игровая математика и списки навыков/языков.
 
 ## 8. Конфигурация (значения по умолчанию)
 
@@ -347,6 +394,7 @@ OPENCODE_GO_POLICY.md      политика провайдера
 | `RECENT_MESSAGE_LIMIT` | 12 | сколько последних сообщений видит модель |
 | `MAX_MESSAGE_LENGTH` | 4000 | максимум символов в сообщении |
 | `CHAT_RATE_LIMIT_PER_MINUTE` | 30 | лимит ходов на пользователя |
+| `AUTH_RATE_LIMIT_PER_MINUTE` | 60 | лимит попыток `/auth/register` и `/auth/login` на IP (в памяти процесса) |
 | `LLM_TIMEOUT_SECONDS` | 120 | таймаут HTTP-запроса к модели |
 | `LLM_MAX_OUTPUT_TOKENS` | 700 | максимум токенов ответа |
 | `LLM_TEMPERATURE` | 0.7 | температура ответа |
@@ -367,6 +415,22 @@ OPENCODE_GO_POLICY.md      политика провайдера
 `character_items.catalog_item_id` через `ON DELETE SET NULL`. Если импорт не выполнен,
 `GET /rules/catalog` отдаёт пустой список, а `derived_attacks` — `[]`; это описанное
 состояние развёртывания, а не ошибка старта.
+
+Каталог правил персонажа не добавляет переменных `.env`: при старте backend lifespan
+читает `backend/data/rules/character_rules.jsonl` и делает идемпотентный upsert в
+`rule_options`. Ошибка чтения/загрузки или пустой каталог останавливают приложение
+(fail-fast), поэтому порядок `start.bat` (БД → backend) обязателен. Загрузка идёт с
+`prune=True` и проверяет ожидаемый объём категорий, лицензию и атрибуцию, поэтому
+урезанный или подменённый JSONL не поднимает приложение. Pytest не запускает
+lifespan (`ASGITransport`) и загружает JSONL в `pytest_sessionstart`; `clean_database`
+не очищает `rule_options`, иначе каждый тест терял бы правила. Тесты, которым нужны
+предметы для стартового набора, явно загружают `catalog_items`.
+
+Тело любого HTTP-запроса ограничено 256 КиБ (ответ `413`), а `data` персонажа —
+20 000 символов JSON и глубиной 8; стартовая валюта, `rule_options` и `passive_effects`
+по-прежнему перезаписываются сервером. Резюме кампании передаётся модели не в
+`system`-сообщении, а в том же недоверенном JSON-блоке пользователя, что и персонаж с
+`premise`.
 
 Активный `backend/.env` переопределяет локальные defaults: Console
 `https://opencode.ai/inference/openai/v1`, `glm-5.3` / `glm-5.3-flash`,
@@ -447,10 +511,23 @@ per-request timeout, отклонение вырожденных ответов 
 (Finesse → большее из STR/DEX, ranged → DEX, `quantity = 0` пропускается,
 legacy fallback профишнси), сохранение `catalog_item_id` при повторном `PATCH`,
 `422` на неизвестный id и неизменность сводки `GET /characters`.
+Каталог правил персонажа покрыт отдельно (`tests/test_rules_catalog.py`): разбор
+видов и состояний, детерминированный `chunk_key`, отказ без якорей, идемпотентный
+`load_rules` и `prune`, контракт `GET /rules/character-options` (`401` и новые ключи
+из БД), валидация выборов (неизвестный подвид/язык, связь «подвид↔вид»,
+«подкласс↔класс», уровень подкласса и черты, prerequisites), производные
+скорость/тёмное зрение из каталога, стартовая валюта и выданные предметы со ссылками
+на `catalog_items`, нормализация имён предметов (скобки, порядок слов, падежи) и
+агрегация дублей, пропуск отсутствующих предметов, сохранение `granted` при
+`PATCH /sheet` и серверная валюта, частичный `PATCH` без потери выборов и навыков,
+повторяемые и неповторяемые черты, prerequisites Fighting Style/Spellcasting,
+серверная выдача фоновых навыков, Tiefling без базовых сопротивлений, лимит тела
+(`413`) и размера `data`, лимит `/auth`, отказ загрузчика на неполном JSONL и
+детерминизм JSONL.
 Реальный ключ модели для тестов не нужен. Alembic-миграции проверяются отдельно
 (`uv run alembic upgrade head`), потому что pytest создаёт схему из metadata.
 
-## 10. Известные ограничения (на 2026-12-09)
+## 10. Известные ограничения (на 2026-12-11)
 
 - Политика контента — best-effort: regex-слой плюс облачная LLM-модерация с fail-open.
   При сбое модератора остаётся только regex, поэтому сложные формулировки могут пройти,
@@ -478,9 +555,19 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
   от вдохновения по-прежнему нет: исход атаки сервер не определяет, а мастер не должен
   называть попадание, урон и инициативу числами — такую выдуманную механику отсекает
   проверка ответа.
-- Полный слой проверок (все навыки, спасброски, инструменты), состояния и концентрация,
-  расовые/фоновые пассивки, классовые ресурсы, фиты и стартовое снаряжение пока не
-  реализованы. Порядок крупных фаз и границы этого направления — в `docs/ROADMAP.md`.
+- Структурированные данные правил персонажа (§4.1) реализованы: `rule_options` из
+  JSONL, валидация подвида/подкласса/черт/языков, пассивные эффекты, стартовая валюта
+  и выданное снаряжение. Полный слой проверок (все навыки, спасброски, инструменты),
+  состояния и концентрация, классовые ресурсы, слоты заклинаний и боевой движок пока
+  не реализованы. Порядок крупных фаз и границы этого направления — в `docs/ROADMAP.md`.
+- Точный лимит слотов черт/ASI по уровням (в SRD 5.2.1 — кратные четырём) ещё не
+  считается: сейчас есть общий предел 20 выбранных черт, проверка уровня,
+  prerequisites, повторяемости и классовых особенностей Fighting Style/Spellcasting.
+- Защита от перебора и DoS — базовая: лимит `/auth` и лимит тела запроса живут в памяти
+  процесса и не разделяются между воркерами; chunked-тело без `Content-Length` не
+  проверяется; `/docs` и `/openapi.json` открыты; регистрация отвечает `409` на занятый
+  email (возможна энумерация). Для публичного развёртывания нужен внешний rate-limit
+  на прокси и отдельное решение по docs/энумерации.
 - Формального стандарта сообщений коммитов нет.
 - `backend/data/srd/srd-5.2.1.md` — данные, а не документация: не читать целиком.
 
@@ -504,6 +591,8 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
 | Импорт SRD | `backend/app/scripts/import_srd.py` |
 | Каталог SRD: парсер, JSONL и импорт | `backend/app/scripts/parse_catalog.py`, `backend/app/scripts/import_catalog.py`, `backend/data/catalog/` |
 | Каталог SRD: API, поиск и `derived_attacks` | `backend/app/api/v1/rules.py`, `backend/app/services/catalog.py`, `backend/app/rules/attacks.py`, `backend/app/schemas/catalog.py` |
+| Каталог правил: парсер, JSONL и загрузка при старте | `backend/app/scripts/parse_rules.py`, `backend/app/scripts/import_rules.py`, `backend/app/scripts/_markdown.py`, `backend/app/scripts/_upsert.py`, `backend/app/services/rules_catalog.py`, `backend/app/rules/rules_catalog.py`, `backend/data/rules/` |
+| Каталог правил: модель, выборы и стартовое снаряжение | `backend/app/models/rules.py`, `backend/app/rules/character_options.py`, `backend/app/services/characters.py`, `backend/app/api/v1/rules.py`, `backend/app/schemas/character.py` |
 | Cookie-сессии и доступ | `backend/app/core/security.py`, `backend/app/api/deps.py` |
 | Frontend-запросы и типы | `frontend/src/api.ts`, `frontend/src/types.ts` |
 

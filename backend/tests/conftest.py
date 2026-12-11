@@ -16,11 +16,16 @@ from app.models import (  # noqa: F401
     Campaign,
     CampaignMemory,
     CampaignMessage,
+    CatalogItem,
     Character,
+    RuleOption,
     SrdChunk,
     User,
     UserSession,
 )
+from app.rules.rules_catalog import RULES_FILE
+from app.scripts.import_rules import load_rules
+from app.scripts.parse_rules import load_rules_file
 from app.services.dice import get_roll_generator
 from app.services.llm import (
     get_chat_provider,
@@ -84,10 +89,17 @@ async def _create_schema() -> None:
     await engine.dispose()
 
 
+async def _seed_rules() -> None:
+    rows = load_rules_file(RULES_FILE)
+    async with TestSessionLocal() as session:
+        await load_rules(session, rows)
+
+
 def pytest_sessionstart(session) -> None:
     del session
     _ensure_test_database()
     asyncio.run(_create_schema(), loop_factory=asyncio.SelectorEventLoop)
+    asyncio.run(_seed_rules(), loop_factory=asyncio.SelectorEventLoop)
 
 
 @pytest.fixture(autouse=True)

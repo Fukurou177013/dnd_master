@@ -9,6 +9,7 @@ from app.db.session import get_db
 from app.models import User
 from app.rules.catalog import CatalogCategory
 from app.rules.character_options import character_options
+from app.rules.rules_catalog import CHARACTER_RUNTIME_CATEGORIES
 from app.schemas.catalog import CatalogItemPublic, CatalogList
 from app.schemas.character import AbilityScoreRoll
 from app.services.catalog import list_catalog_items
@@ -17,6 +18,7 @@ from app.services.dice import (
     get_roll_generator,
     roll_ability_scores,
 )
+from app.services.rules_catalog import get_rules_index
 
 router = APIRouter(prefix="/rules", tags=["rules"])
 
@@ -26,9 +28,15 @@ DbSession = Annotated[AsyncSession, Depends(get_db)]
 
 
 @router.get("/character-options")
-async def get_character_options(current_user: CurrentUser) -> dict[str, Any]:
+async def get_character_options(
+    current_user: CurrentUser,
+    db: DbSession,
+) -> dict[str, Any]:
     del current_user
-    options = character_options()
+    rules = await get_rules_index(
+        db, categories=CHARACTER_RUNTIME_CATEGORIES
+    )
+    options = character_options(rules)
     options["limits"] = {"max_message_length": settings.max_message_length}
     return options
 
