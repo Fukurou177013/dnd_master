@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { api, ApiError } from "./api";
 import type {
@@ -202,6 +202,9 @@ export function CharacterForm({
   onCancel,
 }: CharacterFormProps) {
   const standardValues = standardArrayValues(options);
+  const hintId = useId();
+  const subspeciesHintId = `${hintId}-subspecies`;
+  const subclassHintId = `${hintId}-subclass`;
   const [name, setName] = useState(initial.name);
   const [level, setLevel] = useState(initial.level);
   const [species, setSpecies] = useState(initial.species);
@@ -274,6 +277,12 @@ export function CharacterForm({
     (item) =>
       item.parent_key === characterClass && item.level_requirement <= level,
   );
+  const classSubclassLevels = options.subclasses
+    .filter((item) => item.parent_key === characterClass)
+    .map((item) => item.level_requirement);
+  const subclassMinLevel = classSubclassLevels.length
+    ? Math.min(...classSubclassLevels)
+    : null;
   const featOptions = options.feats.filter(
     (item) => item.level_requirement <= level,
   );
@@ -758,6 +767,10 @@ export function CharacterForm({
           <label className="field">
             <span>Подвид / происхождение</span>
             <select
+              aria-label="Подвид / происхождение"
+              aria-describedby={
+                subspeciesOptions.length === 0 ? subspeciesHintId : undefined
+              }
               value={subspecies}
               onChange={(event) => setSubspecies(event.target.value)}
               disabled={subspeciesOptions.length === 0}
@@ -771,11 +784,20 @@ export function CharacterForm({
                 </option>
               ))}
             </select>
+            {subspeciesOptions.length === 0 && (
+              <span id={subspeciesHintId} className="muted small">
+                У вида {species || "—"} нет подвидов в каталоге SRD.
+              </span>
+            )}
           </label>
 
           <label className="field">
             <span>Подкласс</span>
             <select
+              aria-label="Подкласс"
+              aria-describedby={
+                subclassOptions.length === 0 ? subclassHintId : undefined
+              }
               value={subclass}
               onChange={(event) => setSubclass(event.target.value)}
               disabled={subclassOptions.length === 0}
@@ -787,6 +809,16 @@ export function CharacterForm({
                 </option>
               ))}
             </select>
+            {subclassOptions.length === 0 &&
+              (subclassMinLevel !== null ? (
+                <span id={subclassHintId} className="muted small">
+                  Подклассы {characterClass} доступны с {subclassMinLevel} уровня.
+                </span>
+              ) : (
+                <span id={subclassHintId} className="muted small">
+                  Для класса {characterClass} подклассов в каталоге SRD нет.
+                </span>
+              ))}
           </label>
         </div>
 
