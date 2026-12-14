@@ -55,7 +55,7 @@ backend/
     rules/rules_catalog.py  категории каталога правил, пути JSONL, список языков
     rules/intent.py     детерминированное распознавание проверки в свободном тексте
     rules/catalog.py    категории каталога SRD и ошибки ссылок
-    rules/attacks.py    derived_attacks из связанного оружия каталога
+    rules/attacks.py    derived_attacks из связанного оружия и заклинаний каталога
     schemas/               Pydantic-контракты API
     services/
       auth.py sessions.py characters.py campaigns.py
@@ -284,13 +284,14 @@ Endpoint не вызывает embeddings.
 `attack_bonus = proficiency_bonus + modifier` (DEX для дальнобойного оружия, большее
 из STR/DEX для `finesse`, иначе STR) и берёт `damage` из каталога. Заклинание листа
 может ссылаться на запись каталога через `catalog_item_id`: сервер принимает только
-категорию `spell` и подставляет канонические `name`/`level`. Вложенный `catalog` с
-`casting_time`, `range`, `components`, `duration`, `description` и `concentration`
-возвращается в `PATCH /sheet` и в `GET /characters/{id}?include_spell_details=true`;
-обычный `GET /characters/{id}`, `POST` и базовый `PATCH /characters/{id}` отдают
-`catalog: null`, чтобы не раздувать ответы полными описаниями. Для связанных
-заклинаний с `requires_attack_roll` сервер добавляет
-описательную атаку в `derived_attacks`: бонус = профишнси + модификатор
+категорию `spell` и подставляет канонические `name`/`level` и `school`. Вложенный
+`catalog` с `level`, `school`, `classes`, `casting_time`, `range`, `components`,
+`duration`, `description`, `concentration`, `ritual`, `material`, `damage`,
+`requires_attack_roll` и `attack_type` возвращается в `PATCH /sheet` и в
+`GET /characters/{id}?include_spell_details=true`; обычный `GET /characters/{id}`,
+`POST` и базовый `PATCH /characters/{id}` отдают `catalog: null`, чтобы не раздувать
+ответы полными описаниями. Для связанных заклинаний с `requires_attack_roll` сервер
+добавляет описательную атаку в `derived_attacks`: бонус = профишнси + модификатор
 заклинательной характеристики класса (INT/WIS/CHA), `damage` — первый кость-урон из
 описания SRD или «см. описание». Каждый элемент `derived_attacks` содержит `name`,
 `attack_bonus`, `damage`, `ability` (`strength`/`dexterity`/`intelligence`/`wisdom`/
@@ -390,7 +391,8 @@ Endpoint не вызывает embeddings.
     (`Warlock` — колдун, `patron` — покровитель, `pact` — договор), запрещает
     кальку «патрон», разрешает связный метагейм, но требует варьировать зачин.
     Постпроверка повторяет ответ при её появлении, а также при заиканиях, обрывах
-    и нестандартном `finish_reason`.
+    и нестандартном `finish_reason`. Вступительная сцена проверяется на
+    непереведённые термины так же и повторяется с глоссарием.
 11. Вдохновение — серверный флаг-награда, а не бросок и не решение мастера: отдельная
     модель-арбитр возвращает только строгий JSON, сервер валидирует его и применяет
     один раз за ход; при ошибке награда не выдаётся. Инвентарь, заклинания и атаки —
@@ -490,7 +492,9 @@ embedding-модели обязателен реимпорт с `--reembed`: о�
 успешный вызов провайдера: `model`, `finish_reason`, `prompt_tokens`,
 `completion_tokens`, `total_tokens`, `reasoning_tokens`, `content_chars`, `attempt`.
 На отказ провайдера (`429` или `>=400`) пишется отдельный warning с `model`, `status`
-и телом ошибки провайдера. По `model` видно, кто списал токены или где произошёл сбой
+и телом ошибки провайдера. При повреждённом Unicode пишется warning `invalid_chars`
+с номером попытки, а в `LLM completion metadata` сохраняются перечисленные выше поля.
+По `model` видно, кто списал токены или где произошёл сбой
 (мастер, модерация, арбитр вдохновения или резюме); в БД эти данные не пишутся, ключи,
 `base_url` и содержимое сообщений не логируются.
 
@@ -571,7 +575,7 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
 Реальный ключ модели для тестов не нужен. Alembic-миграции проверяются отдельно
 (`uv run alembic upgrade head`), потому что pytest создаёт схему из metadata.
 
-## 10. Известные ограничения (на 2026-12-11)
+## 10. Известные ограничения (на 2026-12-14)
 
 - Политика контента — best-effort: regex-слой плюс облачная LLM-модерация с fail-open.
   При сбое модератора остаётся только regex, поэтому сложные формулировки могут пройти,
