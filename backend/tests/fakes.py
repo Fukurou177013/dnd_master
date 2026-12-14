@@ -31,6 +31,7 @@ class FakeChatProvider:
         self.answer = "Мастер описывает исход. Источник: [1]."
         self.answers: list[str] | None = None
         self.intro_response = DEFAULT_INTRO
+        self.intro_responses: list[str] | None = None
         self.summary_response: str = DEFAULT_SUMMARY_JSON
 
     def _select(self, kind: str) -> list[list[ChatMessage]]:
@@ -84,6 +85,8 @@ class FakeChatProvider:
         if is_summary:
             return self.summary_response
         if is_intro:
+            if self.intro_responses:
+                return self.intro_responses.pop(0)
             return self.intro_response
         if self.answers:
             return self.answers.pop(0)

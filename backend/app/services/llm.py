@@ -17,6 +17,13 @@ _WORD_RE = re.compile(r"[0-9a-zA-Z\u0400-\u04FF]+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _PUNCTUATION_RE = re.compile(r"[^\w\s]", re.UNICODE)
+_STUTTER_RE = re.compile(
+    r"\b([A-Za-zА-Яа-яЁё]{2,})\.{2,}\s+\1\.{2,}", re.IGNORECASE
+)
+_TRUNCATION_RE = re.compile(
+    r"\b[A-Za-zА-Яа-яЁё]{1,4}\.{2,}\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def create_http_client() -> httpx.AsyncClient:
@@ -171,6 +178,10 @@ def _has_repeated_ngram(
 def _is_degenerate(content: str, finish_reason: str | None) -> bool:
     if finish_reason == "length":
         return True
+    if finish_reason not in (None, "stop", "length"):
+        return True
+    if _STUTTER_RE.search(content) or _TRUNCATION_RE.search(content):
+        return True
     lines = [line.strip() for line in content.splitlines() if line.strip()]
     if not lines:
         return False
@@ -268,12 +279,23 @@ class OpenAIChatProvider:
                 raise ProviderUnavailableError("LLM-провайдер недоступен") from exc
 
             if response.status_code == 429:
+                logger.warning(
+                    "LLM provider rate limit: model=%s status=429 details=%s",
+                    payload["model"],
+                    _error_details(response).lstrip(": "),
+                )
                 raise ProviderRateLimitError(
                     "LLM-провайдер ограничил частоту запросов (429)"
                     + _error_details(response),
                     retry_after=_retry_after(response),
                 )
             if response.status_code >= 400:
+                logger.warning(
+                    "LLM provider error: model=%s status=%s details=%s",
+                    payload["model"],
+                    response.status_code,
+                    _error_details(response).lstrip(": "),
+                )
                 raise ProviderUnavailableError(
                     f"LLM-провайдер вернул ошибку {response.status_code}"
                     + _error_details(response)
@@ -341,12 +363,22 @@ class OpenAIChatProvider:
                 len(content),
                 attempt + 1,
             )
+            if _STUTTER_RE.search(content) or _TRUNCATION_RE.search(content):
+                logger.warning(
+                    "LLM suspicious prose (stutter/truncation): model=%s "
+                    "finish_reason=%s attempt=%d/%d",
+                    payload.get("model"),
+                    finish_reason,
+                    attempt + 1,
+                    attempts,
+                )
             if not _is_degenerate(content, finish_reason):
                 return content.strip()
 
             logger.warning(
-                "LLM-провайдер вернул вырожденный ответ: finish_reason=%s "
-                "content_chars=%d attempt=%d/%d",
+                "LLM-провайдер вернул вырожденный ответ: model=%s "
+                "finish_reason=%s content_chars=%d attempt=%d/%d",
+                payload.get("model"),
                 finish_reason,
                 len(content),
                 attempt + 1,
@@ -381,12 +413,23 @@ class OpenAIEmbeddingProvider:
             raise ProviderUnavailableError("Embedding-провайдер недоступен") from exc
 
         if response.status_code == 429:
+            logger.warning(
+                "Embedding provider rate limit: model=%s status=429 details=%s",
+                payload["model"],
+                _error_details(response).lstrip(": "),
+            )
             raise ProviderRateLimitError(
                 "Embedding-провайдер ограничил частоту запросов (429)"
                 + _error_details(response),
                 retry_after=_retry_after(response),
             )
         if response.status_code >= 400:
+            logger.warning(
+                "Embedding provider error: model=%s status=%s details=%s",
+                payload["model"],
+                response.status_code,
+                _error_details(response).lstrip(": "),
+            )
             raise ProviderUnavailableError(
                 f"Embedding-провайдер вернул ошибку {response.status_code}"
                 + _error_details(response)

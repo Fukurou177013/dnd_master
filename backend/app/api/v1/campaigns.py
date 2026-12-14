@@ -135,7 +135,10 @@ async def create_my_campaign(
     except ProviderUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Мастер временно недоступен. Кампания не создана, повторите запрос.",
+            detail=(
+                "Не удалось начать кампанию: провайдер модели недоступен или "
+                "вернул ошибку. Кампания не создана, повторите запрос."
+            ),
         ) from exc
 
 
@@ -248,5 +251,8 @@ async def send_campaign_message(
     except ProviderUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Мастер временно недоступен. Сообщение сохранено, повторите запрос.",
+            detail=(
+                "Не удалось получить ответ мастера: провайдер модели недоступен "
+                "или вернул ошибку. Сообщение сохранено, повторите запрос."
+            ),
         ) from exc

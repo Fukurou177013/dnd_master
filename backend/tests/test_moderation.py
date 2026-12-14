@@ -68,6 +68,8 @@ async def test_provider_failure_is_fail_open_and_warns(
     assert decision.blocked is False
     assert decision.source == "fallback"
     assert "fail-open" in caplog.text
+    assert settings.moderation_model in caplog.text
+    assert str(error) in caplog.text
 
 
 @pytest.mark.parametrize(

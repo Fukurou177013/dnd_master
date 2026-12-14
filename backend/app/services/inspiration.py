@@ -45,9 +45,11 @@ async def decide_inspiration(text: str, inspiration: ChatProvider) -> bool:
         if not isinstance(award, bool):
             raise TypeError("В JSON арбитра нет булева поля award")
         return award
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "Арбитр вдохновения недоступен или вернул некорректный ответ; "
-            "награда не выдаётся (fail-open)"
+            "Арбитр вдохновения недоступен или вернул некорректный ответ "
+            "(model=%s): %s; награда не выдаётся (fail-open)",
+            settings.moderation_model,
+            exc,
         )
         return False

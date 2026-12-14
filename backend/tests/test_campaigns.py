@@ -14,9 +14,13 @@ from app.services.content_policy import SAFE_REDIRECT
 from app.services.game_master import (
     CONTENT_POLICY_PROMPT,
     INTRO_MAX_OUTPUT_TOKENS,
+    LANGUAGE_RULES,
+    SYSTEM_PROMPT,
+    TERMINOLOGY_REMINDER,
     TURN_MAX_OUTPUT_TOKENS,
     _ensure_assistant_message,
     _has_fabricated_mechanics,
+    _has_untranslated_terms,
     _update_campaign_summary,
 )
 from app.services.llm import ProviderTimeoutError, ProviderUnavailableError
@@ -234,6 +238,33 @@ async def test_campaign_creation_survives_summary_failure(
     assert response.json()["summary"]["facts"] == []
 
 
+async def test_intro_untranslated_terms_are_retried(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    await register_and_login(client, "intro-terms@example.com")
+    character_id = await create_character(client)
+    clean_intro = fake_chat.intro_response
+    fake_chat.intro_responses = [
+        f"Ваш патрон говорит о pact. {clean_intro}",
+        clean_intro,
+    ]
+
+    response = await client.post(
+        "/api/v1/campaigns",
+        json=campaign_payload(character_id),
+    )
+    assert response.status_code == 201, response.text
+    campaign_id = response.json()["id"]
+    assert len(fake_chat.intro_calls) == 2
+    assert "Warlock — колдун" in fake_chat.intro_calls[1][0].content
+
+    messages = (
+        await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
+    ).json()
+    assert messages[0]["content"] == clean_intro
+
+
 async def test_intro_generation_has_minimum_token_budget(
     client: AsyncClient,
     fake_chat: FakeChatProvider,
@@ -404,7 +435,10 @@ async def test_create_campaign_provider_failure_leaves_no_campaign(
         json=campaign_payload(character_id),
     )
     assert response.status_code == 503
-    assert "Кампания не создана" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert "Кампания не создана" in detail
+    assert "провайдер модели недоступен" in detail
+    assert "Мастер временно недоступен" not in detail
 
     response = await client.get("/api/v1/campaigns")
     assert response.json() == []
@@ -845,6 +879,74 @@ def test_rules_explanation_without_results_is_not_fabricated() -> None:
     assert _has_fabricated_mechanics(answer) is False
 
 
+def test_prompts_include_russian_terminology_glossary() -> None:
+    assert "Warlock — колдун" in LANGUAGE_RULES
+    assert "patron — покровитель" in LANGUAGE_RULES
+    assert "pact — договор" in LANGUAGE_RULES
+    assert "Pact Magic — магия договора" in LANGUAGE_RULES
+    assert "патрон" in TERMINOLOGY_REMINDER
+    assert LANGUAGE_RULES in SYSTEM_PROMPT
+    assert "метагейм" in SYSTEM_PROMPT
+    assert "без заиканий" in SYSTEM_PROMPT
+    assert _has_untranslated_terms("Ваш pact уже действует.") is True
+    assert _has_untranslated_terms("Ваш патрон молчит.") is True
+    assert (
+        _has_untranslated_terms("Ваш покровитель заключил договор.") is False
+    )
+
+
+async def test_master_untranslated_terms_are_retried(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_chat.answers = [
+        "Ваш патрон молчит, а pact ждёт.",
+        "Ваш покровитель молчит, а договор ждёт.",
+    ]
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я жду знака от покровителя.",
+            "client_message_id": "untranslated-terms",
+        },
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert (
+        exchange["assistant_message"]["content"]
+        == "Ваш покровитель молчит, а договор ждёт."
+    )
+    assert len(fake_chat.answer_calls) == 2
+    assert "Warlock — колдун" in fake_chat.answer_calls[1][0].content
+
+
+async def test_master_untranslated_terms_rejected_after_retry(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_chat.answers = [
+        "Ваш патрон молчит, а pact ждёт.",
+        "Снова pact и патрон.",
+    ]
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я жду знака от покровителя.",
+            "client_message_id": "untranslated-terms-rejected",
+        },
+    )
+    assert response.status_code == 503
+    assert len(fake_chat.answer_calls) == 2
+    messages = (
+        await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
+    ).json()
+    assert messages[-1]["role"] == "user"
+
+
 async def test_master_fabricated_mechanics_is_retried(
     client: AsyncClient,
     fake_chat: FakeChatProvider,
@@ -1103,7 +1205,10 @@ async def test_chat_saves_user_message_when_provider_fails(
         json=payload,
     )
     assert response.status_code == 503
-    assert "Сообщение сохранено" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert "Сообщение сохранено" in detail
+    assert "провайдер модели недоступен" in detail
+    assert "Мастер временно недоступен" not in detail
 
     response = await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
     messages = response.json()

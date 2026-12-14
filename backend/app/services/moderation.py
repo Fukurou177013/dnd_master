@@ -86,10 +86,12 @@ async def moderate_content(
             timeout=settings.moderation_timeout_seconds,
         )
         blocked, reason = _parse_verdict(raw)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "Модератор недоступен или вернул некорректный ответ; "
-            "пропускаю LLM-проверку (fail-open)"
+            "Модератор недоступен или вернул некорректный ответ "
+            "(model=%s): %s; пропускаю LLM-проверку (fail-open)",
+            settings.moderation_model,
+            exc,
         )
         return _allowed("fallback")
 
