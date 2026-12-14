@@ -1,4 +1,5 @@
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -23,20 +24,35 @@ class CatalogItemProperties(BaseModel):
     concentration: bool = False
     ritual: bool = False
     material: bool = False
+    casting_time: str | None = None
+    range: str | None = None
+    components: str | None = None
+    duration: str | None = None
+    description: str | None = None
+    requires_attack_roll: bool = False
+    attack_type: Literal["melee", "ranged"] | None = None
 
 
-class CatalogItemPublic(BaseModel):
+class CatalogItemSummaryProperties(CatalogItemProperties):
+    description: str | None = Field(default=None, exclude=True)
+
+
+class CatalogItemSummary(BaseModel):
     id: uuid.UUID
     category: CatalogCategory
     name: str
     name_ru: str | None = None
     level: int | None = None
     school: str | None = None
-    properties: CatalogItemProperties
+    properties: CatalogItemSummaryProperties
     license: str
 
     model_config = ConfigDict(from_attributes=True)
 
 
+class CatalogItemPublic(CatalogItemSummary):
+    properties: CatalogItemProperties
+
+
 class CatalogList(BaseModel):
-    items: list[CatalogItemPublic] = Field(default_factory=list)
+    items: list[CatalogItemSummary] = Field(default_factory=list)

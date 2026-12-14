@@ -34,10 +34,11 @@ const TABS: { key: Tab; label: string }[] = [
 interface ListField {
   key: string;
   label: string;
-  type: "text" | "number";
+  type: "text" | "number" | "readonly";
   min?: number;
   max?: number;
   maxLength?: number;
+  wide?: boolean;
 }
 
 interface DraftRow {
@@ -83,6 +84,17 @@ const SPELL_FIELDS: ListField[] = [
     maxLength: NAME_MAX_LENGTH,
   },
   { key: "level", label: "Уровень", type: "number", min: 0, max: 9 },
+  { key: "casting_time", label: "Время сотворения", type: "readonly" },
+  { key: "range", label: "Дистанция", type: "readonly" },
+  { key: "components", label: "Компоненты", type: "readonly" },
+  { key: "duration", label: "Длительность", type: "readonly" },
+  { key: "concentration", label: "Концентрация", type: "readonly" },
+  {
+    key: "description",
+    label: "Описание",
+    type: "readonly",
+    wide: true,
+  },
   {
     key: "notes",
     label: "Заметки",
@@ -145,12 +157,30 @@ function toInventoryRows(character: Character): DraftRow[] {
   );
 }
 
+function catalogSpellValues(item: CatalogItem | null): Record<string, string> {
+  const properties = item?.properties;
+  let concentration = "";
+  if (item !== null) {
+    concentration = properties?.concentration ? "Да" : "Нет";
+  }
+  return {
+    casting_time: properties?.casting_time ?? "",
+    range: properties?.range ?? "",
+    components: properties?.components ?? "",
+    duration: properties?.duration ?? "",
+    concentration,
+    description: properties?.description ?? "",
+  };
+}
+
 function toSpellRows(character: Character): DraftRow[] {
   return character.spells.map((spell) =>
     makeRow(SPELL_FIELDS, {
       name: spell.name,
       level: String(spell.level),
       notes: spell.notes ?? "",
+      catalog_item_id: spell.catalog_item_id ?? "",
+      ...catalogSpellValues(spell.catalog),
     }),
   );
 }
@@ -272,7 +302,17 @@ export function CharacterSheetPage() {
       if (updated.id !== activeCharacterIdRef.current) {
         return;
       }
-      setCharacter(updated);
+      setCharacter({
+        ...updated,
+        spells: updated.spells.map((spell) => {
+          const previousSpell = character.spells.find(
+            (item) => item.id === spell.id,
+          );
+          return previousSpell?.catalog
+            ? { ...spell, catalog: previousSpell.catalog }
+            : spell;
+        }),
+      });
       setCharacters((previous) =>
         previous.map((item) => (item.id === updated.id ? updated : item)),
       );
@@ -327,6 +367,32 @@ export function CharacterSheetPage() {
     setActionError(null);
   }
 
+  async function addCatalogSpell(item: CatalogItem) {
+    if (spellDraft.length >= MAX_SHEET_ROWS) {
+      setActionError(
+        `В списке заклинаний уже ${MAX_SHEET_ROWS} строк — лимит листа исчерпан.`,
+      );
+      return;
+    }
+    let detailed = item;
+    try {
+      detailed = await api.catalogItem(item.id);
+    } catch {
+      detailed = item;
+    }
+    setSpellDraft((rows) => [
+      ...rows,
+      makeRow(SPELL_FIELDS, {
+        name: detailed.name,
+        level: String(detailed.level ?? 0),
+        notes: "",
+        catalog_item_id: detailed.id,
+        ...catalogSpellValues(detailed),
+      }),
+    ]);
+    setActionError(null);
+  }
+
   async function saveSpells(rows: DraftRow[]) {
     const spells: CharacterSpellInput[] = rows
       .filter((row) => (row.values.name ?? "").trim().length > 0)
@@ -334,6 +400,9 @@ export function CharacterSheetPage() {
         name: (row.values.name ?? "").trim(),
         level: numberValue(row.values.level),
         notes: nullableText(row.values.notes),
+        catalog_item_id: row.values.catalog_item_id
+          ? row.values.catalog_item_id
+          : null,
       }));
     const updated = await runUpdate({ spells });
     if (updated) {
@@ -475,13 +544,20 @@ export function CharacterSheetPage() {
       {tab === "spells" && (
         <SheetListEditor
           title="Заклинания"
-          hint="Уровень 0 — заговор. Текст заметок не является расчётом механики."
+          hint="Уровень 0 — заговор. Время, дистанция, компоненты, длительность и описание берутся из каталога SRD; текст заметок не является расчётом механики."
           fields={SPELL_FIELDS}
           rows={spellDraft}
           onRowsChange={setSpellDraft}
           onSave={saveSpells}
           pending={pending}
           saveLabel="Сохранить заклинания"
+          extra={
+            <CatalogPicker
+              categories={["spell"]}
+              disabled={pending}
+              onAdd={addCatalogSpell}
+            />
+          }
         />
       )}
 
@@ -555,21 +631,41 @@ function SheetListEditor({
             <tbody>
               {rows.map((row, index) => {
                 const locked = row.values.source === "granted";
+                const catalogLocked = Boolean(row.values.catalog_item_id);
                 return (
                   <tr key={row.uid}>
                     {fields.map((field) => (
                       <td key={field.key}>
-                        <input
-                          type={field.type}
-                          value={row.values[field.key] ?? ""}
-                          min={field.min}
-                          max={field.max}
-                          maxLength={field.maxLength}
-                          disabled={pending || locked}
-                          onChange={(event) =>
-                            updateCell(index, field.key, event.target.value)
-                          }
-                        />
+                        {field.type === "readonly" ? (
+                          <span
+                            className={
+                              field.wide
+                                ? "sheet-readonly sheet-readonly--wide"
+                                : "sheet-readonly"
+                            }
+                            title={row.values[field.key] ?? ""}
+                          >
+                            {row.values[field.key] || "—"}
+                          </span>
+                        ) : (
+                          <input
+                            type={field.type}
+                            value={row.values[field.key] ?? ""}
+                            min={field.min}
+                            max={field.max}
+                            maxLength={field.maxLength}
+                            disabled={
+                              pending ||
+                              locked ||
+                              (catalogLocked &&
+                                (field.key === "name" ||
+                                  field.key === "level"))
+                            }
+                            onChange={(event) =>
+                              updateCell(index, field.key, event.target.value)
+                            }
+                          />
+                        )}
                       </td>
                     ))}
                     <td>
@@ -630,16 +726,35 @@ function catalogCategoryLabel(category: CatalogCategory): string {
   return CATEGORY_LABELS[category];
 }
 
+function catalogItemDetails(item: CatalogItem): string[] {
+  const properties = item.properties;
+  if (item.category === "spell") {
+    const level =
+      item.level === 0 ? "заговор" : `уровень ${item.level ?? "?"}`;
+    return [
+      level,
+      item.school,
+      properties.casting_time,
+      properties.concentration ? "концентрация" : null,
+    ].filter((value): value is string => Boolean(value));
+  }
+  return [properties.damage, properties.cost].filter(
+    (value): value is string => Boolean(value),
+  );
+}
+
 function CatalogPicker({
   categories,
   onAdd,
   disabled,
 }: {
   categories: CatalogCategory[];
-  onAdd: (item: CatalogItem) => void;
+  onAdd: (item: CatalogItem) => void | Promise<void>;
   disabled: boolean;
 }) {
-  const [category, setCategory] = useState<CatalogCategory | "">("");
+  const [category, setCategory] = useState<CatalogCategory | "">(
+    categories[0] ?? "",
+  );
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [searching, setSearching] = useState(false);
@@ -663,12 +778,16 @@ function CatalogPicker({
       const result = await api.catalog({
         category: category || undefined,
         q: query.trim() || undefined,
-        limit: 20,
+        limit: category ? 20 : 100,
       });
       if (token !== requestRef.current) {
         return;
       }
-      setItems(result.items);
+      setItems(
+        result.items
+          .filter((item) => categories.includes(item.category))
+          .slice(0, 20),
+      );
       setSearched(true);
     } catch (failure) {
       if (token === requestRef.current) {
@@ -694,7 +813,9 @@ function CatalogPicker({
             setCategory(event.target.value as CatalogCategory | "");
           }}
         >
-          <option value="">Все категории</option>
+          {categories.length > 1 && (
+            <option value="">Все категории</option>
+          )}
           {categories.map((key) => (
             <option key={key} value={key}>
               {CATEGORY_LABELS[key]}
@@ -742,10 +863,9 @@ function CatalogPicker({
                 <small className="muted">
                   {" "}
                   {catalogCategoryLabel(item.category)}
-                  {item.properties.damage
-                    ? ` · ${item.properties.damage}`
-                    : ""}
-                  {item.properties.cost ? ` · ${item.properties.cost}` : ""}
+                  {catalogItemDetails(item).map((detail, index) => (
+                    <span key={`${detail}-${index}`}> · {detail}</span>
+                  ))}
                 </small>
               </span>
               <button
@@ -753,7 +873,7 @@ function CatalogPicker({
                 type="button"
                 disabled={disabled || searching}
                 aria-label={`Добавить ${item.name}`}
-                onClick={() => onAdd(item)}
+                onClick={() => void onAdd(item)}
               >
                 Добавить
               </button>
@@ -765,21 +885,30 @@ function CatalogPicker({
   );
 }
 
+const DERIVED_ABILITY_LABELS: Record<DerivedAttack["ability"], string> = {
+  strength: "Сила",
+  dexterity: "Ловкость",
+  intelligence: "Интеллект",
+  wisdom: "Мудрость",
+  charisma: "Харизма",
+};
+
 function DerivedAttackList({ attacks }: { attacks: DerivedAttack[] }) {
   return (
     <div className="derived-attacks">
       <h4>Атаки из каталога (рассчитано сервером)</h4>
       {attacks.length === 0 ? (
         <p className="muted small">
-          Связанных с каталогом атак нет. Добавьте оружие из каталога в
-          инвентарь и сохраните лист.
+          Связанных с каталогом атак нет. Добавьте оружие в инвентарь или
+          заклинание с броском атаки в список заклинаний и сохраните лист.
         </p>
       ) : (
         <div className="sheet-table-wrap">
           <table className="sheet-table">
             <thead>
               <tr>
-                <th>Оружие</th>
+                <th>Название</th>
+                <th>Тип</th>
                 <th>Бонус</th>
                 <th>Урон</th>
                 <th>Характеристика</th>
@@ -791,14 +920,13 @@ function DerivedAttackList({ attacks }: { attacks: DerivedAttack[] }) {
                   key={`${attack.catalog_item_id ?? attack.name}-${index}`}
                 >
                   <td>{attack.name}</td>
+                  <td>{attack.kind === "spell" ? "Заклинание" : "Оружие"}</td>
                   <td>
                     {attack.attack_bonus >= 0 ? "+" : ""}
                     {attack.attack_bonus}
                   </td>
                   <td>{attack.damage}</td>
-                  <td>
-                    {attack.ability === "dexterity" ? "Ловкость" : "Сила"}
-                  </td>
+                  <td>{DERIVED_ABILITY_LABELS[attack.ability]}</td>
                 </tr>
               ))}
             </tbody>

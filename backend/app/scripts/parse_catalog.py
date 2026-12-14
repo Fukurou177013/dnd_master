@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -45,11 +45,31 @@ DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / "data" / "catalog"
 
 EXPECTED_COUNTS = {"weapon": 38, "armor": 13, "gear": 82, "spell": 342}
 EXPECTED_SPELL_LISTS = 70
+EXPECTED_SPELL_DESCRIPTIONS = 339
 SPELL_FLAG_TOKENS = {"C", "R", "M"}
 
 SPELL_CANTRIP_RE = re.compile(r"^### Cantrips \(Level 0 ([A-Za-z]+) Spells\)$")
 SPELL_LEVEL_RE = re.compile(r"^### Level (\d+) ([A-Za-z]+) Spells$")
 SPELL_BOLD_RE = re.compile(r"^\*\*Level (\d+) ([A-Za-z]+) Spells\*\*$")
+
+
+META_LINE_RE = re.compile(
+    r"^(?:\*\*)?(Casting Time|Range|Components?|Duration):"
+)
+META_PAIR_RE = re.compile(
+    r"(?:\*\*)?(Casting Time|Range|Components?|Duration):(?:\*\*)?\s*"
+)
+DESCRIPTION_LEVEL_RE = re.compile(r"^Level (\d+) ([A-Za-z]+) \((.+)\)$")
+DESCRIPTION_CANTRIP_RE = re.compile(r"^([A-Za-z]+) Cantrip \((.+)\)$")
+DESCRIPTION_BLOCK_RE = re.compile(
+    r"^(?:### |(?:> )?# )(.+?)\s*$", re.MULTILINE
+)
+DESCRIPTION_DAMAGE_RE = re.compile(
+    r"(\d+d\d+(?:\s*[+-]\s*\d+)?)"
+    r"(?:\s+(Acid|Bludgeoning|Cold|Fire|Force|Lightning|Necrotic|"
+    r"Piercing|Poison|Psychic|Radiant|Slashing|Thunder))?\s+damage\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -380,6 +400,211 @@ def parse_spells(
     return result
 
 
+@dataclass(frozen=True)
+class SpellDescription:
+    name: str
+    level: int
+    school: str
+    classes: tuple[str, ...]
+    properties: dict[str, Any]
+
+
+def _strip_markdown_emphasis(text: str) -> str:
+    return re.sub(r"\*+", "", text)
+
+
+def _spell_descriptions_section(markdown: str, *, required: bool) -> str:
+    start = markdown.find("## Spell Descriptions")
+    if start == -1:
+        if required:
+            raise ValueError("Не найден раздел SRD: ## Spell Descriptions")
+        return ""
+    end = markdown.find("## Glossary Conventions", start)
+    if end == -1:
+        if required:
+            raise ValueError(
+                "Не найден конец раздела Spell Descriptions: "
+                "## Glossary Conventions"
+            )
+        end = len(markdown)
+    return markdown[start:end]
+
+
+def _spell_attack(description: str) -> tuple[bool, str | None]:
+    lowered = description.casefold()
+    if "melee spell attack" in lowered:
+        return True, "melee"
+    if "ranged spell attack" in lowered:
+        return True, "ranged"
+    return False, None
+
+
+def _spell_damage(description: str) -> str | None:
+    match = DESCRIPTION_DAMAGE_RE.search(description)
+    if match is None:
+        return None
+    dice = re.sub(r"\s+", " ", match.group(1).strip())
+    damage_type = match.group(2)
+    if damage_type:
+        return f"{dice} {_strip_emphasis(damage_type)}"
+    return dice
+
+
+def _metadata_unbalanced(value: str) -> bool:
+    return value.count("(") > value.count(")")
+
+
+def _parse_metadata_line(
+    line: str,
+    metadata: dict[str, str],
+) -> str | None:
+    matches = list(META_PAIR_RE.finditer(line))
+    if not matches:
+        return None
+    current_key: str | None = None
+    for index, match in enumerate(matches):
+        key = (
+            "Components"
+            if match.group(1).startswith("Component")
+            else match.group(1)
+        )
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(line)
+        metadata[key] = line[match.end() : end].strip()
+        current_key = key
+    return current_key
+
+
+def parse_spell_descriptions(
+    text: str,
+    *,
+    expected: int | None = None,
+) -> dict[str, SpellDescription]:
+    descriptions: dict[str, SpellDescription] = {}
+    matches = list(DESCRIPTION_BLOCK_RE.finditer(text))
+    for index, match in enumerate(matches):
+        name = _strip_emphasis(match.group(1).strip())
+        block_end = (
+            matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        )
+        block = text[match.end() : block_end]
+        blockquote = match.group(0).lstrip().startswith(">")
+        if blockquote:
+            block = "\n".join(
+                re.sub(r"^> ?", "", line) for line in block.splitlines()
+            )
+        lines = block.splitlines()
+        header_index = next(
+            (line_index for line_index, line in enumerate(lines) if line.strip()),
+            None,
+        )
+        if header_index is None:
+            continue
+        header = _strip_emphasis(lines[header_index].strip())
+        level_match = DESCRIPTION_LEVEL_RE.match(header)
+        if level_match is not None:
+            level = int(level_match.group(1))
+            school = level_match.group(2)
+            classes = tuple(
+                item.strip()
+                for item in level_match.group(3).split(",")
+                if item.strip()
+            )
+        else:
+            cantrip_match = DESCRIPTION_CANTRIP_RE.match(header)
+            if cantrip_match is None:
+                continue
+            level = 0
+            school = cantrip_match.group(1)
+            classes = tuple(
+                item.strip()
+                for item in cantrip_match.group(2).split(",")
+                if item.strip()
+            )
+
+        metadata: dict[str, str] = {}
+        description_lines: list[str] = []
+        current_key: str | None = None
+        description_started = False
+        for line in lines[header_index + 1 :]:
+            stripped = line.strip()
+            if not description_started:
+                key = _parse_metadata_line(stripped, metadata)
+                if key is not None:
+                    current_key = key
+                    continue
+                if current_key is not None and _metadata_unbalanced(
+                    metadata.get(current_key, "")
+                ):
+                    if stripped:
+                        metadata[current_key] = (
+                            f"{metadata[current_key]} {stripped}".strip()
+                        )
+                    continue
+                if not stripped:
+                    continue
+                description_started = True
+            description_lines.append(stripped)
+        description = re.sub(
+            r"\n{3,}", "\n\n", "\n".join(description_lines)
+        ).strip()
+        if blockquote:
+            description = re.split(r"\n## ", description, maxsplit=1)[0].strip()
+        description = _strip_markdown_emphasis(description)
+        duration = metadata.get("Duration")
+        concentration = bool(
+            duration and duration.casefold().startswith("concentration")
+        )
+        requires_attack_roll, attack_type = _spell_attack(description)
+        descriptions[name] = SpellDescription(
+            name=name,
+            level=level,
+            school=school,
+            classes=classes,
+            properties={
+                "casting_time": metadata.get("Casting Time"),
+                "range": metadata.get("Range"),
+                "components": metadata.get("Components"),
+                "duration": duration,
+                "description": description or None,
+                "concentration": concentration,
+                "requires_attack_roll": requires_attack_roll,
+                "attack_type": attack_type,
+                "damage": _spell_damage(description),
+            },
+        )
+
+    if expected is not None and len(descriptions) != expected:
+        raise ValueError(
+            f"Найдено {len(descriptions)} описаний заклинаний, "
+            f"ожидалось {expected}"
+        )
+    if not descriptions:
+        raise ValueError("Раздел Spell Descriptions не дал ни одной записи")
+    return descriptions
+
+
+def _enrich_spells(
+    spells: list[CatalogRow],
+    descriptions: dict[str, SpellDescription],
+) -> list[CatalogRow]:
+    enriched: list[CatalogRow] = []
+    for row in spells:
+        details = descriptions.get(row.name)
+        if details is None:
+            enriched.append(row)
+            continue
+        if details.level != row.level:
+            raise ValueError(
+                f"У заклинания {row.name} различаются уровни: "
+                f"{row.level} в списке и {details.level} в описании"
+            )
+        properties = dict(row.properties)
+        properties.update(details.properties)
+        properties["concentration"] = bool(properties.get("concentration"))
+        enriched.append(replace(row, properties=properties))
+    return enriched
+
+
 def parse_catalog(
     markdown: str,
     *,
@@ -394,7 +619,18 @@ def parse_catalog(
         license=license,
         expected_sections=EXPECTED_SPELL_LISTS if validate_complete else None,
     )
-    rows = [*weapons, *armor, *gear, *spells]
+    description_text = _spell_descriptions_section(
+        markdown, required=validate_complete
+    )
+    descriptions = (
+        parse_spell_descriptions(
+            description_text,
+            expected=EXPECTED_SPELL_DESCRIPTIONS if validate_complete else None,
+        )
+        if description_text
+        else {}
+    )
+    rows = [*weapons, *armor, *gear, *_enrich_spells(spells, descriptions)]
     keys = [row.chunk_key for row in rows]
     if len(keys) != len(set(keys)):
         raise ValueError("В каталоге обнаружены повторяющиеся chunk_key")

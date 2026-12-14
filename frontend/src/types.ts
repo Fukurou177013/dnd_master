@@ -211,6 +211,13 @@ export interface CatalogItemProperties {
   concentration: boolean;
   ritual: boolean;
   material: boolean;
+  casting_time: string | null;
+  range: string | null;
+  components: string | null;
+  duration: string | null;
+  description?: string | null;
+  requires_attack_roll: boolean;
+  attack_type: "melee" | "ranged" | null;
 }
 
 export type CatalogCategory = "weapon" | "armor" | "gear" | "spell";
@@ -241,6 +248,8 @@ export interface CharacterSpell {
   name: string;
   level: number;
   notes: string | null;
+  catalog_item_id: string | null;
+  catalog: CatalogItem | null;
 }
 
 export interface CharacterAttack {
@@ -262,6 +271,7 @@ export interface CharacterSpellInput {
   name: string;
   level: number;
   notes: string | null;
+  catalog_item_id: string | null;
 }
 
 export interface CharacterAttackInput {
@@ -271,11 +281,19 @@ export interface CharacterAttackInput {
   notes: string | null;
 }
 
+export type DerivedAttackAbility =
+  | "strength"
+  | "dexterity"
+  | "intelligence"
+  | "wisdom"
+  | "charisma";
+
 export interface DerivedAttack {
   name: string;
   attack_bonus: number;
   damage: string;
-  ability: "strength" | "dexterity";
+  ability: DerivedAttackAbility;
+  kind: "weapon" | "spell";
   catalog_item_id: string | null;
 }
 

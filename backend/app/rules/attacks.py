@@ -4,7 +4,25 @@ from typing import Any, Literal
 
 from app.rules.character_options import ability_modifier, proficiency_bonus
 
-AbilityName = Literal["strength", "dexterity"]
+AbilityName = Literal[
+    "strength",
+    "dexterity",
+    "intelligence",
+    "wisdom",
+    "charisma",
+]
+
+_SPELL_ABILITY_BY_CLASS = {
+    "artificer": "intelligence",
+    "bard": "charisma",
+    "cleric": "wisdom",
+    "druid": "wisdom",
+    "paladin": "charisma",
+    "ranger": "wisdom",
+    "sorcerer": "charisma",
+    "warlock": "charisma",
+    "wizard": "intelligence",
+}
 
 
 def _ability_modifier(character: Any, ability: AbilityName) -> int:
@@ -23,6 +41,20 @@ def _proficiency_bonus(character: Any) -> int:
     if type(stored) is int:
         return stored
     return proficiency_bonus(character.level)
+
+
+def _spell_ability(character: Any) -> AbilityName:
+    spell_class = getattr(character, "character_class", "")
+    if isinstance(spell_class, str):
+        stored = _SPELL_ABILITY_BY_CLASS.get(spell_class.casefold())
+        if stored is not None:
+            return stored
+    candidates: tuple[AbilityName, ...] = (
+        "intelligence",
+        "wisdom",
+        "charisma",
+    )
+    return max(candidates, key=lambda ability: _ability_modifier(character, ability))
 
 
 def derive_attacks(character: Any) -> list[dict[str, Any]]:
@@ -52,6 +84,31 @@ def derive_attacks(character: Any) -> list[dict[str, Any]]:
                 "attack_bonus": proficiency + _ability_modifier(character, ability),
                 "damage": damage,
                 "ability": ability,
+                "kind": "weapon",
+                "catalog_item_id": catalog.id,
+            }
+        )
+    spell_ability = _spell_ability(character)
+    for spell in getattr(character, "spells", None) or []:
+        catalog = getattr(spell, "catalog_item", None)
+        if catalog is None or catalog.category != "spell":
+            continue
+        properties = catalog.properties if isinstance(catalog.properties, dict) else {}
+        if not properties.get("requires_attack_roll"):
+            continue
+        damage = properties.get("damage")
+        attacks.append(
+            {
+                "name": spell.name,
+                "attack_bonus": proficiency
+                + _ability_modifier(character, spell_ability),
+                "damage": (
+                    damage
+                    if isinstance(damage, str) and damage.strip()
+                    else "см. описание"
+                ),
+                "ability": spell_ability,
+                "kind": "spell",
                 "catalog_item_id": catalog.id,
             }
         )

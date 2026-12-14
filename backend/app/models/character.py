@@ -169,8 +169,15 @@ class CharacterSpell(Base):
     name: Mapped[str] = mapped_column(String(120))
     level: Mapped[int] = mapped_column(SmallInteger)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    catalog_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("catalog_items.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     character: Mapped[Character] = relationship(back_populates="spells")
+    catalog_item: Mapped[CatalogItem | None] = relationship(lazy="raise")
 
 
 class CharacterAttack(Base):

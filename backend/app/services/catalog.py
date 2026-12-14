@@ -40,18 +40,31 @@ async def list_catalog_items(
     return list(result)
 
 
+async def get_catalog_item(
+    db: AsyncSession,
+    item_id: uuid.UUID,
+) -> CatalogItem | None:
+    return await db.get(CatalogItem, item_id)
+
+
 async def validate_catalog_ids(
     db: AsyncSession,
     catalog_ids: set[uuid.UUID],
-) -> None:
+    *,
+    category: CatalogCategory | None = None,
+) -> dict[uuid.UUID, CatalogItem]:
     if not catalog_ids:
-        return
-    found = set(
-        (
-            await db.scalars(
-                select(CatalogItem.id).where(CatalogItem.id.in_(catalog_ids))
-            )
-        ).all()
-    )
-    if catalog_ids - found:
-        raise CatalogReferenceError("Неизвестный предмет каталога")
+        return {}
+    statement = select(CatalogItem).where(CatalogItem.id.in_(catalog_ids))
+    if category is not None:
+        statement = statement.where(CatalogItem.category == category)
+    items = list(await db.scalars(statement))
+    found = {item.id: item for item in items}
+    if catalog_ids - found.keys():
+        message = (
+            "Неизвестное заклинание каталога"
+            if category == "spell"
+            else "Неизвестный предмет каталога"
+        )
+        raise CatalogReferenceError(message)
+    return found

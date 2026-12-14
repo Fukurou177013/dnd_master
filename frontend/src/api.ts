@@ -4,6 +4,7 @@ import type {
   CampaignExchange,
   CampaignMessage,
   CampaignSummary,
+  CatalogItem,
   CatalogList,
   CatalogQuery,
   Character,
@@ -119,12 +120,16 @@ export const api = {
     );
   },
 
+  catalogItem: (id: string) =>
+    request<CatalogItem>(`/rules/catalog/${id}`),
+
   rollAbilityScores: () =>
     request<AbilityScoreRoll>("/rules/ability-scores/roll", { method: "POST" }),
 
   characters: () => request<CharacterSummary[]>("/characters"),
 
-  character: (id: string) => request<Character>(`/characters/${id}`),
+  character: (id: string) =>
+    request<Character>(`/characters/${id}?include_spell_details=true`),
 
   createCharacter: (body: CharacterCreatePayload) =>
     request<Character>("/characters", postJson(body)),

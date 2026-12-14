@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas.catalog import CatalogItemPublic
+
 AbilityScoreMethod = Literal["manual", "standard_array", "point_buy", "roll_4d6"]
 MAX_SHEET_ROWS = 100
 MAX_DATA_CHARS = 20_000
@@ -145,6 +147,7 @@ class CharacterItemIn(CharacterSheetEntryIn):
 
 class CharacterSpellIn(CharacterSheetEntryIn):
     level: int = Field(ge=0, le=9)
+    catalog_item_id: uuid.UUID | None = None
 
 
 class CharacterAttackIn(CharacterSheetEntryIn):
@@ -161,6 +164,7 @@ class CharacterItemPublic(CharacterItemIn):
 
 class CharacterSpellPublic(CharacterSpellIn):
     id: uuid.UUID
+    catalog: CatalogItemPublic | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -175,7 +179,14 @@ class DerivedAttack(BaseModel):
     name: str
     attack_bonus: int
     damage: str
-    ability: Literal["strength", "dexterity"]
+    ability: Literal[
+        "strength",
+        "dexterity",
+        "intelligence",
+        "wisdom",
+        "charisma",
+    ]
+    kind: Literal["weapon", "spell"] = "weapon"
     catalog_item_id: uuid.UUID | None = None
 
 
