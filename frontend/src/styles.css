@@ -666,6 +666,19 @@ select:disabled {
   padding: 0.45rem 0.55rem;
 }
 
+.sheet-readonly {
+  display: block;
+  max-width: 14rem;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
+.sheet-readonly--wide {
+  max-width: 30rem;
+  max-height: 9rem;
+  overflow-y: auto;
+}
+
 .sheet-table--editor td:last-child {
   width: 1%;
   white-space: nowrap;

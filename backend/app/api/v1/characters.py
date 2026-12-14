@@ -10,6 +10,7 @@ from app.models import Character, User
 from app.rules.attacks import derive_attacks
 from app.rules.catalog import CatalogReferenceError
 from app.rules.character_options import CharacterRulesError
+from app.schemas.catalog import CatalogItemPublic
 from app.schemas.character import (
     CharacterCreate,
     CharacterPublic,
@@ -33,8 +34,20 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 
 
-def _character_public(character: Character) -> CharacterPublic:
+def _character_public(
+    character: Character,
+    *,
+    include_spell_details: bool = False,
+) -> CharacterPublic:
     response = CharacterPublic.model_validate(character)
+    if include_spell_details:
+        for public_spell, spell in zip(
+            response.spells, character.spells, strict=True
+        ):
+            if spell.catalog_item is not None:
+                public_spell.catalog = CatalogItemPublic.model_validate(
+                    spell.catalog_item
+                )
     response.derived_attacks = [
         DerivedAttack.model_validate(attack)
         for attack in derive_attacks(character)
@@ -75,6 +88,7 @@ async def get_my_character(
     character_id: uuid.UUID,
     current_user: CurrentUser,
     db: DbSession,
+    include_spell_details: bool = False,
 ) -> CharacterPublic:
     character = await get_character(
         db,
@@ -87,7 +101,10 @@ async def get_my_character(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Персонаж не найден",
         )
-    return _character_public(character)
+    return _character_public(
+        character,
+        include_spell_details=include_spell_details,
+    )
 
 
 @router.patch("/{character_id}", response_model=CharacterPublic)
@@ -141,7 +158,7 @@ async def update_my_character_sheet(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Персонаж не найден",
         )
-    return _character_public(character)
+    return _character_public(character, include_spell_details=True)
 
 
 @router.delete("/{character_id}", status_code=status.HTTP_204_NO_CONTENT)

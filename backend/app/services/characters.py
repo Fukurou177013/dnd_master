@@ -34,7 +34,9 @@ GRANTED_CATEGORIES = ("weapon", "armor", "gear")
 def _sheet_options() -> tuple:
     return (
         selectinload(Character.items).selectinload(CharacterItem.catalog_item),
-        selectinload(Character.spells),
+        selectinload(Character.spells).selectinload(
+            CharacterSpell.catalog_item
+        ),
         selectinload(Character.attacks),
     )
 
@@ -304,16 +306,33 @@ def _replace_manual_items(
     _set_items(character, granted=granted, manual=manual)
 
 
-def _replace_spells(character: Character, spells: list[CharacterSpellIn]) -> None:
-    character.spells = [
-        CharacterSpell(
-            position=index,
-            name=spell.name,
-            level=spell.level,
-            notes=spell.notes,
+def _replace_spells(
+    character: Character,
+    spells: list[CharacterSpellIn],
+    catalog: dict[uuid.UUID, CatalogItem],
+) -> None:
+    rows: list[CharacterSpell] = []
+    for index, spell in enumerate(spells):
+        catalog_item = (
+            catalog.get(spell.catalog_item_id)
+            if spell.catalog_item_id is not None
+            else None
         )
-        for index, spell in enumerate(spells)
-    ]
+        rows.append(
+            CharacterSpell(
+                position=index,
+                name=catalog_item.name if catalog_item else spell.name,
+                level=(
+                    catalog_item.level
+                    if catalog_item is not None
+                    and catalog_item.level is not None
+                    else spell.level
+                ),
+                notes=spell.notes,
+                catalog_item_id=spell.catalog_item_id,
+            )
+        )
+    character.spells = rows
 
 
 def _replace_attacks(character: Character, attacks: list[CharacterAttackIn]) -> None:
@@ -354,7 +373,16 @@ async def update_character_sheet(
         )
         _replace_manual_items(character, payload.inventory)
     if payload.spells is not None:
-        _replace_spells(character, payload.spells)
+        spell_catalog = await validate_catalog_ids(
+            db,
+            {
+                spell.catalog_item_id
+                for spell in payload.spells
+                if spell.catalog_item_id is not None
+            },
+            category="spell",
+        )
+        _replace_spells(character, payload.spells, spell_catalog)
     if payload.attacks is not None:
         _replace_attacks(character, payload.attacks)
 

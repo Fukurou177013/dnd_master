@@ -226,6 +226,57 @@ async def test_degenerate_repetition_is_retried(
     assert transport.requests[1]["temperature"] == 0.7
 
 
+async def test_replacement_character_is_retried() -> None:
+    broken = "Коза вздрогн\ufffdла и забилась под навес."
+    clean = "Коза вздрогнула и забилась под навес."
+    transport = _SequenceTransport(
+        [_completion(broken), _completion(clean)]
+    )
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.5,
+            max_tokens=800,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == clean
+    assert "\ufffd" not in result
+    assert len(transport.requests) == 2
+
+
+async def test_replacement_character_is_stripped_after_retry() -> None:
+    transport = _SequenceTransport(
+        [
+            _completion("Первый ответ\ufffd"),
+            _completion("Второй ответ\ufffd"),
+        ]
+    )
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.5,
+            max_tokens=800,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == "Второй ответ"
+    assert "\ufffd" not in result
+    assert len(transport.requests) == 2
+
+
 async def test_repeated_sentence_is_retried() -> None:
     repeated = (
         "Вы видите тёмный коридор и слышите шаги за спиной. "

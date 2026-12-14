@@ -73,6 +73,27 @@ def _error_details(response: httpx.Response) -> str:
     return f": {body[:300]}"
 
 
+def _is_invalid_unicode(char: str) -> bool:
+    code = ord(char)
+    if char == "\ufffd":
+        return True
+    if 0xD800 <= code <= 0xDFFF:
+        return True
+    if code < 0x20 and char not in "\n\r\t":
+        return True
+    if 0x7F <= code <= 0x9F:
+        return True
+    return 0xFDD0 <= code <= 0xFDEF or (code & 0xFFFE) == 0xFFFE
+
+
+def _invalid_unicode_count(text: str) -> int:
+    return sum(1 for char in text if _is_invalid_unicode(char))
+
+
+def _strip_invalid_unicode(text: str) -> str:
+    return "".join(char for char in text if not _is_invalid_unicode(char))
+
+
 def _normalize_fragment(text: str) -> str:
     lowered = _WHITESPACE_RE.sub(" ", text).strip().casefold()
     return _PUNCTUATION_RE.sub("", lowered).strip()
@@ -291,6 +312,22 @@ class OpenAIChatProvider:
                 if isinstance(details, dict)
                 else None
             )
+            invalid_chars = _invalid_unicode_count(content)
+            if invalid_chars:
+                logger.warning(
+                    "LLM-провайдер вернул повреждённый Unicode: "
+                    "invalid_chars=%d attempt=%d/%d",
+                    invalid_chars,
+                    attempt + 1,
+                    attempts,
+                )
+                if attempt + 1 < attempts:
+                    continue
+                content = _strip_invalid_unicode(content)
+                if not content.strip():
+                    raise ProviderUnavailableError(
+                        "LLM-провайдер вернул пустой ответ"
+                    )
             logger.info(
                 "LLM completion metadata: model=%s finish_reason=%s "
                 "prompt_tokens=%s completion_tokens=%s total_tokens=%s "

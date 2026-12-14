@@ -14,6 +14,7 @@ from app.scripts.parse_catalog import (
     parse_armor,
     parse_catalog,
     parse_gear,
+    parse_spell_descriptions,
     parse_spells,
     parse_weapons,
     read_catalog,
@@ -71,6 +72,121 @@ SPELLS_MD = """
 """
 
 
+SPELL_DESCRIPTIONS_MD = """
+## Spell Descriptions
+
+### Light
+*Evocation Cantrip (Bard)*
+
+**Casting Time:** Action
+
+**Range:** Touch
+
+**Components:** V, M (a firefly)
+
+**Duration:** 1 hour
+
+You touch one object and make it shed bright light.
+
+### Bless
+*Level 1 Enchantment (Cleric, Paladin, Wizard)*
+
+**Casting Time:** Action
+
+**Range:** 30 feet
+
+**Components:** V, S, M (holy water)
+
+**Duration:** Concentration, up to 1 minute
+
+Up to three creatures of your choice must make a Charisma saving throw.
+
+### Fire Bolt
+*Evocation Cantrip (Wizard)*
+
+**Casting Time:** Action
+
+**Range:** 120 feet
+
+**Components:** V, S
+
+**Duration:** Instantaneous
+
+You hurl a mote of fire. Make a ranged spell attack against the target. On a
+hit, the target takes 1d10 Fire damage.
+
+### Guidance
+*Divination Cantrip (Cleric, Druid)*
+
+**Casting Time:** Action
+
+**Range:** Touch **Component:** V, S
+
+**Duration:** Concentration, up to 1 minute
+
+You touch a willing creature and choose a skill.
+
+### Arcane Sword
+*Level 7 Evocation (Bard, Wizard)*
+
+**Casting Time:** Action
+
+**Range:** 90 feet
+
+**Components:** V, S, M (a miniature sword worth
+
+250+ GP)
+
+**Duration:** Concentration, up to 1 minute
+
+You create a spectral sword that hovers within range.
+
+### Mislead
+*Level 5 Illusion (Bard, Warlock, Wizard)*
+
+**Casting Time:** Action
+
+**Range:** Self
+
+**Components:** S
+
+**Duration:** Concentration, up to 1 hour
+
+You become invisible. The illusion ends early if you make an attack roll.
+
+### Suggestion
+*Level 2 Enchantment (Bard, Sorcerer, Warlock, Wizard)*
+
+**Casting Time:** Action
+
+**Range:** 30 feet
+
+**Components:** V, M (a drop of honey)
+
+**Duration:** Concentration, up to 8 hours
+
+You suggest a course of activity to one creature.
+
+> # Summon Dragon
+
+*Level 5 Conjuration (Wizard)*
+
+**Casting Time:** Action
+
+> **Range:** 60 feet
+
+**Components:** V, S, M (an object with the image of a dragon)
+
+**Duration:** Concentration, up to 1 hour
+
+You call forth a Dragon spirit.
+
+## Draconic Spirit
+
+This stat block must not become part of the spell description.
+"""
+
+
 def full_markdown() -> str:
     return (
         "# Equipment\n\n## Weapons\n\n"
@@ -81,6 +197,7 @@ def full_markdown() -> str:
         + GEAR_MD
         + "\n# Spells\n\n"
         + SPELLS_MD
+        + SPELL_DESCRIPTIONS_MD
     )
 
 
@@ -260,6 +377,67 @@ def test_parse_spells_rejects_unknown_special_token() -> None:
         parse_spells(markdown)
 
 
+def test_parse_spell_descriptions_extracts_mechanics() -> None:
+    descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD)
+
+    fire_bolt = descriptions["Fire Bolt"]
+    assert fire_bolt.level == 0
+    assert fire_bolt.school == "Evocation"
+    assert fire_bolt.properties["casting_time"] == "Action"
+    assert fire_bolt.properties["range"] == "120 feet"
+    assert fire_bolt.properties["components"] == "V, S"
+    assert fire_bolt.properties["duration"] == "Instantaneous"
+    assert fire_bolt.properties["requires_attack_roll"] is True
+    assert fire_bolt.properties["attack_type"] == "ranged"
+    assert fire_bolt.properties["damage"] == "1d10 Fire"
+    assert "1d10 Fire damage" in fire_bolt.properties["description"]
+
+    bless = descriptions["Bless"]
+    assert bless.level == 1
+    assert bless.properties["concentration"] is True
+    assert bless.properties["requires_attack_roll"] is False
+    assert "*" not in bless.properties["description"]
+
+
+def test_parse_spell_descriptions_handles_wrapping_and_blockquotes() -> None:
+    descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD)
+
+    guidance = descriptions["Guidance"]
+    assert guidance.properties["range"] == "Touch"
+    assert guidance.properties["components"] == "V, S"
+
+    arcane_sword = descriptions["Arcane Sword"]
+    assert arcane_sword.properties["components"] == (
+        "V, S, M (a miniature sword worth 250+ GP)"
+    )
+    assert arcane_sword.properties["description"] == (
+        "You create a spectral sword that hovers within range."
+    )
+
+    mislead = descriptions["Mislead"]
+    assert mislead.properties["requires_attack_roll"] is False
+    assert mislead.properties["attack_type"] is None
+
+    suggestion = descriptions["Suggestion"]
+    assert suggestion.properties["range"] == "30 feet"
+    assert "Summon Dragon" not in suggestion.properties["description"]
+    summon = descriptions["Summon Dragon"]
+    assert summon.properties["range"] == "60 feet"
+    assert summon.properties["description"] == "You call forth a Dragon spirit."
+
+
+def test_parse_catalog_enriches_spell_rows() -> None:
+    rows = parse_catalog(full_markdown(), validate_complete=False)
+    by_name = {row.name: row for row in rows if row.category == "spell"}
+    light = by_name["Light"]
+    assert light.properties["casting_time"] == "Action"
+    assert light.properties["range"] == "Touch"
+    assert light.properties["concentration"] is False
+    assert light.properties["description"] == (
+        "You touch one object and make it shed bright light."
+    )
+
+
 def test_parse_catalog_is_deterministic(tmp_path: Path) -> None:
     first = parse_catalog(full_markdown(), validate_complete=False)
     second = parse_catalog(full_markdown(), validate_complete=False)
@@ -376,6 +554,33 @@ async def test_catalog_endpoint_filters_and_validates(
     ).status_code == 422
 
 
+async def test_catalog_detail_returns_description(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    await register_and_login(client, "catalog-detail@example.com")
+    await load_catalog(db_session, [fire_bolt_row()])
+    spell = await db_session.scalar(
+        select(CatalogItem).where(CatalogItem.name == "Fire Bolt")
+    )
+    assert spell is not None
+
+    response = await client.get(
+        "/api/v1/rules/catalog",
+        params={"category": "spell"},
+    )
+    assert response.status_code == 200
+    properties = response.json()["items"][0]["properties"]
+    assert "description" not in properties
+
+    response = await client.get(f"/api/v1/rules/catalog/{spell.id}")
+    assert response.status_code == 200
+    assert "1d10 Fire damage" in response.json()["properties"]["description"]
+
+    response = await client.get(f"/api/v1/rules/catalog/{uuid.uuid4()}")
+    assert response.status_code == 404
+
+
 async def test_derived_attacks_use_dexterity_for_finesse(
     client: AsyncClient,
     db_session,
@@ -408,12 +613,124 @@ async def test_derived_attacks_use_dexterity_for_finesse(
             "attack_bonus": 4,
             "damage": "1d4 Piercing",
             "ability": "dexterity",
+            "kind": "weapon",
             "catalog_item_id": str(dagger.id),
         }
     ]
 
     fetched = await client.get(f"/api/v1/characters/{character_id}")
     assert fetched.json()["derived_attacks"] == attacks
+
+
+def fire_bolt_row() -> CatalogRow:
+    return catalog_row(
+        "spell",
+        "Fire Bolt",
+        level=0,
+        school="Evocation",
+        classes=["Wizard"],
+        casting_time="Action",
+        range="120 feet",
+        components="V, S",
+        duration="Instantaneous",
+        description=(
+            "You hurl a mote of fire. Make a ranged spell attack against the "
+            "target. On a hit, the target takes 1d10 Fire damage."
+        ),
+        concentration=False,
+        requires_attack_roll=True,
+        attack_type="ranged",
+        damage="1d10 Fire",
+    )
+
+
+async def test_spell_catalog_link_returns_details_and_attack(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    await register_and_login(client, "spell-link@example.com")
+    character_id = await create_character(client)
+    await load_catalog(db_session, [fire_bolt_row()])
+    spell = await db_session.scalar(
+        select(CatalogItem).where(CatalogItem.name == "Fire Bolt")
+    )
+    assert spell is not None
+
+    response = await client.patch(
+        f"/api/v1/characters/{character_id}/sheet",
+        json={
+            "spells": [
+                {
+                    "name": "Подмена",
+                    "level": 5,
+                    "catalog_item_id": str(spell.id),
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    sheet = response.json()
+    stored = sheet["spells"][0]
+    assert stored["name"] == "Fire Bolt"
+    assert stored["level"] == 0
+    assert stored["catalog_item_id"] == str(spell.id)
+    assert stored["catalog"]["properties"]["casting_time"] == "Action"
+    assert stored["catalog"]["properties"]["components"] == "V, S"
+    assert "1d10 Fire damage" in stored["catalog"]["properties"]["description"]
+
+    attacks = sheet["derived_attacks"]
+    assert attacks == [
+        {
+            "name": "Fire Bolt",
+            "attack_bonus": 5,
+            "damage": "1d10 Fire",
+            "ability": "intelligence",
+            "kind": "spell",
+            "catalog_item_id": str(spell.id),
+        }
+    ]
+
+    light = await client.get(f"/api/v1/characters/{character_id}")
+    assert light.status_code == 200
+    assert light.json()["spells"][0]["catalog"] is None
+
+    detailed = await client.get(
+        f"/api/v1/characters/{character_id}",
+        params={"include_spell_details": "true"},
+    )
+    assert detailed.status_code == 200
+    assert (
+        detailed.json()["spells"][0]["catalog"]["properties"]["description"]
+        == stored["catalog"]["properties"]["description"]
+    )
+
+
+async def test_sheet_rejects_non_spell_catalog_link(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    await register_and_login(client, "spell-wrong-category@example.com")
+    character_id = await create_character(client)
+    await load_catalog(db_session, [dagger_row()])
+    dagger = await db_session.scalar(
+        select(CatalogItem).where(CatalogItem.name == "Dagger")
+    )
+    assert dagger is not None
+
+    response = await client.patch(
+        f"/api/v1/characters/{character_id}/sheet",
+        json={
+            "spells": [
+                {
+                    "name": "Dagger",
+                    "level": 0,
+                    "catalog_item_id": str(dagger.id),
+                }
+            ]
+        },
+    )
+    assert response.status_code == 422
+    assert "заклинание" in response.json()["detail"]
 
 
 async def test_derived_attacks_finesse_prefers_stronger_ability(
