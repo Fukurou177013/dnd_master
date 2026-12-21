@@ -22,6 +22,17 @@ export interface SpeciesOption {
   name: string;
   speed: number;
   darkvision: number;
+  bonus_origin_feat: boolean;
+}
+
+export interface LanguageGrant {
+  language: string;
+  level: number;
+}
+
+export interface LanguageChoiceGrant {
+  count: number;
+  level: number;
 }
 
 export interface ClassOption {
@@ -30,12 +41,24 @@ export interface ClassOption {
   saving_throws: AbilityKey[];
   skill_choices: string[];
   skill_count: number;
+  fighting_style_level: number | null;
+  fixed_languages: LanguageGrant[];
+  extra_language_choices: LanguageChoiceGrant[];
 }
 
 export interface BackgroundOption {
   name: string;
   skills: string[];
   ability_scores: AbilityKey[];
+  feat: string | null;
+  origin_feat: string | null;
+}
+
+export interface LanguageRules {
+  fixed: string[];
+  standard: string[];
+  rare: string[];
+  standard_choices: number;
 }
 
 export interface SubspeciesOption {
@@ -158,6 +181,7 @@ export interface CharacterOptions {
   subclasses: SubclassOption[];
   feats: FeatOption[];
   languages: string[];
+  language_rules: LanguageRules;
   starting_equipment: StartingEquipmentOptions;
   skills: SkillOption[];
   level: { min: number; max: number };

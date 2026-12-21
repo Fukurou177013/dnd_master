@@ -31,7 +31,7 @@ CHARACTER_RUNTIME_CATEGORIES: tuple[str, ...] = (
 RULES_DIR = Path(__file__).resolve().parents[2] / "data" / "rules"
 RULES_FILE = RULES_DIR / "character_rules.jsonl"
 
-LANGUAGES: tuple[str, ...] = (
+STANDARD_LANGUAGES: tuple[str, ...] = (
     "Common",
     "Common Sign Language",
     "Draconic",
@@ -42,6 +42,9 @@ LANGUAGES: tuple[str, ...] = (
     "Goblin",
     "Halfling",
     "Orc",
+)
+
+RARE_LANGUAGES: tuple[str, ...] = (
     "Abyssal",
     "Celestial",
     "Deep Speech",
@@ -53,4 +56,14 @@ LANGUAGES: tuple[str, ...] = (
     "Undercommon",
 )
 
+LANGUAGES: tuple[str, ...] = STANDARD_LANGUAGES + RARE_LANGUAGES
+
 LANGUAGE_KEYS = {language.casefold(): language for language in LANGUAGES}
+STANDARD_LANGUAGE_KEYS = {
+    language.casefold(): language
+    for language in STANDARD_LANGUAGES
+    if language != "Common"
+}
+RARE_LANGUAGE_KEYS = {
+    language.casefold(): language for language in RARE_LANGUAGES
+}

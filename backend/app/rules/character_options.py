@@ -3,7 +3,12 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
-from app.rules.rules_catalog import LANGUAGE_KEYS, LANGUAGES
+from app.rules.rules_catalog import (
+    LANGUAGE_KEYS,
+    RARE_LANGUAGE_KEYS,
+    STANDARD_LANGUAGE_KEYS,
+    STANDARD_LANGUAGES,
+)
 
 if TYPE_CHECKING:
     from app.services.rules_catalog import RulesIndex
@@ -72,6 +77,22 @@ BACKGROUND_BONUS_MODES = (
 )
 BACKGROUND_BONUS_MAX_SCORE = 20
 MAX_SELECTED_FEATS = 20
+STANDARD_LANGUAGE_CHOICES = 2
+ORIGIN_FEAT_TRAIT = "Versatile"
+CLASS_LANGUAGE_GRANTS: dict[str, dict[str, tuple[tuple[Any, ...], ...]]] = {
+    "Druid": {
+        "fixed": (("Druidic", 1),),
+        "choices": (),
+    },
+    "Rogue": {
+        "fixed": (("Thieves' Cant", 1),),
+        "choices": ((1, 1),),
+    },
+    "Ranger": {
+        "fixed": (),
+        "choices": ((2, 2),),
+    },
+}
 
 
 class CharacterRulesError(ValueError):
@@ -129,6 +150,61 @@ def ability_generation_options() -> dict[str, Any]:
     }
 
 
+def _class_feature_level(
+    rules: RulesIndex,
+    character_class: str,
+    keyword: str,
+) -> int | None:
+    table = rules.get("resource_table", f"{character_class} Features")
+    if table is None:
+        return None
+    rows = table.properties.get("rows") or []
+    needle = keyword.casefold()
+    levels: list[int] = []
+    for row in rows:
+        if not row:
+            continue
+        try:
+            row_level = int(str(row[0]).strip())
+        except ValueError:
+            continue
+        if any(needle in str(cell).casefold() for cell in row):
+            levels.append(row_level)
+    return min(levels) if levels else None
+
+
+def _class_language_grants(character_class: str) -> dict[str, Any]:
+    grants = CLASS_LANGUAGE_GRANTS.get(character_class, {})
+    fixed = [
+        {"language": language, "level": level}
+        for language, level in grants.get("fixed", ())
+    ]
+    choices = [
+        {"count": count, "level": level}
+        for level, count in grants.get("choices", ())
+    ]
+    return {
+        "fixed_languages": fixed,
+        "extra_language_choices": choices,
+    }
+
+
+def _background_origin_feat_key(
+    rules: RulesIndex,
+    background_props: dict[str, Any],
+) -> str | None:
+    raw = background_props.get("feat")
+    if not raw:
+        return None
+    base_name = re.sub(r"\s*\(.*\)\s*$", "", str(raw)).strip()
+    if not base_name:
+        return None
+    try:
+        return rules.canonical("feat", base_name)
+    except CharacterRulesError:
+        return None
+
+
 def character_options(rules: RulesIndex) -> dict[str, Any]:
     species_rows = rules.list("species")
     class_rows = rules.list("class")
@@ -142,6 +218,9 @@ def character_options(rules: RulesIndex) -> dict[str, Any]:
                 "name": row.key,
                 "speed": row.properties.get("speed", 30),
                 "darkvision": row.properties.get("darkvision", 0),
+                "bonus_origin_feat": (
+                    ORIGIN_FEAT_TRAIT in row.properties.get("traits", [])
+                ),
             }
             for row in species_rows
         ],
@@ -152,6 +231,10 @@ def character_options(rules: RulesIndex) -> dict[str, Any]:
                 "saving_throws": list(row.properties["saving_throws"]),
                 "skill_choices": list(row.properties["skill_choices"]),
                 "skill_count": row.properties["skill_count"],
+                "fighting_style_level": _class_feature_level(
+                    rules, row.key, "Fighting Style"
+                ),
+                **_class_language_grants(row.key),
             }
             for row in class_rows
         ],
@@ -160,6 +243,10 @@ def character_options(rules: RulesIndex) -> dict[str, Any]:
                 "name": row.key,
                 "skills": list(row.properties["skills"]),
                 "ability_scores": list(row.properties["ability_scores"]),
+                "feat": row.properties.get("feat"),
+                "origin_feat": _background_origin_feat_key(
+                    rules, row.properties
+                ),
             }
             for row in background_rows
         ],
@@ -196,7 +283,17 @@ def character_options(rules: RulesIndex) -> dict[str, Any]:
             }
             for row in rules.list("feat")
         ],
-        "languages": list(LANGUAGES),
+        "languages": list(STANDARD_LANGUAGES),
+        "language_rules": {
+            "fixed": ["Common"],
+            "standard": [
+                language
+                for language in STANDARD_LANGUAGES
+                if language != "Common"
+            ],
+            "rare": list(RARE_LANGUAGE_KEYS.values()),
+            "standard_choices": STANDARD_LANGUAGE_CHOICES,
+        },
         "skills": [
             {"name": name, "ability": ability}
             for name, ability in sorted(SKILL_ABILITIES.items())
@@ -469,21 +566,77 @@ def _canonical_languages(raw: Any) -> list[str]:
     return languages
 
 
+def _class_fixed_languages(
+    character_class: str,
+    level: int,
+) -> list[str]:
+    grants = CLASS_LANGUAGE_GRANTS.get(character_class, {})
+    fixed = ["Common"]
+    for language, required_level in grants.get("fixed", ()):
+        if level >= required_level and language not in fixed:
+            fixed.append(language)
+    return fixed
+
+
+def _class_extra_language_choices(
+    character_class: str,
+    level: int,
+) -> int:
+    grants = CLASS_LANGUAGE_GRANTS.get(character_class, {})
+    return sum(
+        count
+        for required_level, count in grants.get("choices", ())
+        if level >= required_level
+    )
+
+
+def _validate_languages(
+    raw: Any,
+    *,
+    character_class: str,
+    level: int,
+) -> list[str]:
+    selected = _canonical_languages(raw)
+    fixed = _class_fixed_languages(character_class, level)
+    extra_choices = _class_extra_language_choices(character_class, level)
+    chosen = [language for language in selected if language not in fixed]
+    rare = [
+        language
+        for language in chosen
+        if language.casefold() in RARE_LANGUAGE_KEYS
+    ]
+    standard = [
+        language
+        for language in chosen
+        if language.casefold() in STANDARD_LANGUAGE_KEYS
+    ]
+    max_choices = STANDARD_LANGUAGE_CHOICES + extra_choices
+    if len(chosen) > max_choices:
+        raise CharacterRulesError(
+            f"Можно выбрать не более {max_choices} языков"
+        )
+    if len(rare) > extra_choices:
+        raise CharacterRulesError(
+            "Редкие языки недоступны без соответствующей классовой "
+            "особенности"
+        )
+    if len(standard) > STANDARD_LANGUAGE_CHOICES + extra_choices:
+        raise CharacterRulesError(
+            f"Можно выбрать не более {STANDARD_LANGUAGE_CHOICES} "
+            "стандартных языков"
+        )
+    return [*fixed, *chosen]
+
+
 def _class_has_feature(
     rules: RulesIndex,
     character_class: str,
     keyword: str,
+    *,
+    level: int,
 ) -> bool:
-    table = rules.get("resource_table", f"{character_class} Features")
-    if table is None:
-        return False
-    rows = table.properties.get("rows") or []
-    needle = keyword.casefold()
-    return any(
-        needle in str(cell).casefold()
-        for row in rows
-        for cell in row
-    )
+    required_level = _class_feature_level(rules, character_class, keyword)
+    return required_level is not None and level >= required_level
 
 
 def _check_feat_prerequisites(
@@ -493,6 +646,7 @@ def _check_feat_prerequisites(
     scores: dict[str, int],
     rules: RulesIndex,
     character_class: str,
+    level: int,
 ) -> None:
     if not prerequisites:
         return
@@ -528,10 +682,13 @@ def _check_feat_prerequisites(
     )
     for pattern, keyword in feature_checks:
         if re.search(pattern, remaining, flags=re.IGNORECASE):
-            if not _class_has_feature(rules, character_class, keyword):
+            if not _class_has_feature(
+                rules, character_class, keyword, level=level
+            ):
                 raise CharacterRulesError(
                     f"Черта {feat_name} требует особенность "
-                    f"«{keyword}», которой нет у класса {character_class}"
+                    f"«{keyword}», недоступную классу {character_class} "
+                    f"на уровне {level}"
                 )
             remaining = re.sub(pattern, " ", remaining, flags=re.IGNORECASE)
 
@@ -696,21 +853,55 @@ def build_character_values(
                 f"Подкласс {subclass_key} доступен с уровня {required_level}"
             )
 
-    feat_keys: list[str] = []
+    background_feature = background_props.get("feat")
+    background_feat_key = _background_origin_feat_key(rules, background_props)
+    can_choose_origin_feat = (
+        ORIGIN_FEAT_TRAIT in species_props.get("traits", [])
+    )
+    parsed_feats: list[tuple[str, Any]] = []
+    seen_feats: set[str] = set()
     for raw_feat in _string_list(
         selections.get("feats"),
         "Черты персонажа должны быть списком строк",
         max_items=MAX_SELECTED_FEATS,
     ):
-        if len(feat_keys) >= MAX_SELECTED_FEATS:
-            raise CharacterRulesError(
-                f"Нельзя выбрать больше {MAX_SELECTED_FEATS} черт"
-            )
         feat_key = rules.canonical("feat", raw_feat)
         feat = rules.require("feat", feat_key, label="черта")
         repeatable = bool(feat.properties.get("repeatable"))
-        if feat_key in feat_keys and not repeatable:
+        if feat_key in seen_feats and not repeatable:
             raise CharacterRulesError(f"Черта {feat_key} указана дважды")
+        seen_feats.add(feat_key)
+        parsed_feats.append((feat_key, feat))
+
+    feat_keys: list[str] = []
+    origin_feats_selected = 0
+    background_feat_matched = False
+    fighting_styles_selected = 0
+    for feat_key, feat in parsed_feats:
+        category = feat.properties.get("feat_category")
+        if category == "Origin":
+            if feat_key == background_feat_key and not background_feat_matched:
+                background_feat_matched = True
+            else:
+                if not can_choose_origin_feat:
+                    raise CharacterRulesError(
+                        f"Черта происхождения {feat_key} недоступна: "
+                        f"предыстория {background} даёт "
+                        f"«{background_feature or '—'}», а вид {species} "
+                        "не даёт дополнительную черту происхождения"
+                    )
+                origin_feats_selected += 1
+                if origin_feats_selected > 1:
+                    raise CharacterRulesError(
+                        "Можно выбрать только одну дополнительную черту "
+                        "происхождения"
+                    )
+        if category == "Fighting Style":
+            fighting_styles_selected += 1
+            if fighting_styles_selected > 1:
+                raise CharacterRulesError(
+                    "Можно выбрать только один боевой стиль"
+                )
         required_level = feat.properties.get("level_requirement", 1)
         if level < required_level:
             raise CharacterRulesError(
@@ -722,10 +913,15 @@ def build_character_values(
             scores=scores,
             rules=rules,
             character_class=character_class,
+            level=level,
         )
         feat_keys.append(feat_key)
 
-    languages = _canonical_languages(selections.get("languages"))
+    languages = _validate_languages(
+        selections.get("languages"),
+        character_class=character_class,
+        level=level,
+    )
 
     sub_effects = (
         dict(subspecies.properties.get("effects") or {})

@@ -208,6 +208,25 @@ async def test_character_options_exposes_rules_catalog(
     assert "Evoker" in [item["key"] for item in options["subclasses"]]
     assert "Alert" in [item["key"] for item in options["feats"]]
     assert "Common" in options["languages"]
+    assert options["language_rules"]["standard_choices"] == 2
+    assert "Abyssal" not in options["language_rules"]["standard"]
+    assert "Abyssal" in options["language_rules"]["rare"]
+    backgrounds = {item["name"]: item for item in options["backgrounds"]}
+    assert backgrounds["Sage"]["feat"] == "Magic Initiate (Wizard)"
+    assert backgrounds["Sage"]["origin_feat"] == "Magic Initiate"
+    species = {item["name"]: item for item in options["species"]}
+    assert species["Human"]["bonus_origin_feat"] is True
+    assert species["Elf"]["bonus_origin_feat"] is False
+    classes = {item["name"]: item for item in options["classes"]}
+    assert classes["Fighter"]["fighting_style_level"] == 1
+    assert classes["Paladin"]["fighting_style_level"] == 2
+    assert classes["Wizard"]["fighting_style_level"] is None
+    assert classes["Rogue"]["extra_language_choices"] == [
+        {"count": 1, "level": 1}
+    ]
+    assert classes["Druid"]["fixed_languages"] == [
+        {"language": "Druidic", "level": 1}
+    ]
     assert "Wizard" in options["starting_equipment"]["classes"]
     assert options["limits"]["max_message_length"] > 0
 
@@ -388,13 +407,13 @@ async def test_create_validates_subclass_and_feat_requirements(
 async def test_create_stores_valid_selections(client: AsyncClient) -> None:
     await register_and_login(client, "selections@example.com")
     payload = character_payload(
-        level=3,
+        level=4,
         data={
             "skill_proficiencies": ["Arcana", "History"],
             "rule_selections": {
                 "subspecies": "Wood Elf",
                 "subclass": "Evoker",
-                "feats": ["Alert"],
+                "feats": ["Ability Score Improvement"],
                 "languages": ["Elvish"],
             },
         },
@@ -407,8 +426,12 @@ async def test_create_stores_valid_selections(client: AsyncClient) -> None:
     assert options["subspecies"] == "Wood Elf"
     assert options["class"] == "Wizard"
     assert options["subclass"] == "Evoker"
-    assert options["feats"] == ["Alert"]
-    assert options["languages"] == ["Elvish"]
+    assert options["feats"] == ["Ability Score Improvement"]
+    assert options["languages"] == ["Common", "Elvish"]
+    assert (
+        character["data"]["passive_effects"]["background_feature"]
+        == "Magic Initiate (Wizard)"
+    )
     assert character["data"]["passive_effects"]["speed"] == 35
     assert character["speed"] == 35
 
@@ -417,13 +440,13 @@ async def test_patch_partial_data_preserves_rule_selections(
 ) -> None:
     await register_and_login(client, "partial@example.com")
     payload = character_payload(
-        level=3,
+        level=4,
         data={
             "skill_proficiencies": ["Arcana", "History"],
             "rule_selections": {
                 "subspecies": "Wood Elf",
                 "subclass": "Evoker",
-                "feats": ["Alert"],
+                "feats": ["Ability Score Improvement"],
                 "languages": ["Elvish"],
             },
         },
@@ -439,19 +462,25 @@ async def test_patch_partial_data_preserves_rule_selections(
     data = response.json()["data"]
     assert data["rule_options"]["subspecies"] == "Wood Elf"
     assert data["rule_options"]["subclass"] == "Evoker"
-    assert data["rule_options"]["feats"] == ["Alert"]
-    assert data["rule_options"]["languages"] == ["Elvish"]
+    assert data["rule_options"]["feats"] == ["Ability Score Improvement"]
+    assert data["rule_options"]["languages"] == ["Common", "Elvish"]
     assert data["skill_proficiencies"] == ["Arcana", "History"]
     assert data["passive_effects"]["speed"] == 35
 
     response = await client.patch(
         f"/api/v1/characters/{character_id}",
-        json={"data": {"rule_selections": {"feats": ["Alert"]}}},
+        json={
+            "data": {
+                "rule_selections": {
+                    "feats": ["Ability Score Improvement"]
+                }
+            }
+        },
     )
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     assert data["rule_options"]["subspecies"] == "Wood Elf"
-    assert data["rule_options"]["languages"] == ["Elvish"]
+    assert data["rule_options"]["languages"] == ["Common", "Elvish"]
     assert data["skill_proficiencies"] == ["Arcana", "History"]
 
 
@@ -563,6 +592,186 @@ async def test_feature_prerequisites_are_enforced(client: AsyncClient) -> None:
     )
     response = await client.post("/api/v1/characters", json=caster)
     assert response.status_code == 201, response.text
+
+
+async def test_origin_feats_follow_background_and_species(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "origin-feats@example.com")
+
+    elf_alert = character_payload(
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {"feats": ["Alert"]},
+        }
+    )
+    response = await client.post("/api/v1/characters", json=elf_alert)
+    assert response.status_code == 422
+    assert "предыстория" in response.json()["detail"]
+
+    human_alert = character_payload(
+        species="Human",
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {"feats": ["Alert"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=human_alert)
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["rule_options"]["feats"] == ["Alert"]
+
+    human_two_origin = character_payload(
+        species="Human",
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {"feats": ["Alert", "Skilled"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=human_two_origin)
+    assert response.status_code == 422
+    assert "происхождения" in response.json()["detail"]
+
+    background_feat = character_payload(
+        background="Soldier",
+        background_ability_bonus={"strength": 2, "dexterity": 1},
+        data={
+            "skill_proficiencies": ["Athletics", "Intimidation"],
+            "rule_selections": {"feats": ["Savage Attacker"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=background_feat)
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["rule_options"]["feats"] == [
+        "Savage Attacker"
+    ]
+
+
+async def test_fighting_style_requires_class_feature_at_level(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "fighting-style@example.com")
+    paladin_l1 = barbarian_payload(
+        character_class="Paladin",
+        level=1,
+        background_ability_bonus={"strength": 2, "dexterity": 1},
+        data={
+            "skill_proficiencies": ["Athletics", "Intimidation"],
+            "rule_selections": {"feats": ["Archery"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=paladin_l1)
+    assert response.status_code == 422
+    assert "Fighting Style" in response.json()["detail"]
+
+    paladin_l2 = barbarian_payload(
+        character_class="Paladin",
+        level=2,
+        background_ability_bonus={"strength": 2, "dexterity": 1},
+        data={
+            "skill_proficiencies": ["Athletics", "Intimidation"],
+            "rule_selections": {"feats": ["Archery"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=paladin_l2)
+    assert response.status_code == 201, response.text
+
+    two_styles = barbarian_payload(
+        character_class="Fighter",
+        level=1,
+        background_ability_bonus={"strength": 2, "dexterity": 1},
+        data={
+            "skill_proficiencies": ["Athletics", "Intimidation"],
+            "rule_selections": {"feats": ["Archery", "Defense"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=two_styles)
+    assert response.status_code == 422
+    assert "один боевой стиль" in response.json()["detail"]
+
+
+async def test_language_choices_are_limited_by_srd(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "languages@example.com")
+
+    accepted = character_payload(
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {
+                "languages": ["Common", "Elvish", "Dwarvish"]
+            },
+        }
+    )
+    response = await client.post("/api/v1/characters", json=accepted)
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["rule_options"]["languages"] == [
+        "Common",
+        "Elvish",
+        "Dwarvish",
+    ]
+
+    too_many = character_payload(
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {"languages": ["Elvish", "Dwarvish", "Orc"]},
+        }
+    )
+    response = await client.post("/api/v1/characters", json=too_many)
+    assert response.status_code == 422
+    assert "не более 2" in response.json()["detail"]
+
+    rare = character_payload(
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {"languages": ["Abyssal"]},
+        }
+    )
+    response = await client.post("/api/v1/characters", json=rare)
+    assert response.status_code == 422
+    assert "Редкие языки" in response.json()["detail"]
+
+    druid = character_payload(
+        character_class="Druid",
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {"languages": ["Elvish", "Dwarvish"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=druid)
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["rule_options"]["languages"] == [
+        "Common",
+        "Druidic",
+        "Elvish",
+        "Dwarvish",
+    ]
+
+    rogue_rare = character_payload(
+        character_class="Rogue",
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {"languages": ["Infernal", "Elvish"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=rogue_rare)
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["rule_options"]["languages"] == [
+        "Common",
+        "Thieves' Cant",
+        "Infernal",
+        "Elvish",
+    ]
+
+    rogue_two_rare = character_payload(
+        character_class="Rogue",
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {"languages": ["Infernal", "Celestial"]},
+        },
+    )
+    response = await client.post("/api/v1/characters", json=rogue_two_rare)
+    assert response.status_code == 422
+    assert "Редкие языки" in response.json()["detail"]
 
 
 async def test_background_skills_are_granted_server_side(

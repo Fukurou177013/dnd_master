@@ -8,6 +8,7 @@ import type {
   CharacterCreatePayload,
   CharacterOptions,
   CharacterSummary,
+  FeatOption,
   SpeciesOption,
 } from "./types";
 
@@ -121,7 +122,7 @@ export function emptyDraft(options: CharacterOptions): CharacterDraft {
     subspecies: "",
     subclass: "",
     feats: [],
-    languages: ["Common"],
+    languages: [...options.language_rules.fixed],
   };
 }
 
@@ -178,6 +179,104 @@ function speciesOptionLabel(item: SpeciesOption): string {
     ? `, тёмное зрение ${item.darkvision} фт`
     : "";
   return `${item.name} (скорость ${item.speed} фт${darkvision})`;
+}
+
+function isFeatSelectable(
+  feat: FeatOption,
+  options: CharacterOptions,
+  level: number,
+  species: string,
+  characterClass: string,
+  background: string,
+): boolean {
+  if (feat.level_requirement > level) {
+    return false;
+  }
+  if (feat.category === "Origin") {
+    const speciesOption = options.species.find((item) => item.name === species);
+    if (!speciesOption?.bonus_origin_feat) {
+      return false;
+    }
+    const backgroundOption = options.backgrounds.find(
+      (item) => item.name === background,
+    );
+    if (backgroundOption?.origin_feat === feat.key && !feat.repeatable) {
+      return false;
+    }
+    return true;
+  }
+  if (feat.category === "Fighting Style") {
+    const classOption = options.classes.find(
+      (item) => item.name === characterClass,
+    );
+    const styleLevel = classOption?.fighting_style_level;
+    return (
+      styleLevel !== null &&
+      styleLevel !== undefined &&
+      level >= styleLevel
+    );
+  }
+  return true;
+}
+
+function fixedLanguagesFor(
+  options: CharacterOptions,
+  characterClass: string,
+  level: number,
+): string[] {
+  const fixed = new Set(options.language_rules.fixed);
+  const classOption = options.classes.find(
+    (item) => item.name === characterClass,
+  );
+  for (const grant of classOption?.fixed_languages ?? []) {
+    if (grant.level <= level) {
+      fixed.add(grant.language);
+    }
+  }
+  return [...fixed];
+}
+
+function extraLanguageChoicesFor(
+  options: CharacterOptions,
+  characterClass: string,
+  level: number,
+): number {
+  const classOption = options.classes.find(
+    (item) => item.name === characterClass,
+  );
+  return (classOption?.extra_language_choices ?? [])
+    .filter((grant) => grant.level <= level)
+    .reduce((total, grant) => total + grant.count, 0);
+}
+
+function reconcileLanguages(
+  previous: string[],
+  options: CharacterOptions,
+  characterClass: string,
+  level: number,
+): string[] {
+  const fixed = fixedLanguagesFor(options, characterClass, level);
+  const extraChoices = extraLanguageChoicesFor(options, characterClass, level);
+  const standard = new Set(options.language_rules.standard);
+  const rare = new Set(options.language_rules.rare);
+  const maxChoices = options.language_rules.standard_choices + extraChoices;
+  const result: string[] = [];
+  let rareCount = 0;
+  for (const language of previous) {
+    if (fixed.includes(language) || result.includes(language)) {
+      continue;
+    }
+    if (result.length >= maxChoices) {
+      continue;
+    }
+    if (standard.has(language)) {
+      result.push(language);
+    } else if (rare.has(language) && rareCount < extraChoices) {
+      result.push(language);
+      rareCount += 1;
+    }
+  }
+  return [...fixed, ...result];
 }
 
 interface CharacterFormProps {
@@ -252,12 +351,29 @@ export function CharacterForm({
     };
   }, []);
 
+  const speciesOption = options.species.find(
+    (item) => item.name === species,
+  );
   const classOption = options.classes.find(
     (item) => item.name === characterClass,
   );
   const backgroundOption = options.backgrounds.find(
     (item) => item.name === background,
   );
+  const fixedLanguages = fixedLanguagesFor(options, characterClass, level);
+  const extraLanguageChoices = extraLanguageChoicesFor(
+    options,
+    characterClass,
+    level,
+  );
+  const maxLanguageChoices =
+    options.language_rules.standard_choices + extraLanguageChoices;
+  const chosenLanguages = languages.filter(
+    (language) => !fixedLanguages.includes(language),
+  );
+  const rareLanguagesSelected = chosenLanguages.filter((language) =>
+    options.language_rules.rare.includes(language),
+  ).length;
   const backgroundSkills = new Set(backgroundOption?.skills ?? []);
   const backgroundAbilityScores = backgroundOption?.ability_scores ?? [];
   const bonusModes = options.background_ability_bonus.modes;
@@ -283,8 +399,15 @@ export function CharacterForm({
   const subclassMinLevel = classSubclassLevels.length
     ? Math.min(...classSubclassLevels)
     : null;
-  const featOptions = options.feats.filter(
-    (item) => item.level_requirement <= level,
+  const featOptions = options.feats.filter((item) =>
+    isFeatSelectable(
+      item,
+      options,
+      level,
+      species,
+      characterClass,
+      background,
+    ),
   );
 
   const standardPickedCount = ABILITIES.filter(
@@ -406,8 +529,33 @@ export function CharacterForm({
     setStats({ ...DEFAULT_STATS });
   }
 
+  function reconcileFeats(
+    nextLevel: number,
+    nextSpecies: string,
+    nextClass: string,
+    nextBackground: string,
+  ) {
+    setFeats((previous) =>
+      previous.filter((key) => {
+        const feat = options.feats.find((item) => item.key === key);
+        return (
+          !feat ||
+          isFeatSelectable(
+            feat,
+            options,
+            nextLevel,
+            nextSpecies,
+            nextClass,
+            nextBackground,
+          )
+        );
+      }),
+    );
+  }
+
   function handleBackgroundChange(nextBackground: string) {
     setBackground(nextBackground);
+    reconcileFeats(level, species, characterClass, nextBackground);
     const nextOption = options.backgrounds.find(
       (item) => item.name === nextBackground,
     );
@@ -438,6 +586,10 @@ export function CharacterForm({
   function handleClassChange(nextClass: string) {
     setCharacterClass(nextClass);
     setSubclass("");
+    reconcileFeats(level, species, nextClass, background);
+    setLanguages((previous) =>
+      reconcileLanguages(previous, options, nextClass, level),
+    );
     const nextClassOption = options.classes.find(
       (item) => item.name === nextClass,
     );
@@ -459,17 +611,21 @@ export function CharacterForm({
   function handleSpeciesChange(nextSpecies: string) {
     setSpecies(nextSpecies);
     setSubspecies("");
+    reconcileFeats(level, nextSpecies, characterClass, background);
   }
 
   function handleLevelChange(nextLevel: number) {
     if (!Number.isFinite(nextLevel)) {
       return;
     }
-    setLevel(
-      Math.min(
-        Math.max(Math.trunc(nextLevel), options.level.min),
-        options.level.max,
-      ),
+    const clamped = Math.min(
+      Math.max(Math.trunc(nextLevel), options.level.min),
+      options.level.max,
+    );
+    setLevel(clamped);
+    reconcileFeats(clamped, species, characterClass, background);
+    setLanguages((previous) =>
+      reconcileLanguages(previous, options, characterClass, clamped),
     );
   }
 
@@ -482,12 +638,7 @@ export function CharacterForm({
         setSubclass("");
       }
     }
-    setFeats((previous) =>
-      previous.filter((key) => {
-        const feat = options.feats.find((item) => item.key === key);
-        return !feat || feat.level_requirement <= level;
-      }),
-    );
+    reconcileFeats(level, species, characterClass, background);
   }
 
   function toggleFeat(key: string) {
@@ -499,11 +650,35 @@ export function CharacterForm({
   }
 
   function toggleLanguage(language: string) {
-    setLanguages((previous) =>
-      previous.includes(language)
-        ? previous.filter((item) => item !== language)
-        : [...previous, language],
-    );
+    if (fixedLanguages.includes(language)) {
+      return;
+    }
+    setLanguages((previous) => {
+      const normalized = reconcileLanguages(
+        previous,
+        options,
+        characterClass,
+        level,
+      );
+      if (normalized.includes(language)) {
+        return normalized.filter((item) => item !== language);
+      }
+      const chosen = normalized.filter(
+        (item) => !fixedLanguages.includes(item),
+      );
+      if (chosen.length >= maxLanguageChoices) {
+        return normalized;
+      }
+      if (options.language_rules.rare.includes(language)) {
+        const rareCount = chosen.filter((item) =>
+          options.language_rules.rare.includes(item),
+        ).length;
+        if (rareCount >= extraLanguageChoices) {
+          return normalized;
+        }
+      }
+      return [...normalized, language];
+    });
   }
 
   function toggleSkill(skill: string) {
@@ -646,6 +821,13 @@ export function CharacterForm({
 
     const baseStatsForSubmit =
       method === "standard_array" ? standardPickedStats(standardPicks) : stats;
+    const selectableFeatKeys = new Set(featOptions.map((item) => item.key));
+    const submittedLanguages = reconcileLanguages(
+      languages,
+      options,
+      characterClass,
+      level,
+    );
 
     onSubmit({
       name: name.trim(),
@@ -662,8 +844,8 @@ export function CharacterForm({
         rule_selections: {
           subspecies: subspecies || null,
           subclass: subclass || null,
-          feats,
-          languages,
+          feats: feats.filter((key) => selectableFeatKeys.has(key)),
+          languages: submittedLanguages,
         },
       },
     });
@@ -822,10 +1004,23 @@ export function CharacterForm({
           </label>
         </div>
 
+        <p className="muted small">
+          Черта происхождения от предыстории {background}:{" "}
+          {backgroundOption?.feat ?? "нет"}
+        </p>
+
         <div className="field">
-          <span>Черты (доступны с текущего уровня)</span>
+          <span>Дополнительные черты (доступны с текущего уровня)</span>
+          {speciesOption?.bonus_origin_feat && (
+            <p className="muted small">
+              Вид {species} даёт одну дополнительную черту происхождения на
+              выбор.
+            </p>
+          )}
           {featOptions.length === 0 ? (
-            <p className="muted small">Нет доступных черт для этого уровня.</p>
+            <p className="muted small">
+              Нет доступных дополнительных черт для этого уровня.
+            </p>
           ) : (
             <div className="skill-grid">
               {featOptions.map((feat) => (
@@ -845,17 +1040,66 @@ export function CharacterForm({
 
         <div className="field">
           <span>Языки</span>
+          <p className="muted small">
+            Common известен всегда. Можно выбрать до {maxLanguageChoices}{" "}
+            языков из стандартных.
+            {extraLanguageChoices > 0
+              ? ` Класс ${characterClass} даёт ещё ${extraLanguageChoices} язык(а) на выбор, включая редкие.`
+              : " Редкие языки доступны только по классовым особенностям."}
+          </p>
           <div className="skill-grid">
-            {options.languages.map((language) => (
+            {fixedLanguages.map((language) => (
               <label key={language} className="check">
                 <input
                   type="checkbox"
-                  checked={languages.includes(language)}
-                  onChange={() => toggleLanguage(language)}
+                  checked
+                  disabled
+                  onChange={() => {}}
                 />
                 <span>{language}</span>
+                <small className="muted">всегда</small>
               </label>
             ))}
+            {options.language_rules.standard
+              .filter((language) => !fixedLanguages.includes(language))
+              .map((language) => {
+                const checked = languages.includes(language);
+                const disabled =
+                  !checked && chosenLanguages.length >= maxLanguageChoices;
+                return (
+                  <label key={language} className="check">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={() => toggleLanguage(language)}
+                    />
+                    <span>{language}</span>
+                  </label>
+                );
+              })}
+            {extraLanguageChoices > 0 &&
+              options.language_rules.rare
+                .filter((language) => !fixedLanguages.includes(language))
+                .map((language) => {
+                  const checked = languages.includes(language);
+                  const disabled =
+                    !checked &&
+                    (chosenLanguages.length >= maxLanguageChoices ||
+                      rareLanguagesSelected >= extraLanguageChoices);
+                  return (
+                    <label key={language} className="check">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={disabled}
+                        onChange={() => toggleLanguage(language)}
+                      />
+                      <span>{language}</span>
+                      <small className="muted">редкий</small>
+                    </label>
+                  );
+                })}
           </div>
         </div>
       </fieldset>
