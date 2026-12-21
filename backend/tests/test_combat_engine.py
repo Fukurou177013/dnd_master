@@ -7,16 +7,26 @@ from app.rules.combat import (
     apply_damage,
     apply_heal,
     attack_outcome,
+    choose_advantage_d20,
     concentration_save_dc,
     creature_state_from_statblock,
+    damage_kills_instantly,
+    death_save_failures_from_damage,
     grant_temp_hp,
+    initiative_order_entry,
     monster_best_attack,
     parse_dice_expression,
     resolve_concentration_save,
     resolve_death_save,
     roll_damage,
+    sort_initiative_order,
 )
-from app.rules.combat_events import AttackEvent, DamageRoll
+from app.rules.combat_events import (
+    AttackEvent,
+    CombatEvent,
+    DamageRoll,
+    DeathSaveFailureEvent,
+)
 from app.rules.conditions import (
     aggregate_flags,
     effective_speed,
@@ -390,3 +400,184 @@ def test_fixed_roll_generator_custom_dice() -> None:
     assert generator.roll_die(8) == 7
     assert generator.roll_die(6) == 3
     assert generator.calls == 2
+
+
+def test_initiative_order_entry_and_sort() -> None:
+    character = initiative_order_entry(
+        entity_id="character",
+        kind="character",
+        name="Ariel",
+        d20=14,
+        bonus=2,
+    )
+    goblin = initiative_order_entry(
+        entity_id="c-1",
+        kind="creature",
+        name="Гоблин",
+        d20=16,
+        bonus=2,
+    )
+    ogre = initiative_order_entry(
+        entity_id="c-2",
+        kind="creature",
+        name="Огр",
+        d20=14,
+        bonus=3,
+    )
+    assert character["total"] == 16
+    order = sort_initiative_order([character, goblin, ogre])
+    assert [entry["name"] for entry in order] == ["Гоблин", "Огр", "Ariel"]
+
+    tied_a = initiative_order_entry(
+        entity_id="c-3",
+        kind="creature",
+        name="Бета",
+        d20=10,
+        bonus=5,
+    )
+    tied_b = initiative_order_entry(
+        entity_id="c-4",
+        kind="creature",
+        name="Альфа",
+        d20=12,
+        bonus=3,
+    )
+    order = sort_initiative_order([tied_a, tied_b])
+    assert [entry["name"] for entry in order] == ["Бета", "Альфа"]
+
+    with pytest.raises(CharacterRulesError):
+        initiative_order_entry(
+            entity_id="x",
+            kind="npc",
+            name="X",
+            d20=10,
+            bonus=0,
+        )
+    with pytest.raises(CharacterRulesError):
+        initiative_order_entry(
+            entity_id="x",
+            kind="creature",
+            name="X",
+            d20=21,
+            bonus=0,
+        )
+
+
+def test_choose_advantage_d20() -> None:
+    assert choose_advantage_d20(3, 17) == 17
+    assert choose_advantage_d20(20, 2) == 20
+    with pytest.raises(CharacterRulesError):
+        choose_advantage_d20(0, 10)
+    with pytest.raises(CharacterRulesError):
+        choose_advantage_d20(10, 21)
+
+
+def test_damage_kills_instantly() -> None:
+    assert damage_kills_instantly(
+        hp_before=5, damage_amount=25, temp_hp_before=0, max_hp=15
+    )
+    assert not damage_kills_instantly(
+        hp_before=5, damage_amount=25, temp_hp_before=0, max_hp=30
+    )
+    assert not damage_kills_instantly(
+        hp_before=5, damage_amount=5, temp_hp_before=0, max_hp=6
+    )
+    assert not damage_kills_instantly(
+        hp_before=5, damage_amount=10, temp_hp_before=6, max_hp=6
+    )
+    assert damage_kills_instantly(
+        hp_before=0, damage_amount=15, temp_hp_before=0, max_hp=15
+    )
+    assert not damage_kills_instantly(
+        hp_before=0, damage_amount=14, temp_hp_before=0, max_hp=15
+    )
+
+
+def test_death_save_failures_from_damage() -> None:
+    state, added = death_save_failures_from_damage(
+        damage_critical=False,
+        successes=1,
+        failures=0,
+        stable=False,
+        dead=False,
+    )
+    assert added == 1
+    assert state == {
+        "successes": 1,
+        "failures": 1,
+        "stable": False,
+        "dead": False,
+    }
+
+    state, added = death_save_failures_from_damage(
+        damage_critical=True,
+        successes=0,
+        failures=2,
+        stable=False,
+        dead=False,
+    )
+    assert added == 2
+    assert state == {
+        "successes": 0,
+        "failures": 0,
+        "stable": False,
+        "dead": True,
+    }
+
+    state, added = death_save_failures_from_damage(
+        damage_critical=False,
+        successes=3,
+        failures=0,
+        stable=True,
+        dead=False,
+    )
+    assert added == 1
+    assert state == {
+        "successes": 0,
+        "failures": 1,
+        "stable": False,
+        "dead": False,
+    }
+
+    state, added = death_save_failures_from_damage(
+        damage_critical=True,
+        successes=0,
+        failures=0,
+        stable=False,
+        dead=True,
+    )
+    assert added == 0
+    assert state["dead"] is True
+
+
+def test_death_save_failure_event_payload() -> None:
+    event = DeathSaveFailureEvent(
+        actor="Ariel",
+        source="Гоблин (Scimitar)",
+        failures_added=2,
+        successes=0,
+        failures=0,
+        dead=True,
+    )
+    payload = event.to_payload()
+    assert payload["type"] == "death_save_failure"
+    assert payload["failures_added"] == 2
+    assert payload["dead"] is True
+
+
+def test_combat_event_payload_round_and_combat_over() -> None:
+    payload = CombatEvent(events=(), round=2, combat_over=True).to_payload()
+    assert payload["round"] == 2
+    assert payload["combat_over"] is True
+
+    legacy = CombatEvent(events=()).to_payload()
+    assert "round" not in legacy
+    assert "combat_over" not in legacy
+
+    finished = CombatEvent(
+        events=(),
+        note="Кошка пропускает ход: нет разбираемой атаки",
+        round=1,
+        combat_over=True,
+    ).to_payload()
+    assert finished["note"] == "Кошка пропускает ход: нет разбираемой атаки"

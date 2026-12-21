@@ -315,6 +315,22 @@ def _format_combat_event(event: dict[str, Any]) -> str:
             )
             + "."
         )
+    if event_type == "death_save_failure":
+        if event.get("failures_added"):
+            text = (
+                f"Урон по {event.get('actor')} без сознания: "
+                f"+{event.get('failures_added')} провал(а) спасброска от "
+                f"смерти без броска (источник: {event.get('source')}), "
+                f"успехи={event.get('successes')}, "
+                f"провалы={event.get('failures')}"
+            )
+        else:
+            text = (
+                f"Массивный урон по {event.get('actor')}: мгновенная смерть "
+                f"(источник: {event.get('source')})"
+            )
+        text += ", персонаж погиб" if event.get("dead") else ""
+        return text + "."
     if event_type == "condition":
         return (
             f"Состояние {event.get('condition')} на {event.get('target')} "
@@ -356,6 +372,9 @@ def _format_combat(combat: dict[str, Any] | None) -> str:
             "инициативу, попадание или промах и не выдумывай результат."
         )
     lines: list[str] = []
+    round_number = combat.get("round")
+    if isinstance(round_number, int) and not isinstance(round_number, bool):
+        lines.append(f"Раунд {round_number}.")
     for entry in combat.get("initiative") or []:
         lines.append(
             f"Инициатива {entry.get('combatant')}: d20={entry.get('d20')}, "
@@ -363,6 +382,11 @@ def _format_combat(combat: dict[str, Any] | None) -> str:
         )
     for event in combat.get("events") or []:
         lines.append(_format_combat_event(event))
+    if combat.get("combat_over"):
+        lines.append(
+            "Бой завершён: персонаж повержен или все монстры мертвы, "
+            "боевые состояния сцены очищены."
+        )
     if not lines:
         return (
             "Боевые события не рассчитаны. Не называй d20, DC, AC, урон, "
@@ -891,7 +915,7 @@ async def _ensure_user_message(
             combat = result.combat
             if combat is not None and result.scene_state is not None:
                 scene_state.state = result.scene_state
-            elif result.deferred_reason:
+            if result.deferred_reason:
                 deferred_reason = result.deferred_reason
         user_message = await add_message(
             db,

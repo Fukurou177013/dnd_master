@@ -8,31 +8,43 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import MonsterStatblock
+from app.models import CharacterCondition, MonsterStatblock
 from app.rules.attacks import derive_attacks
 from app.rules.character_options import CharacterRulesError
 from app.rules.combat import (
     apply_damage,
     apply_heal,
     attack_outcome,
+    choose_advantage_d20,
+    concentration_save_dc,
     creature_state_from_statblock,
+    damage_kills_instantly,
+    death_save_failures_from_damage,
+    initiative_order_entry,
+    monster_best_attack,
+    parse_dice_expression,
+    resolve_concentration_save,
     resolve_death_save,
     roll_damage,
+    sort_initiative_order,
 )
 from app.rules.combat_events import (
     AttackEvent,
     CombatEvent,
     ConcentrationBreakEvent,
+    ConcentrationSaveEvent,
     ConditionEvent,
     DamageRoll,
     DeathSaveEvent,
+    DeathSaveFailureEvent,
     HealEvent,
     InitiativeEntry,
     SaveEvent,
 )
-from app.rules.conditions import upsert_condition
+from app.rules.conditions import upsert_condition, validate_condition_key
 from app.rules.intent import TurnIntent
 from app.rules.rests import resolve_long_rest, resolve_short_rest
+from app.services.campaigns import next_sequence
 from app.services.dice import RollGenerator
 from app.services.scene_state import get_or_create_scene_state, read_scene_state
 
@@ -66,6 +78,7 @@ HEAL_SPELLS: dict[str, dict[str, Any]] = {
 }
 
 MAX_DISPLAY_NAME_LENGTH = 100
+CHARACTER_COMBAT_ID = "character"
 
 
 @dataclass(frozen=True)
@@ -74,6 +87,30 @@ class CombatTurnResult:
     deferred_reason: str | None
     intent_kind: str
     scene_state: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class _TargetRef:
+    creature_id: str
+    creature: dict[str, Any] | None
+    statblock: MonsterStatblock | None
+
+
+@dataclass(frozen=True)
+class _PreparedAttack:
+    attack: dict[str, Any]
+    target: _TargetRef
+
+
+@dataclass(frozen=True)
+class _PreparedCast:
+    catalog: Any
+    level: int
+    effect: str
+    properties: dict[str, Any]
+    damage_structured: dict[str, Any] | None
+    saving_throw: str | None
+    target: _TargetRef | None
 
 
 _DAMAGE_SPLIT_RE = re.compile(r"^\s*(\d+d\d+(?:\s*[+-]\s*\d+)?)\s*(.*)$")
@@ -294,6 +331,451 @@ def _apply_character_state(character: Any, state: dict[str, Any]) -> None:
     character.temp_hp = int(state.get("temp_hp", 0))
 
 
+def _character_initiative_bonus(character: Any) -> int:
+    data = character.data if isinstance(character.data, dict) else {}
+    modifiers = data.get("ability_modifiers") or {}
+    stored = modifiers.get("dexterity")
+    if isinstance(stored, int) and not isinstance(stored, bool):
+        return stored
+    return (int(character.dexterity) - 10) // 2
+
+
+def _constitution_save_modifier(character: Any) -> int:
+    data = character.data if isinstance(character.data, dict) else {}
+    stored = (data.get("saving_throws") or {}).get("constitution")
+    if isinstance(stored, int) and not isinstance(stored, bool):
+        return stored
+    modifiers = data.get("ability_modifiers") or {}
+    mod = modifiers.get("constitution")
+    if isinstance(mod, int) and not isinstance(mod, bool):
+        return mod
+    return (int(character.constitution) - 10) // 2
+
+
+def _character_data(character: Any) -> dict[str, Any]:
+    return character.data if isinstance(character.data, dict) else {}
+
+
+def _character_dead(character: Any) -> bool:
+    return bool((_character_data(character).get("death_saves") or {}).get("dead"))
+
+
+def _set_death_saves(character: Any, saves: dict[str, Any]) -> None:
+    character.data = {**_character_data(character), "death_saves": saves}
+
+
+def _monsters_by_key(
+    monsters: list[MonsterStatblock],
+) -> dict[str, MonsterStatblock]:
+    return {str(monster.key): monster for monster in monsters}
+
+
+def _new_creature_from_statblock(
+    statblock: MonsterStatblock,
+    *,
+    matched_alias: str,
+) -> dict[str, Any]:
+    properties = (
+        statblock.properties if isinstance(statblock.properties, dict) else {}
+    )
+    display_name = (
+        matched_alias[:1].upper() + matched_alias[1:]
+        if matched_alias
+        else statblock.name
+    )
+    return creature_state_from_statblock(
+        {
+            "key": statblock.key,
+            "name": statblock.name,
+            "ac": properties.get("ac"),
+            "hp": properties.get("hp"),
+            "initiative": properties.get("initiative"),
+        },
+        instance_id=creature_instance_id(),
+        display_name=display_name,
+    )
+
+
+def _roll_creature_initiative(
+    creature: dict[str, Any],
+    generator: RollGenerator,
+) -> dict[str, Any]:
+    d20 = generator.roll_d20()
+    bonus = int(creature.get("initiative_bonus") or 0)
+    initiative = {"d20": d20, "bonus": bonus, "total": d20 + bonus}
+    creature["initiative"] = initiative
+    return initiative
+
+
+def _start_combat(
+    character: Any,
+    *,
+    state: dict[str, Any],
+    generator: RollGenerator,
+) -> dict[str, Any]:
+    """Бросает инициативу персонажа и всех живых существ сцены, раунд = 1."""
+    order: list[dict[str, Any]] = []
+    d20 = generator.roll_d20()
+    order.append(
+        initiative_order_entry(
+            entity_id=CHARACTER_COMBAT_ID,
+            kind="character",
+            name=character.name,
+            d20=d20,
+            bonus=_character_initiative_bonus(character),
+        )
+    )
+    for creature_id, creature in state["creatures"].items():
+        if creature.get("dead"):
+            continue
+        initiative = _roll_creature_initiative(creature, generator)
+        order.append(
+            initiative_order_entry(
+                entity_id=str(creature_id),
+                kind="creature",
+                name=str(creature["name"]),
+                d20=int(initiative["d20"]),
+                bonus=int(initiative["bonus"]),
+            )
+        )
+    combat = {"round": 1, "order": sort_initiative_order(order)}
+    state["combat"] = combat
+    return combat
+
+
+def _split_combat_order(
+    combat: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Делит порядок инициативы на ходы до и после слота персонажа."""
+    order = [
+        entry
+        for entry in (combat.get("order") or [])
+        if isinstance(entry, dict)
+    ]
+    slot = next(
+        (
+            index
+            for index, entry in enumerate(order)
+            if entry.get("kind") == "character"
+        ),
+        0,
+    )
+    return order[:slot], order[slot + 1 :]
+
+
+def _monsters_alive(state: dict[str, Any]) -> bool:
+    return any(
+        not creature.get("dead") for creature in state["creatures"].values()
+    )
+
+
+async def _upsert_character_condition(
+    db: AsyncSession,
+    character: Any,
+    *,
+    condition_key: str,
+    source: str,
+    applied_sequence: int,
+) -> dict[str, Any] | None:
+    """Записывает состояние персонажа в character_conditions (upsert по ключу).
+
+    Неизвестный ключ или источник пропускается (fail-closed): ход монстра
+    продолжается без состояния."""
+    rows = list(
+        await db.scalars(
+            select(CharacterCondition).where(
+                CharacterCondition.character_id == character.id
+            )
+        )
+    )
+    active: dict[str, dict[str, Any]] = {}
+    row_by_key: dict[str, CharacterCondition] = {}
+    for row in rows:
+        active[row.condition_key] = {
+            "source": row.source,
+            "level": row.level,
+            "duration": row.duration,
+            "applied_sequence": row.applied_sequence,
+        }
+        row_by_key[row.condition_key.casefold()] = row
+    try:
+        updated, _created = upsert_condition(
+            active,
+            condition_key=condition_key,
+            source=source,
+            applied_sequence=applied_sequence,
+        )
+        canonical = validate_condition_key(condition_key)
+    except ValueError:
+        return None
+    entry = updated[canonical]
+    existing = row_by_key.get(canonical.casefold())
+    if existing is None:
+        db.add(
+            CharacterCondition(
+                character_id=character.id,
+                condition_key=canonical,
+                source=str(entry["source"]),
+                level=entry.get("level"),
+                duration=entry.get("duration"),
+                applied_sequence=entry.get("applied_sequence"),
+            )
+        )
+    else:
+        existing.source = str(entry["source"])
+        existing.level = entry.get("level")
+        existing.duration = entry.get("duration")
+        existing.applied_sequence = entry.get("applied_sequence")
+    return {"condition": canonical, "level": entry.get("level")}
+
+
+def _break_concentration_from_damage(
+    character: Any,
+    *,
+    damage_amount: int,
+    hp_after: int,
+    events: list[Any],
+    generator: RollGenerator,
+) -> None:
+    """Урон при активной концентрации: падение до 0 снимает её без спасброска,
+    иначе спасбросок CON против DC = max(10, урон/2), кап 30."""
+    data = _character_data(character)
+    concentration = data.get("concentration")
+    if not isinstance(concentration, dict) or not concentration.get("name"):
+        return
+    spell_name = str(concentration["name"])
+    if hp_after == 0:
+        character.data = {**data, "concentration": None}
+        events.append(
+            ConcentrationBreakEvent(actor=character.name, spell=spell_name)
+        )
+        return
+    modifier = _constitution_save_modifier(character)
+    dc = concentration_save_dc(damage_amount)
+    d20 = generator.roll_d20()
+    success = resolve_concentration_save(
+        d20=d20, modifier=modifier, damage_amount=damage_amount
+    )
+    events.append(
+        ConcentrationSaveEvent(
+            actor=character.name,
+            ability="constitution",
+            dc=dc,
+            d20=d20,
+            modifier=modifier,
+            success=success,
+            save_total=d20 + modifier,
+            damage_amount=damage_amount,
+        )
+    )
+    if not success:
+        character.data = {**data, "concentration": None}
+        events.append(
+            ConcentrationBreakEvent(actor=character.name, spell=spell_name)
+        )
+
+
+async def _monster_attack(
+    db: AsyncSession,
+    character: Any,
+    *,
+    campaign_id: Any,
+    creature: dict[str, Any],
+    action: dict[str, Any],
+    generator: RollGenerator,
+    events: list[Any],
+) -> bool:
+    """Ход монстра: одна лучшая атака по персонажу. Возвращает True, если
+    персонаж погиб."""
+    attack_bonus = int(action.get("attack_bonus") or 0)
+    action_name = str(action.get("name") or "атака")
+    target_ac = int(character.armor_class)
+    at_zero_hp = int(character.current_hp) <= 0
+    if at_zero_hp:
+        first = generator.roll_d20()
+        second = generator.roll_d20()
+        d20 = choose_advantage_d20(first, second)
+        dice: tuple[int, ...] = (first, second)
+        mode = "advantage"
+    else:
+        d20 = generator.roll_d20()
+        dice = (d20,)
+        mode = "normal"
+    outcome = attack_outcome(attack_bonus, d20, target_ac, critical_on_nat20=True)
+    critical = bool(outcome["critical"]) or (at_zero_hp and outcome["hit"])
+    damage_rolls: list[DamageRoll] = []
+    if outcome["hit"]:
+        for entry in action.get("damage") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                roll = roll_damage(
+                    generator,
+                    str(entry.get("dice") or ""),
+                    critical=critical,
+                )
+            except CharacterRulesError:
+                continue
+            damage_rolls.append(
+                DamageRoll(
+                    dice=roll.dice,
+                    amount=roll.amount,
+                    damage_type=entry.get("type"),
+                    critical=roll.critical,
+                )
+            )
+    events.append(
+        AttackEvent(
+            attacker=str(creature["name"]),
+            target=character.name,
+            attack_bonus=attack_bonus,
+            d20=d20,
+            dice=dice,
+            mode=mode,
+            target_ac=target_ac,
+            hit=bool(outcome["hit"]),
+            critical=critical,
+            attack_total=int(outcome["attack_total"]),
+            damage=tuple(damage_rolls),
+            attack_name=action_name,
+        )
+    )
+    total = sum(roll.amount for roll in damage_rolls)
+    if not outcome["hit"] or total <= 0:
+        return False
+    hp_before = int(character.current_hp)
+    temp_before = int(getattr(character, "temp_hp", 0) or 0)
+    source = f"{creature['name']} ({action_name})"
+    character_state = _character_state(character)
+    for roll in damage_rolls:
+        if roll.amount <= 0:
+            continue
+        character_state, damage_event = apply_damage(
+            character_state,
+            roll.amount,
+            damage_type=roll.damage_type,
+        )
+        events.append(damage_event)
+    _apply_character_state(character, character_state)
+    hp_after = int(character_state["hp"])
+    knocked_out = hp_before > 0 and hp_after == 0
+    _break_concentration_from_damage(
+        character,
+        damage_amount=total,
+        hp_after=hp_after,
+        events=events,
+        generator=generator,
+    )
+    if knocked_out and damage_kills_instantly(
+        hp_before=hp_before,
+        damage_amount=total,
+        temp_hp_before=temp_before,
+        max_hp=int(character.max_hp),
+    ):
+        _set_death_saves(
+            character,
+            {"successes": 0, "failures": 0, "stable": False, "dead": True},
+        )
+        events.append(
+            DeathSaveFailureEvent(
+                actor=character.name,
+                source=f"{source}: массивный урон",
+                failures_added=0,
+                successes=0,
+                failures=0,
+                dead=True,
+            )
+        )
+        return True
+    if hp_after == 0 and hp_before == 0 and not _character_dead(character):
+        death_saves = _character_data(character).get("death_saves") or {}
+        new_saves, added = death_save_failures_from_damage(
+            damage_critical=critical,
+            successes=int(death_saves.get("successes", 0)),
+            failures=int(death_saves.get("failures", 0)),
+            stable=bool(death_saves.get("stable", False)),
+            dead=bool(death_saves.get("dead", False)),
+        )
+        _set_death_saves(character, new_saves)
+        events.append(
+            DeathSaveFailureEvent(
+                actor=character.name,
+                source=source,
+                failures_added=added,
+                successes=new_saves["successes"],
+                failures=new_saves["failures"],
+                dead=new_saves["dead"],
+            )
+        )
+        if new_saves["dead"]:
+            return True
+    if outcome["hit"]:
+        raw_condition = action.get("condition_on_hit")
+        if isinstance(raw_condition, str) and raw_condition.strip():
+            applied = await _upsert_character_condition(
+                db,
+                character,
+                condition_key=raw_condition,
+                source=source,
+                applied_sequence=await next_sequence(db, campaign_id),
+            )
+            if applied is not None:
+                events.append(
+                    ConditionEvent(
+                        target=character.name,
+                        condition=str(applied["condition"]),
+                        source=source,
+                        level=applied.get("level"),
+                    )
+                )
+    return False
+
+
+async def _run_monster_turns(
+    db: AsyncSession,
+    character: Any,
+    *,
+    campaign_id: Any,
+    state: dict[str, Any],
+    entries: list[dict[str, Any]],
+    monsters_by_key: dict[str, MonsterStatblock],
+    generator: RollGenerator,
+    events: list[Any],
+    notes: list[str],
+) -> bool:
+    """Ходы монстров в порядке инициативы. Возвращает True, если персонаж
+    погиб."""
+    for entry in entries:
+        if entry.get("kind") != "creature":
+            continue
+        creature = state["creatures"].get(str(entry.get("id")))
+        if creature is None or creature.get("dead"):
+            continue
+        statblock = monsters_by_key.get(str(creature.get("key") or ""))
+        if statblock is None:
+            notes.append(f"{creature['name']} пропускает ход: статблок недоступен")
+            continue
+        properties = (
+            statblock.properties if isinstance(statblock.properties, dict) else {}
+        )
+        action = monster_best_attack(properties)
+        if action is None:
+            notes.append(f"{creature['name']} пропускает ход: нет разбираемой атаки")
+            continue
+        died = await _monster_attack(
+            db,
+            character,
+            campaign_id=campaign_id,
+            creature=creature,
+            action=action,
+            generator=generator,
+            events=events,
+        )
+        if died:
+            return True
+    return False
+
+
 async def resolve_combat_turn(
     db: AsyncSession,
     *,
@@ -306,48 +788,745 @@ async def resolve_combat_turn(
     normalized = _normalize_text(text)
     scene = await get_or_create_scene_state(db, campaign_id)
     state = read_scene_state(scene)
-    monsters = await load_monsters(db)
-    manual_attacks = await load_character_attacks(db, character.id)
-    item_rows = await load_character_items(db, character.id)
-    spell_rows = await load_character_spells(db, character.id)
 
     if intent.kind == "rest":
+        if state["combat"] is not None:
+            return _deferred("нельзя отдыхать в активном бою", "rest")
         return _resolve_rest(character, intent, generator=generator)
+
     if intent.kind == "death_save":
-        return _resolve_death_save(character, generator=generator)
-    if intent.kind == "attack":
-        result = _resolve_attack(
+        return await _resolve_death_save_turn(
+            db,
             character,
-            attacks=attack_candidates(
-                character, item_rows, spell_rows, manual_attacks
-            ),
+            campaign_id=campaign_id,
             state=state,
-            normalized=normalized,
-            monsters=monsters,
             generator=generator,
         )
-        return CombatTurnResult(
-            combat=result.combat,
-            deferred_reason=result.deferred_reason,
-            intent_kind=result.intent_kind,
-            scene_state=state,
+
+    if intent.kind not in {"attack", "cast"}:
+        return _deferred("неизвестный тип боевого хода", intent.kind)
+
+    if character.current_hp <= 0 or _character_dead(character):
+        return _deferred(
+            "персонаж без сознания или мёртв: боевые действия недоступны",
+            intent.kind,
         )
-    if intent.kind == "cast":
-        result = await _resolve_cast(
-            character,
+
+    monsters = await load_monsters(db)
+    monsters_by_key = _monsters_by_key(monsters)
+
+    if intent.kind == "attack":
+        manual_attacks = await load_character_attacks(db, character.id)
+        item_rows = await load_character_items(db, character.id)
+        spell_rows = await load_character_spells(db, character.id)
+        attacks = attack_candidates(
+            character, item_rows, spell_rows, manual_attacks
+        )
+        prepared_attack, reason = _prepare_attack(
+            normalized, attacks=attacks, state=state, monsters=monsters
+        )
+        prepared_cast: _PreparedCast | None = None
+    else:
+        spell_rows = await load_character_spells(db, character.id)
+        prepared_cast, reason = _prepare_cast(
+            normalized,
             spell_rows=spell_rows,
             state=state,
-            normalized=normalized,
             monsters=monsters,
+            character=character,
+        )
+        prepared_attack = None
+    if prepared_attack is None and prepared_cast is None:
+        return _deferred(reason or "боевой ход не распознан", intent.kind)
+
+    target = (
+        prepared_attack.target
+        if prepared_attack is not None
+        else (prepared_cast.target if prepared_cast is not None else None)
+    )
+    events: list[Any] = []
+    notes: list[str] = []
+    initiative_entries: list[InitiativeEntry] = []
+    combat = state["combat"]
+    materialized: dict[str, Any] | None = None
+
+    if combat is None:
+        if target is not None:
+            if target.statblock is not None:
+                materialized = _new_creature_from_statblock(
+                    target.statblock,
+                    matched_alias=target.creature_id,
+                )
+                state["creatures"] = {
+                    **state["creatures"],
+                    str(materialized["id"]): materialized,
+                }
+            combat = _start_combat(character, state=state, generator=generator)
+            initiative_entries = [
+                InitiativeEntry(
+                    combatant=str(entry["name"]),
+                    bonus=int(entry["bonus"]),
+                    d20=int(entry["d20"]),
+                    total=int(entry["total"]),
+                )
+                for entry in combat["order"]
+            ]
+    else:
+        if target is not None and target.statblock is not None:
+            materialized = _new_creature_from_statblock(
+                target.statblock,
+                matched_alias=target.creature_id,
+            )
+            initiative = _roll_creature_initiative(materialized, generator)
+            state["creatures"] = {
+                **state["creatures"],
+                str(materialized["id"]): materialized,
+            }
+            combat["order"] = sort_initiative_order(
+                [
+                    *combat["order"],
+                    initiative_order_entry(
+                        entity_id=str(materialized["id"]),
+                        kind="creature",
+                        name=str(materialized["name"]),
+                        d20=int(initiative["d20"]),
+                        bonus=int(initiative["bonus"]),
+                    ),
+                ]
+            )
+            initiative_entries.append(
+                InitiativeEntry(
+                    combatant=str(materialized["name"]),
+                    bonus=int(initiative["bonus"]),
+                    d20=int(initiative["d20"]),
+                    total=int(initiative["total"]),
+                )
+            )
+
+    round_now: int | None = int(combat["round"]) if combat is not None else None
+    character_died = False
+    if combat is not None:
+        pre_entries, post_entries = _split_combat_order(combat)
+        if pre_entries:
+            character_died = await _run_monster_turns(
+                db,
+                character,
+                campaign_id=campaign_id,
+                state=state,
+                entries=pre_entries,
+                monsters_by_key=monsters_by_key,
+                generator=generator,
+                events=events,
+                notes=notes,
+            )
+
+    deferred_reason: str | None = None
+    if character_died:
+        deferred_reason = "персонаж погиб до своего хода, действие пропущено"
+    else:
+        if character.current_hp <= 0:
+            deferred_reason = "персонаж без сознания, действие пропущено"
+        else:
+            if target is not None:
+                if target.creature is not None:
+                    target_creature_id = str(target.creature["id"])
+                    target_creature = target.creature
+                else:
+                    target_creature_id = str(materialized["id"])
+                    target_creature = materialized
+            else:
+                target_creature_id = ""
+                target_creature = None
+            if prepared_attack is not None:
+                _execute_attack(
+                    character,
+                    attack=prepared_attack.attack,
+                    creature_id=target_creature_id,
+                    creature=target_creature,
+                    state=state,
+                    generator=generator,
+                    events=events,
+                )
+            elif prepared_cast is not None:
+                _execute_cast(
+                    character,
+                    prepared=prepared_cast,
+                    creature_id=target_creature_id or None,
+                    creature=target_creature,
+                    state=state,
+                    monsters_by_key=monsters_by_key,
+                    generator=generator,
+                    events=events,
+                )
+        if combat is not None:
+            _, post_entries = _split_combat_order(combat)
+            if post_entries:
+                character_died = await _run_monster_turns(
+                    db,
+                    character,
+                    campaign_id=campaign_id,
+                    state=state,
+                    entries=post_entries,
+                    monsters_by_key=monsters_by_key,
+                    generator=generator,
+                    events=events,
+                    notes=notes,
+                )
+
+    combat_over = False
+    if combat is not None:
+        if character_died or _character_dead(character) or not _monsters_alive(
+            state
+        ):
+            combat_over = True
+            state["creatures"] = {}
+            state["combat"] = None
+        else:
+            state["combat"] = {**combat, "round": int(combat["round"]) + 1}
+
+    payload = CombatEvent(
+        initiative=tuple(initiative_entries),
+        events=tuple(events),
+        note="; ".join(notes) if notes else None,
+        round=round_now,
+        combat_over=True if combat_over else None,
+    ).to_payload()
+    return CombatTurnResult(
+        combat=payload,
+        deferred_reason=deferred_reason,
+        intent_kind=intent.kind,
+        scene_state=state if combat is not None else None,
+    )
+
+
+def _prepare_attack(
+    normalized: str,
+    *,
+    attacks: list[dict[str, Any]],
+    state: dict[str, Any],
+    monsters: list[MonsterStatblock],
+) -> tuple[_PreparedAttack | None, str | None]:
+    """Чистая валидация атаки: без кубика и без изменения состояния."""
+    creature_id, creature, statblock = match_creature(
+        normalized, creatures=state["creatures"], monsters=monsters
+    )
+    if creature is None and statblock is None:
+        return None, "цель боя не распознана"
+    if not attacks:
+        return None, "у персонажа нет оружия для атаки"
+    attack = match_attack(attacks, normalized)
+    if attack is None:
+        return None, "оружие атаки не распознано"
+    raw_damage = str(attack.get("damage") or "")
+    dice_expr, _ = split_damage_expression(raw_damage)
+    try:
+        parse_dice_expression(dice_expr)
+    except CharacterRulesError:
+        return None, f"не удалось разобрать урон оружия: {raw_damage}"
+    target = _TargetRef(
+        creature_id=creature_id,
+        creature=creature,
+        statblock=statblock,
+    )
+    return _PreparedAttack(attack=attack, target=target), None
+
+
+def _prepare_cast(
+    normalized: str,
+    *,
+    spell_rows: list[Any],
+    state: dict[str, Any],
+    monsters: list[MonsterStatblock],
+    character: Any,
+) -> tuple[_PreparedCast | None, str | None]:
+    """Чистая валидация заклинания: без кубика и без изменения состояния."""
+    matched = match_spell(normalized, spell_rows)
+    if matched is None:
+        return None, "заклинание не распознано"
+    spell_name, catalog = matched
+    if catalog is None:
+        return None, f"заклинание {spell_name} не связано с каталогом"
+    properties = (
+        catalog.properties if isinstance(catalog.properties, dict) else {}
+    )
+    level = int(getattr(catalog, "level", 0) or 0)
+    if level > 0 and not _peek_spell_slot(character, level):
+        return None, f"нет свободных ячеек {level}-го уровня для {spell_name}"
+    damage_structured = properties.get("damage_structured")
+    saving_throw = properties.get("saving_throw")
+    effect: str | None = None
+    if bool(properties.get("requires_attack_roll")) and isinstance(
+        damage_structured, dict
+    ):
+        effect = "attack"
+    elif saving_throw and isinstance(damage_structured, dict):
+        effect = "save"
+    elif str(catalog.name) in HEAL_SPELLS:
+        effect = "heal"
+    else:
+        return None, f"эффекты заклинания {catalog.name} пока арбитрские"
+    target: _TargetRef | None = None
+    if effect in ("attack", "save"):
+        dice_expr = str((damage_structured or {}).get("dice") or "")
+        try:
+            parse_dice_expression(dice_expr)
+        except CharacterRulesError:
+            return None, f"не удалось разобрать урон заклинания: {dice_expr}"
+        creature_id, creature, statblock = match_creature(
+            normalized, creatures=state["creatures"], monsters=monsters
+        )
+        if creature is None and statblock is None:
+            return None, "цель заклинания не распознана"
+        target = _TargetRef(
+            creature_id=creature_id,
+            creature=creature,
+            statblock=statblock,
+        )
+    else:
+        named_creature_id, named_creature, _ = match_creature(
+            normalized, creatures=state["creatures"], monsters=monsters
+        )
+        if named_creature is not None or named_creature_id:
+            return None, "лечение другого существа пока арбитрское"
+    return (
+        _PreparedCast(
+            catalog=catalog,
+            level=level,
+            effect=effect,
+            properties=properties,
+            damage_structured=(
+                damage_structured if isinstance(damage_structured, dict) else None
+            ),
+            saving_throw=str(saving_throw) if saving_throw else None,
+            target=target,
+        ),
+        None,
+    )
+
+
+def _execute_attack(
+    character: Any,
+    *,
+    attack: dict[str, Any],
+    creature_id: str,
+    creature: dict[str, Any],
+    state: dict[str, Any],
+    generator: RollGenerator,
+    events: list[Any],
+) -> None:
+    d20 = generator.roll_d20()
+    outcome = attack_outcome(
+        int(attack["attack_bonus"]),
+        d20,
+        int(creature["ac"]),
+        critical_on_nat20=True,
+    )
+    damage_rolls: tuple[DamageRoll, ...] = ()
+    damage_event = None
+    if outcome["hit"]:
+        raw_damage = str(attack.get("damage") or "")
+        dice_expr, damage_type = split_damage_expression(raw_damage)
+        roll = roll_damage(generator, dice_expr, critical=outcome["critical"])
+        roll = DamageRoll(
+            dice=roll.dice,
+            amount=roll.amount,
+            damage_type=damage_type,
+            critical=roll.critical,
+        )
+        damage_rolls = (roll,)
+        creature, damage_event = apply_damage(
+            creature,
+            roll.amount,
+            damage_type=roll.damage_type,
+        )
+        state["creatures"] = {**state["creatures"], creature_id: creature}
+    events.append(
+        AttackEvent(
+            attacker=character.name,
+            target=str(creature["name"]),
+            attack_bonus=int(attack["attack_bonus"]),
+            d20=d20,
+            dice=(d20,),
+            mode="normal",
+            target_ac=int(creature["ac"]),
+            hit=bool(outcome["hit"]),
+            critical=bool(outcome["critical"]),
+            attack_total=int(outcome["attack_total"]),
+            damage=damage_rolls,
+        )
+    )
+    if damage_event is not None:
+        events.append(damage_event)
+
+
+def _execute_cast(
+    character: Any,
+    *,
+    prepared: _PreparedCast,
+    creature_id: str | None,
+    creature: dict[str, Any] | None,
+    state: dict[str, Any],
+    monsters_by_key: dict[str, MonsterStatblock],
+    generator: RollGenerator,
+    events: list[Any],
+) -> None:
+    catalog = prepared.catalog
+    properties = prepared.properties
+    ability, spell_mod = _spell_ability_modifier(character)
+    proficiency = _proficiency(character)
+    if prepared.effect == "attack":
+        _execute_cast_attack(
+            character,
+            creature_id=creature_id,
+            creature=creature,
+            state=state,
             generator=generator,
+            proficiency=proficiency,
+            spell_mod=spell_mod,
+            damage_structured=prepared.damage_structured or {},
+            events=events,
         )
-        return CombatTurnResult(
-            combat=result.combat,
-            deferred_reason=result.deferred_reason,
-            intent_kind=result.intent_kind,
-            scene_state=state,
+    elif prepared.effect == "save":
+        statblock_saves: dict[str, Any] = {}
+        statblock = monsters_by_key.get(str((creature or {}).get("key") or ""))
+        if statblock is not None and isinstance(statblock.properties, dict):
+            statblock_saves = statblock.properties.get("saving_throws") or {}
+        _execute_cast_save(
+            character,
+            creature_id=creature_id,
+            creature=creature,
+            state=state,
+            generator=generator,
+            proficiency=proficiency,
+            spell_mod=spell_mod,
+            properties=properties,
+            damage_structured=prepared.damage_structured or {},
+            saving_throw=prepared.saving_throw or "",
+            statblock_saves=statblock_saves,
+            catalog_name=str(catalog.name),
+            events=events,
         )
-    return _deferred("неизвестный тип боевого хода", intent.kind)
+    else:
+        _execute_cast_heal(
+            character,
+            catalog_name=str(catalog.name),
+            spell_mod=spell_mod,
+            generator=generator,
+            events=events,
+        )
+    del ability
+    if prepared.level > 0:
+        _spend_spell_slot(character, prepared.level)
+    data = _character_data(character)
+    if bool(properties.get("concentration")):
+        previous = data.get("concentration")
+        if isinstance(previous, dict) and previous.get("name"):
+            events.append(
+                ConcentrationBreakEvent(
+                    actor=character.name,
+                    spell=str(previous.get("name")),
+                )
+            )
+        character.data = {
+            **data,
+            "concentration": {
+                "catalog_item_id": str(catalog.id),
+                "name": str(catalog.name),
+            },
+        }
+
+
+def _execute_cast_attack(
+    character: Any,
+    *,
+    creature_id: str | None,
+    creature: dict[str, Any] | None,
+    state: dict[str, Any],
+    generator: RollGenerator,
+    proficiency: int,
+    spell_mod: int,
+    damage_structured: dict[str, Any],
+    events: list[Any],
+) -> None:
+    if creature is None or creature_id is None:
+        return
+    attack_bonus = proficiency + spell_mod
+    d20 = generator.roll_d20()
+    outcome = attack_outcome(
+        attack_bonus,
+        d20,
+        int(creature["ac"]),
+        critical_on_nat20=True,
+    )
+    damage_rolls: tuple[DamageRoll, ...] = ()
+    damage_event = None
+    if outcome["hit"]:
+        dice_expr = str(damage_structured.get("dice") or "")
+        roll = roll_damage(
+            generator,
+            dice_expr,
+            critical=outcome["critical"],
+        )
+        roll = DamageRoll(
+            dice=roll.dice,
+            amount=roll.amount,
+            damage_type=damage_structured.get("type"),
+            critical=roll.critical,
+        )
+        damage_rolls = (roll,)
+        creature, damage_event = apply_damage(
+            creature,
+            roll.amount,
+            damage_type=roll.damage_type,
+        )
+        state["creatures"] = {**state["creatures"], creature_id: creature}
+    events.append(
+        AttackEvent(
+            attacker=character.name,
+            target=str(creature["name"]),
+            attack_bonus=attack_bonus,
+            d20=d20,
+            dice=(d20,),
+            mode="normal",
+            target_ac=int(creature["ac"]),
+            hit=bool(outcome["hit"]),
+            critical=bool(outcome["critical"]),
+            attack_total=int(outcome["attack_total"]),
+            damage=damage_rolls,
+        )
+    )
+    if damage_event is not None:
+        events.append(damage_event)
+
+
+def _execute_cast_save(
+    character: Any,
+    *,
+    creature_id: str | None,
+    creature: dict[str, Any] | None,
+    state: dict[str, Any],
+    generator: RollGenerator,
+    proficiency: int,
+    spell_mod: int,
+    properties: dict[str, Any],
+    damage_structured: dict[str, Any],
+    saving_throw: str,
+    statblock_saves: dict[str, Any],
+    catalog_name: str,
+    events: list[Any],
+) -> None:
+    del character
+    if creature is None or creature_id is None:
+        return
+    dc = 8 + proficiency + spell_mod
+    d20 = generator.roll_d20()
+    modifier = int(statblock_saves.get(saving_throw, 0))
+    success = d20 + modifier >= dc
+    damage_rolls: tuple[DamageRoll, ...] = ()
+    if not success:
+        dice_expr = str(damage_structured.get("dice") or "")
+        roll = roll_damage(generator, dice_expr)
+        roll = DamageRoll(
+            dice=roll.dice,
+            amount=roll.amount,
+            damage_type=damage_structured.get("type"),
+            critical=False,
+        )
+        if properties.get("save_effect") == "half":
+            roll = DamageRoll(
+                dice=roll.dice,
+                amount=max(roll.amount // 2, 0),
+                damage_type=roll.damage_type,
+                critical=False,
+            )
+        damage_rolls = (roll,)
+        creature, damage_event = apply_damage(
+            creature,
+            roll.amount,
+            damage_type=roll.damage_type,
+        )
+        state["creatures"] = {**state["creatures"], creature_id: creature}
+        events.append(damage_event)
+        for condition_key in properties.get("conditions_on_fail") or []:
+            creature_conditions, _ = upsert_condition(
+                creature.get("conditions") or {},
+                condition_key=condition_key,
+                source=catalog_name,
+            )
+            creature = {**creature, "conditions": creature_conditions}
+            state["creatures"] = {
+                **state["creatures"],
+                creature_id: creature,
+            }
+            events.append(
+                ConditionEvent(
+                    target=str(creature["name"]),
+                    condition=condition_key,
+                    source=catalog_name,
+                )
+            )
+    save_event = SaveEvent(
+        actor=str(creature["name"]),
+        ability=saving_throw,
+        dc=dc,
+        d20=d20,
+        modifier=modifier,
+        success=success,
+        save_total=d20 + modifier,
+        damage=damage_rolls,
+        save_effect=properties.get("save_effect"),
+    )
+    events.append(save_event)
+
+
+def _execute_cast_heal(
+    character: Any,
+    *,
+    catalog_name: str,
+    spell_mod: int,
+    generator: RollGenerator,
+    events: list[Any],
+) -> None:
+    dice_expr = str(HEAL_SPELLS[catalog_name]["dice"])
+    roll = roll_damage(generator, dice_expr)
+    amount = roll.amount + spell_mod
+    hp_before = int(character.current_hp)
+    character_state = _character_state(character)
+    updated, heal_event = apply_heal(character_state, amount)
+    _apply_character_state(character, updated)
+    events.append(
+        HealEvent(
+            target=character.name,
+            amount=heal_event.amount,
+            hp_before=heal_event.hp_before,
+            hp_after=heal_event.hp_after,
+        )
+    )
+    if hp_before == 0 and heal_event.hp_after > 0:
+        data = _character_data(character)
+        if data.get("death_saves"):
+            character.data = {
+                **data,
+                "death_saves": {
+                    "successes": 0,
+                    "failures": 0,
+                    "stable": False,
+                    "dead": False,
+                },
+            }
+
+
+async def _resolve_death_save_turn(
+    db: AsyncSession,
+    character: Any,
+    *,
+    campaign_id: Any,
+    state: dict[str, Any],
+    generator: RollGenerator,
+) -> CombatTurnResult:
+    data = _character_data(character)
+    death_saves = data.get("death_saves") or {}
+    if character.current_hp > 0:
+        return _deferred(
+            "персонаж в сознании, спасброски от смерти не нужны", "death_save"
+        )
+    if bool(death_saves.get("stable")) or bool(death_saves.get("dead")):
+        return _deferred(
+            "персонаж стабилен или мёртв: спасброски от смерти не нужны",
+            "death_save",
+        )
+    combat = state["combat"]
+    events: list[Any] = []
+    notes: list[str] = []
+    round_now: int | None = None
+    died_in_monster_turns = False
+    character_died = False
+    monsters_by_key: dict[str, MonsterStatblock] = {}
+    pre_entries: list[dict[str, Any]] = []
+    post_entries: list[dict[str, Any]] = []
+    if combat is not None:
+        round_now = int(combat["round"])
+        monsters_by_key = _monsters_by_key(await load_monsters(db))
+        pre_entries, post_entries = _split_combat_order(combat)
+        if pre_entries:
+            died_in_monster_turns = await _run_monster_turns(
+                db,
+                character,
+                campaign_id=campaign_id,
+                state=state,
+                entries=pre_entries,
+                monsters_by_key=monsters_by_key,
+                generator=generator,
+                events=events,
+                notes=notes,
+            )
+            character_died = died_in_monster_turns
+    if not character_died:
+        current_data = _character_data(character)
+        current_saves = current_data.get("death_saves") or {}
+        d20 = generator.roll_d20()
+        try:
+            new_state, save_result = resolve_death_save(
+                d20=d20,
+                successes=int(current_saves.get("successes", 0)),
+                failures=int(current_saves.get("failures", 0)),
+                stable=bool(current_saves.get("stable", False)),
+                dead=bool(current_saves.get("dead", False)),
+            )
+        except CharacterRulesError as exc:
+            return _deferred(str(exc), "death_save")
+        event = DeathSaveEvent(
+            actor=character.name,
+            d20=save_result.d20,
+            outcome=save_result.outcome,
+            successes=save_result.successes,
+            failures=save_result.failures,
+            stable=save_result.stable,
+            dead=save_result.dead,
+            hp_regained=save_result.hp_regained,
+        )
+        if event.hp_regained:
+            character.current_hp = 1
+        character.data = {**current_data, "death_saves": new_state}
+        events.append(event)
+        if event.dead:
+            character_died = True
+        elif combat is not None and post_entries:
+            character_died = await _run_monster_turns(
+                db,
+                character,
+                campaign_id=campaign_id,
+                state=state,
+                entries=post_entries,
+                monsters_by_key=monsters_by_key,
+                generator=generator,
+                events=events,
+                notes=notes,
+            )
+    combat_over = False
+    if combat is not None:
+        if character_died or not _monsters_alive(state):
+            combat_over = True
+            state["creatures"] = {}
+            state["combat"] = None
+        else:
+            state["combat"] = {**combat, "round": int(combat["round"]) + 1}
+    payload = CombatEvent(
+        events=tuple(events),
+        note="; ".join(notes) if notes else None,
+        round=round_now,
+        combat_over=True if combat_over else None,
+    ).to_payload()
+    return CombatTurnResult(
+        combat=payload,
+        deferred_reason=(
+            "персонаж погиб от ударов монстров до спасброска"
+            if died_in_monster_turns
+            else None
+        ),
+        intent_kind="death_save",
+        scene_state=state if combat is not None else None,
+    )
 
 
 def _resolve_rest(
@@ -410,508 +1589,6 @@ def _resolve_rest(
             intent_kind="rest",
         )
     return _deferred("не уточнено, какой отдых", "rest")
-
-
-def _resolve_death_save(
-    character: Any,
-    *,
-    generator: RollGenerator,
-) -> CombatTurnResult:
-    data = character.data if isinstance(character.data, dict) else {}
-    death_saves = data.get("death_saves") or {}
-    if character.current_hp > 0:
-        return _deferred("персонаж в сознании, спасброски от смерти не нужны", "death_save")
-    d20 = generator.roll_d20()
-    try:
-        state, event = resolve_death_save(
-            d20=d20,
-            successes=int(death_saves.get("successes", 0)),
-            failures=int(death_saves.get("failures", 0)),
-            stable=bool(death_saves.get("stable", False)),
-            dead=bool(death_saves.get("dead", False)),
-        )
-    except CharacterRulesError as exc:
-        return _deferred(str(exc), "death_save")
-    event = DeathSaveEvent(
-        actor=character.name,
-        d20=event.d20,
-        outcome=event.outcome,
-        successes=event.successes,
-        failures=event.failures,
-        stable=event.stable,
-        dead=event.dead,
-        hp_regained=event.hp_regained,
-    )
-    if event.hp_regained:
-        character.current_hp = 1
-    updated_data = dict(data)
-    updated_data["death_saves"] = state
-    character.data = updated_data
-    return CombatTurnResult(
-        combat=CombatEvent(events=(event,)).to_payload(),
-        deferred_reason=None,
-        intent_kind="death_save",
-    )
-
-
-def _resolve_attack(
-    character: Any,
-    *,
-    attacks: list[dict[str, Any]],
-    state: dict[str, Any],
-    normalized: str,
-    monsters: list[MonsterStatblock],
-    generator: RollGenerator,
-) -> CombatTurnResult:
-    creatures = state["creatures"]
-    creature_id, creature, statblock = match_creature(
-        normalized, creatures=creatures, monsters=monsters
-    )
-    initiative_entries: list[InitiativeEntry] = []
-    if creature is None and statblock is None:
-        return _deferred("цель боя не распознана", "attack")
-    if creature is None:
-        properties = (
-            statblock.properties
-            if isinstance(statblock.properties, dict)
-            else {}
-        )
-        matched_alias = creature_id.strip()
-        display_name = (
-            matched_alias[:1].upper() + matched_alias[1:]
-            if matched_alias
-            else statblock.name
-        )
-        d20 = generator.roll_d20()
-        bonus = int(properties.get("initiative", 0))
-        creature = creature_state_from_statblock(
-            {
-                "key": statblock.key,
-                "name": statblock.name,
-                "ac": properties.get("ac"),
-                "hp": properties.get("hp"),
-                "initiative": bonus,
-            },
-            instance_id=creature_instance_id(),
-            display_name=display_name,
-        )
-        creature_id = creature["id"]
-        creatures = {**creatures, creature_id: creature}
-        initiative_entries.append(
-            InitiativeEntry(
-                combatant=creature["name"],
-                bonus=bonus,
-                d20=d20,
-                total=d20 + bonus,
-            )
-        )
-        creature["initiative"] = {
-            "d20": d20,
-            "bonus": bonus,
-            "total": d20 + bonus,
-        }
-
-    attacks_list = attacks
-    if not attacks_list:
-        return _deferred("у персонажа нет оружия для атаки", "attack")
-    attack = match_attack(attacks_list, normalized)
-    if attack is None:
-        return _deferred("оружие атаки не распознано", "attack")
-
-    d20 = generator.roll_d20()
-    outcome = attack_outcome(
-        int(attack["attack_bonus"]),
-        d20,
-        int(creature["ac"]),
-        critical_on_nat20=True,
-    )
-    damage_rolls: tuple[DamageRoll, ...] = ()
-    if outcome["hit"]:
-        raw_damage = str(attack.get("damage") or "")
-        dice_expr, damage_type = split_damage_expression(raw_damage)
-        try:
-            roll = roll_damage(
-                generator, dice_expr, critical=outcome["critical"]
-            )
-        except CharacterRulesError:
-            return _deferred(
-                f"не удалось разобрать урон оружия: {raw_damage}", "attack"
-            )
-        roll = DamageRoll(
-            dice=roll.dice,
-            amount=roll.amount,
-            damage_type=damage_type,
-            critical=roll.critical,
-        )
-        damage_rolls = (roll,)
-        creature, damage_event = apply_damage(
-            creature,
-            roll.amount,
-            damage_type=roll.damage_type,
-        )
-        creatures = {**creatures, creature_id: creature}
-    else:
-        damage_event = None
-
-    attack_event = AttackEvent(
-        attacker=character.name,
-        target=creature["name"],
-        attack_bonus=int(attack["attack_bonus"]),
-        d20=d20,
-        dice=(d20,),
-        mode="normal",
-        target_ac=int(creature["ac"]),
-        hit=outcome["hit"],
-        critical=outcome["critical"],
-        attack_total=outcome["attack_total"],
-        damage=damage_rolls,
-    )
-    events: tuple[Any, ...] = (attack_event,)
-    if damage_event is not None:
-        events = (*events, damage_event)
-    state["creatures"] = creatures
-    payload = CombatEvent(
-        initiative=tuple(initiative_entries),
-        events=events,
-    ).to_payload()
-    return CombatTurnResult(
-        combat=payload,
-        deferred_reason=None,
-        intent_kind="attack",
-    )
-
-
-async def _resolve_cast(
-    character: Any,
-    *,
-    spell_rows: list[Any],
-    state: dict[str, Any],
-    normalized: str,
-    monsters: list[MonsterStatblock],
-    generator: RollGenerator,
-) -> CombatTurnResult:
-    character_spells = spell_rows
-    matched = match_spell(normalized, character_spells)
-    if matched is None:
-        return _deferred("заклинание не распознано", "cast")
-    spell_name, catalog = matched
-    if catalog is None:
-        return _deferred(
-            f"заклинание {spell_name} не связано с каталогом", "cast"
-        )
-    properties = (
-        catalog.properties if isinstance(catalog.properties, dict) else {}
-    )
-    level = int(getattr(catalog, "level", 0) or 0)
-    if level > 0 and not _peek_spell_slot(character, level):
-        return _deferred(
-            f"нет свободных ячеек {level}-го уровня для {spell_name}", "cast"
-        )
-
-    ability, spell_mod = _spell_ability_modifier(character)
-    proficiency = _proficiency(character)
-    events: list[Any] = []
-
-    damage_structured = properties.get("damage_structured")
-    saving_throw = properties.get("saving_throw")
-    requires_attack = bool(properties.get("requires_attack_roll"))
-
-    if requires_attack and isinstance(damage_structured, dict):
-        resolution = _cast_attack_roll(
-            character,
-            state=state,
-            normalized=normalized,
-            monsters=monsters,
-            generator=generator,
-            ability=ability,
-            spell_mod=spell_mod,
-            proficiency=proficiency,
-            damage_structured=damage_structured,
-            spell_name=str(catalog.name),
-        )
-        if resolution is None:
-            return _deferred("цель заклинания не распознана", "cast")
-        attack_event, extra_events = resolution
-        events.append(attack_event)
-        events.extend(extra_events)
-    elif saving_throw and isinstance(damage_structured, dict):
-        resolution = await _cast_save(
-            character,
-            state=state,
-            normalized=normalized,
-            monsters=monsters,
-            generator=generator,
-            proficiency=proficiency,
-            spell_mod=spell_mod,
-            properties=properties,
-            damage_structured=damage_structured,
-            saving_throw=str(saving_throw),
-            catalog_name=str(catalog.name),
-        )
-        if resolution is None:
-            return _deferred("цель заклинания не распознана", "cast")
-        events.extend(resolution)
-    elif str(catalog.name) in HEAL_SPELLS:
-        named_creature_id, named_creature, _ = match_creature(
-            normalized,
-            creatures=state["creatures"],
-            monsters=monsters,
-        )
-        if named_creature is not None or named_creature_id:
-            return _deferred(
-                "лечение другого существа пока арбитрское", "cast"
-            )
-        dice_expr = str(HEAL_SPELLS[str(catalog.name)]["dice"])
-        try:
-            roll = roll_damage(generator, dice_expr)
-        except CharacterRulesError:
-            return _deferred(
-                f"не удалось разобрать лечение: {dice_expr}", "cast"
-            )
-        amount = roll.amount + spell_mod
-        character_state = _character_state(character)
-        updated, heal_event = apply_heal(character_state, amount)
-        _apply_character_state(character, updated)
-        events.append(
-            HealEvent(
-                target=character.name,
-                amount=heal_event.amount,
-                hp_before=heal_event.hp_before,
-                hp_after=heal_event.hp_after,
-            )
-        )
-    else:
-        return _deferred(
-            f"эффекты заклинания {catalog.name} пока арбитрские", "cast"
-        )
-
-    if level > 0:
-        _spend_spell_slot(character, level)
-    data = character.data if isinstance(character.data, dict) else {}
-    if bool(properties.get("concentration")):
-        previous = data.get("concentration")
-        if isinstance(previous, dict) and previous.get("name"):
-            events.append(
-                ConcentrationBreakEvent(
-                    actor=character.name,
-                    spell=str(previous.get("name")),
-                )
-            )
-        character.data = {
-            **data,
-            "concentration": {
-                "catalog_item_id": str(catalog.id),
-                "name": str(catalog.name),
-            },
-        }
-    return CombatTurnResult(
-        combat=CombatEvent(events=tuple(events)).to_payload(),
-        deferred_reason=None,
-        intent_kind="cast",
-    )
-
-
-def _ensure_creature(
-    state: dict[str, Any],
-    normalized: str,
-    monsters: list[MonsterStatblock],
-    generator: RollGenerator,
-    statblock_saves_out: dict[str, dict[str, Any]] | None = None,
-) -> tuple[str, dict[str, Any], MonsterStatblock | None] | None:
-    creature_id, creature, statblock = match_creature(
-        normalized, creatures=state["creatures"], monsters=monsters
-    )
-    if creature is None and statblock is None:
-        return None
-    if creature is None:
-        sp = (
-            statblock.properties
-            if isinstance(statblock.properties, dict)
-            else {}
-        )
-        matched_alias = creature_id.strip()
-        display_name = (
-            matched_alias[:1].upper() + matched_alias[1:]
-            if matched_alias
-            else statblock.name
-        )
-        creature = creature_state_from_statblock(
-            {
-                "key": statblock.key,
-                "name": statblock.name,
-                "ac": sp.get("ac"),
-                "hp": sp.get("hp"),
-                "initiative": sp.get("initiative"),
-            },
-            instance_id=creature_instance_id(),
-            display_name=display_name,
-        )
-        creature_id = creature["id"]
-        d20 = generator.roll_d20()
-        bonus = int(sp.get("initiative", 0))
-        creature["initiative"] = {"d20": d20, "bonus": bonus, "total": d20 + bonus}
-        state["creatures"] = {**state["creatures"], creature_id: creature}
-    if statblock_saves_out is not None and statblock is not None:
-        sp = statblock.properties if isinstance(statblock.properties, dict) else {}
-        statblock_saves_out["saves"] = sp.get("saving_throws") or {}
-    return creature_id, creature, statblock
-
-
-def _cast_attack_roll(
-    character: Any,
-    *,
-    state: dict[str, Any],
-    normalized: str,
-    monsters: list[MonsterStatblock],
-    generator: RollGenerator,
-    ability: str,
-    spell_mod: int,
-    proficiency: int,
-    damage_structured: dict[str, Any],
-    spell_name: str,
-) -> tuple[AttackEvent, list[Any]] | None:
-    del ability, spell_name
-    resolved = _ensure_creature(state, normalized, monsters, generator)
-    if resolved is None:
-        return None
-    creature_id, creature, _ = resolved
-    attack_bonus = proficiency + spell_mod
-    d20 = generator.roll_d20()
-    outcome = attack_outcome(
-        attack_bonus,
-        d20,
-        int(creature["ac"]),
-        critical_on_nat20=True,
-    )
-    damage_rolls: tuple[DamageRoll, ...] = ()
-    extra_events: list[Any] = []
-    if outcome["hit"]:
-        dice_expr = str(damage_structured.get("dice") or "")
-        try:
-            roll = roll_damage(
-                generator,
-                dice_expr,
-                critical=outcome["critical"],
-            )
-        except CharacterRulesError:
-            return None
-        roll = DamageRoll(
-            dice=roll.dice,
-            amount=roll.amount,
-            damage_type=damage_structured.get("type"),
-            critical=roll.critical,
-        )
-        damage_rolls = (roll,)
-        creature, damage_event = apply_damage(
-            creature,
-            roll.amount,
-            damage_type=roll.damage_type,
-        )
-        state["creatures"] = {**state["creatures"], creature_id: creature}
-        extra_events.append(damage_event)
-    attack_event = AttackEvent(
-        attacker=character.name,
-        target=creature["name"],
-        attack_bonus=attack_bonus,
-        d20=d20,
-        dice=(d20,),
-        mode="normal",
-        target_ac=int(creature["ac"]),
-        hit=outcome["hit"],
-        critical=outcome["critical"],
-        attack_total=outcome["attack_total"],
-        damage=damage_rolls,
-    )
-    return attack_event, extra_events
-
-
-async def _cast_save(
-    character: Any,
-    *,
-    state: dict[str, Any],
-    normalized: str,
-    monsters: list[MonsterStatblock],
-    generator: RollGenerator,
-    proficiency: int,
-    spell_mod: int,
-    properties: dict[str, Any],
-    damage_structured: dict[str, Any],
-    saving_throw: str,
-    catalog_name: str,
-) -> list[Any] | None:
-    del character
-    saves_out: dict[str, dict[str, Any]] = {}
-    resolved = _ensure_creature(
-        state, normalized, monsters, generator, statblock_saves_out=saves_out
-    )
-    if resolved is None:
-        return None
-    creature_id, creature, _ = resolved
-    statblock_saves = saves_out.get("saves") or {}
-    dc = 8 + proficiency + spell_mod
-    d20 = generator.roll_d20()
-    modifier = int(statblock_saves.get(saving_throw, 0))
-    success = d20 + modifier >= dc
-    damage_rolls: tuple[DamageRoll, ...] = ()
-    events: list[Any] = []
-    if not success:
-        dice_expr = str(damage_structured.get("dice") or "")
-        try:
-            roll = roll_damage(generator, dice_expr)
-        except CharacterRulesError:
-            return None
-        roll = DamageRoll(
-            dice=roll.dice,
-            amount=roll.amount,
-            damage_type=damage_structured.get("type"),
-            critical=False,
-        )
-        if properties.get("save_effect") == "half":
-            roll = DamageRoll(
-                dice=roll.dice,
-                amount=max(roll.amount // 2, 0),
-                damage_type=roll.damage_type,
-                critical=False,
-            )
-        damage_rolls = (roll,)
-        creature, damage_event = apply_damage(
-            creature,
-            roll.amount,
-            damage_type=roll.damage_type,
-        )
-        state["creatures"] = {**state["creatures"], creature_id: creature}
-        events.append(damage_event)
-        for condition_key in properties.get("conditions_on_fail") or []:
-            creature_conditions, _ = upsert_condition(
-                creature.get("conditions") or {},
-                condition_key=condition_key,
-                source=catalog_name,
-            )
-            creature = {**creature, "conditions": creature_conditions}
-            state["creatures"] = {
-                **state["creatures"],
-                creature_id: creature,
-            }
-            events.append(
-                ConditionEvent(
-                    target=creature["name"],
-                    condition=condition_key,
-                    source=catalog_name,
-                )
-            )
-    save_event = SaveEvent(
-        actor=creature["name"],
-        ability=saving_throw,
-        dc=dc,
-        d20=d20,
-        modifier=modifier,
-        success=success,
-        save_total=d20 + modifier,
-        damage=damage_rolls,
-        save_effect=properties.get("save_effect"),
-    )
-    events.append(save_event)
-    return events
 
 
 def _peek_spell_slot(character: Any, level: int) -> bool:
@@ -985,4 +1662,9 @@ def allowed_numbers_from_events(combat: dict[str, Any] | None) -> set[int]:
         walk(entry)
     for event in combat.get("events") or []:
         walk(event)
+    round_number = combat.get("round")
+    if isinstance(round_number, int) and not isinstance(round_number, bool):
+        numbers.add(round_number)
+    if isinstance(combat.get("note"), str):
+        walk(combat["note"])
     return numbers

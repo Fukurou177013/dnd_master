@@ -309,7 +309,81 @@ def test_scene_state_normalization_drops_invalid_entries() -> None:
         "opposition": None,
         "hidden_total": None,
         "creatures": {},
+        "combat": None,
     }
+
+
+def test_scene_state_combat_block_validation() -> None:
+    valid = {
+        "round": 2,
+        "order": [
+            {
+                "id": "c-abc",
+                "kind": "creature",
+                "name": "Гоблин",
+                "d20": 16,
+                "bonus": 2,
+                "total": 18,
+            },
+            {
+                "id": "character",
+                "kind": "character",
+                "name": "Ariel",
+                "d20": 14,
+                "bonus": 2,
+                "total": 16,
+            },
+        ],
+    }
+    normalized = normalize_scene_state({"combat": valid})
+    assert normalized["combat"] == valid
+
+    broken_blocks = [
+        "not-a-dict",
+        {},
+        {"round": 0, "order": []},
+        {"round": 1, "order": "not-a-list"},
+        {"round": 1, "order": [{"id": "c-1", "kind": "monster", "name": "X",
+                                "d20": 10, "bonus": 0, "total": 10}]},
+        {"round": 1, "order": [{"id": "", "kind": "creature", "name": "X",
+                                "d20": 10, "bonus": 0, "total": 10}]},
+        {"round": 1, "order": [{"id": "c-1", "kind": "creature", "name": "X",
+                                "d20": 21, "bonus": 0, "total": 21}]},
+        {"round": 1, "order": [{"id": "c-1", "kind": "creature", "name": "X",
+                                "d20": 10, "bonus": 2, "total": 11}]},
+        {"round": 1, "order": [
+            {"id": "c-1", "kind": "creature", "name": "X",
+             "d20": 10, "bonus": 0, "total": 10},
+            {"id": "c-1", "kind": "creature", "name": "Y",
+             "d20": 11, "bonus": 0, "total": 11},
+        ]},
+    ]
+    for block in broken_blocks:
+        assert normalize_scene_state({"combat": block})["combat"] is None
+
+
+def test_scene_state_combat_block_survives_turn_effects() -> None:
+    combat = {
+        "round": 1,
+        "order": [
+            {"id": "character", "kind": "character", "name": "Ariel",
+             "d20": 15, "bonus": 2, "total": 17},
+        ],
+    }
+    scene = {"dc_overrides": {}, "combat": combat}
+    hide_decision = decide_check(
+        detect_turn_intent("Я прячусь."),
+        scene,
+        {},
+    )
+    assert hide_decision is not None
+    updated = apply_turn_scene_effects(
+        scene,
+        decision=hide_decision,
+        roll={"success": True, "total": 20},
+    )
+    assert updated["combat"] == combat
+    assert updated["hidden_total"] == 20
 
 
 def test_hidden_total_is_clamped_to_dc_range() -> None:

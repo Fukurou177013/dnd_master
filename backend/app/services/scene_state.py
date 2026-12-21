@@ -19,6 +19,7 @@ DEFAULT_SCENE_STATE: dict[str, Any] = {
     "opposition": None,
     "hidden_total": None,
     "creatures": {},
+    "combat": None,
 }
 
 

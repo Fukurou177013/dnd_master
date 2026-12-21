@@ -566,6 +566,13 @@ select:disabled {
   line-height: 1.35;
 }
 
+.combat-card .combat-over {
+  font-size: 0.78rem;
+  color: #e2a58c;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
 .tag-danger {
   border-color: #a33;
   color: #c96;

@@ -202,12 +202,70 @@ def _valid_creature(value: Any) -> dict[str, Any] | None:
     }
 
 
+COMBAT_KINDS = ("character", "creature")
+COMBAT_MAX_ROUNDS = 1000
+
+
+def _valid_combat_entry(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    entity_id = value.get("id")
+    if not isinstance(entity_id, str) or not entity_id.strip():
+        return None
+    kind = value.get("kind")
+    if kind not in COMBAT_KINDS:
+        return None
+    name = value.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name) > 100:
+        return None
+    d20 = value.get("d20")
+    bonus = value.get("bonus")
+    total = value.get("total")
+    if not (
+        _valid_int(d20, 1, 20)
+        and _valid_int(bonus, -10, 30)
+        and _valid_int(total, -9, 50)
+    ):
+        return None
+    if d20 + bonus != total:
+        return None
+    return {
+        "id": entity_id,
+        "kind": kind,
+        "name": name.strip(),
+        "d20": d20,
+        "bonus": bonus,
+        "total": total,
+    }
+
+
+def _validate_combat(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    round_number = value.get("round")
+    if not _valid_int(round_number, 1, COMBAT_MAX_ROUNDS):
+        return None
+    order = value.get("order")
+    if not isinstance(order, list):
+        return None
+    entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for entry in order:
+        cleaned = _valid_combat_entry(entry)
+        if cleaned is None or cleaned["id"] in seen_ids:
+            return None
+        seen_ids.add(cleaned["id"])
+        entries.append(cleaned)
+    return {"round": round_number, "order": entries}
+
+
 def normalize_scene_state(raw: Any) -> dict[str, Any]:
     normalized: dict[str, Any] = {
         "dc_overrides": {},
         "opposition": None,
         "hidden_total": None,
         "creatures": {},
+        "combat": None,
     }
     if not isinstance(raw, dict):
         return normalized
@@ -231,6 +289,7 @@ def normalize_scene_state(raw: Any) -> dict[str, Any]:
             cleaned = _valid_creature(value)
             if cleaned is not None:
                 normalized["creatures"][key] = cleaned
+    normalized["combat"] = _validate_combat(raw.get("combat"))
     return normalized
 
 

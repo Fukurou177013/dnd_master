@@ -195,6 +195,31 @@ class DeathSaveEvent:
 
 
 @dataclass(frozen=True)
+class DeathSaveFailureEvent:
+    actor: str
+    source: str
+    failures_added: int
+    successes: int
+    failures: int
+    dead: bool
+
+    @property
+    def type(self) -> str:
+        return "death_save_failure"
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "actor": self.actor,
+            "source": self.source,
+            "failures_added": self.failures_added,
+            "successes": self.successes,
+            "failures": self.failures,
+            "dead": self.dead,
+        }
+
+
+@dataclass(frozen=True)
 class ConditionEvent:
     target: str
     condition: str
@@ -333,6 +358,8 @@ class CombatEvent:
     events: tuple[Any, ...] = ()
     version: int = COMBAT_EVENT_VERSION
     note: str | None = None
+    round: int | None = None
+    combat_over: bool | None = None
 
     @property
     def type(self) -> str:
@@ -347,6 +374,10 @@ class CombatEvent:
         }
         if self.note is not None:
             payload["note"] = self.note
+        if self.round is not None:
+            payload["round"] = self.round
+        if self.combat_over is not None:
+            payload["combat_over"] = self.combat_over
         return payload
 
 

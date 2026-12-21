@@ -186,6 +186,19 @@ function combatEventLines(event: CombatEvent): string[] {
         `Спасбросок от смерти: d20 ${event.d20} — ${outcome} (успехи ${event.successes}/3, провалы ${event.failures}/3)`,
       ];
     }
+    case "death_save_failure": {
+      if (!event.failures_added) {
+        return [
+          `Массивный урон: мгновенная смерть (${event.source ?? "неизвестный источник"})`,
+        ];
+      }
+      const outcome = event.dead
+        ? "персонаж погиб"
+        : `провалы ${event.failures}/3`;
+      return [
+        `Провал спасброска от смерти без броска: +${event.failures_added} (${event.source}) — ${outcome}`,
+      ];
+    }
     case "condition":
       return [
         `Состояние «${event.condition}» на ${event.target} (источник: ${event.source})`,
@@ -290,8 +303,18 @@ function buildLogText(
       }
     }
     if (message.combat) {
-      lines.push("", "Бой (рассчитано сервером)");
+      lines.push(
+        "",
+        `Бой (рассчитано сервером)${
+          message.combat.round !== undefined
+            ? ` · раунд ${message.combat.round}`
+            : ""
+        }`,
+      );
       lines.push(...combatCardLines(message.combat));
+      if (message.combat.combat_over) {
+        lines.push("Бой завершён");
+      }
     }
     if (message.sources.length > 0) {
       lines.push("", `Источники SRD (${message.sources.length})`);
@@ -788,12 +811,15 @@ function CombatCard({ combat }: { combat: CombatPayload }) {
   }
   return (
     <div className="combat-card" title="Боевые события рассчитаны сервером">
-      <strong>Бой</strong>
+      <strong>
+        Бой{combat.round !== undefined ? ` · раунд ${combat.round}` : ""}
+      </strong>
       <ul>
         {lines.map((line, index) => (
           <li key={`${line}-${index}`}>{line}</li>
         ))}
       </ul>
+      {combat.combat_over && <span className="combat-over">Бой завершён</span>}
     </div>
   );
 }

@@ -339,3 +339,103 @@ def creature_state_from_statblock(
         "initiative_bonus": int(statblock.get("initiative", 0)),
         "conditions": {},
     }
+
+
+def initiative_order_entry(
+    *,
+    entity_id: str,
+    kind: str,
+    name: str,
+    d20: int,
+    bonus: int,
+) -> dict[str, Any]:
+    if kind not in ("character", "creature"):
+        raise CharacterRulesError(f"Недопустимый тип бойца: {kind}")
+    if not NAT1 <= d20 <= NAT20:
+        raise CharacterRulesError("Значение d20 вне диапазона")
+    return {
+        "id": entity_id,
+        "kind": kind,
+        "name": name,
+        "d20": d20,
+        "bonus": bonus,
+        "total": d20 + bonus,
+    }
+
+
+def sort_initiative_order(
+    order: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Порядок инициативы: итог по убыванию, бонус по убыванию, имя по возрастанию."""
+    return sorted(
+        order,
+        key=lambda entry: (
+            -int(entry["total"]),
+            -int(entry["bonus"]),
+            str(entry["name"]),
+        ),
+    )
+
+
+def choose_advantage_d20(first: int, second: int) -> int:
+    if not (NAT1 <= first <= NAT20 and NAT1 <= second <= NAT20):
+        raise CharacterRulesError("Значение d20 вне диапазона")
+    return max(first, second)
+
+
+def damage_kills_instantly(
+    *,
+    hp_before: int,
+    damage_amount: int,
+    temp_hp_before: int,
+    max_hp: int,
+) -> bool:
+    """Мгновенная смерть по канону 5.2.1: остаточный урон при падении до 0
+    не меньше максимума хитов, либо урон по существу с 0 хитов не меньше
+    максимума хитов."""
+    if hp_before > 0:
+        carried = damage_amount - max(temp_hp_before, 0) - hp_before
+        return carried >= max_hp
+    return damage_amount >= max_hp
+
+
+def death_save_failures_from_damage(
+    *,
+    damage_critical: bool,
+    successes: int,
+    failures: int,
+    stable: bool,
+    dead: bool,
+) -> tuple[dict[str, Any], int]:
+    """Урон по персонажу с 0 хитов: провал без броска (крит — два провала).
+    Стабильный персонаж при уроне снова начинает умирать."""
+    if dead:
+        return (
+            {
+                "successes": successes,
+                "failures": failures,
+                "stable": stable,
+                "dead": True,
+            },
+            0,
+        )
+    added = 2 if damage_critical else 1
+    if stable:
+        stable = False
+        successes = 0
+        failures = 0
+    failures += added
+    dead = failures >= 3
+    if dead:
+        successes = 0
+        failures = 0
+        stable = False
+    return (
+        {
+            "successes": successes,
+            "failures": failures,
+            "stable": stable,
+            "dead": dead,
+        },
+        added,
+    )

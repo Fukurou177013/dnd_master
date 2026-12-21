@@ -492,6 +492,7 @@ export interface CombatEvent {
     | "heal"
     | "temp_hp"
     | "death_save"
+    | "death_save_failure"
     | "condition"
     | "concentration_save"
     | "concentration_break"
@@ -527,6 +528,7 @@ export interface CombatEvent {
   outcome?: string;
   successes?: number;
   failures?: number;
+  failures_added?: number;
   stable?: boolean;
   hp_regained?: number;
   condition?: string;
@@ -543,6 +545,9 @@ export interface CombatPayload {
   kind: "combat";
   initiative: CombatInitiativeEntry[];
   events: CombatEvent[];
+  note?: string | null;
+  round?: number;
+  combat_over?: boolean;
 }
 
 export interface CampaignMessage {
