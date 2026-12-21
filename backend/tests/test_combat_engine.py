@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.rules.character_options import CharacterRulesError
+from app.rules.class_resources import validate_dodge, validate_rage
 from app.rules.combat import (
+    action_available,
     apply_damage,
     apply_heal,
     attack_outcome,
     choose_advantage_d20,
     concentration_save_dc,
     creature_state_from_statblock,
+    creature_uses_from_statblock,
     damage_kills_instantly,
     death_save_failures_from_damage,
     grant_temp_hp,
     initiative_order_entry,
+    monster_action_candidates,
     monster_best_attack,
+    monster_save_action,
     parse_dice_expression,
     resolve_concentration_save,
     resolve_death_save,
@@ -31,11 +38,22 @@ from app.rules.combat_events import (
 )
 from app.rules.conditions import (
     aggregate_flags,
+    attacks_against_mode,
+    condition_roll_mode,
+    crit_on_hit,
+    dies_from_exhaustion,
     effective_speed,
+    perception_auto_fail,
+    remove_combat_durations,
     remove_condition,
+    remove_until_damage,
+    save_auto_fail,
+    tick_durations,
     upsert_condition,
+    validate_duration,
 )
 from app.rules.rests import resolve_long_rest, resolve_short_rest
+from app.services.combat import _tick_rage_rounds, match_creature
 from tests.fakes import FixedRollGenerator
 
 
@@ -346,6 +364,7 @@ def test_creature_state_from_statblock() -> None:
         "temp_hp": 0,
         "initiative_bonus": 2,
         "conditions": {},
+        "uses_left": {},
     }
 
 
@@ -651,3 +670,407 @@ def test_combat_event_payload_round_and_combat_over() -> None:
         combat_over=True,
     ).to_payload()
     assert finished["note"] == "Кошка пропускает ход: нет разбираемой атаки"
+
+
+def test_aggregate_flags_extends_roll_and_attack_keys() -> None:
+    effects = {
+        'Prone': {
+            'attacks_against_melee_advantage': True,
+            'attacks_against_ranged_disadvantage': True,
+            'disadvantage_on': ['attack_roll'],
+        },
+        'Paralyzed': {
+            'attacks_against_advantage': True,
+            'auto_fail': ['str_saves', 'dex_saves'],
+            'crit_melee_within_5ft': True,
+            'incapacitated': True,
+            'no_actions': True,
+            'breaks_concentration': True,
+        },
+        'Charmed': {'attack_source_restriction': 'charmer'},
+        'Exhaustion': {'death_at_level': 6},
+    }
+    flags = aggregate_flags(
+        {
+            'Prone': {'source': 'падение'},
+            'Paralyzed': {'source': 'заклинание'},
+            'Charmed': {'source': 'нимфа'},
+            'Exhaustion': {'source': 'голод', 'level': 2},
+        },
+        effects,
+    )
+    assert flags['attacks_against_melee_advantage'] is True
+    assert flags['attacks_against_ranged_disadvantage'] is True
+    assert flags['attacks_against_advantage'] is True
+    assert flags['crit_melee_within_5ft'] is True
+    assert flags['attack_source_restrictions'] == ['charmer']
+    assert flags['death_at_level'] == 6
+    assert flags['d20_penalty'] == 4
+    assert flags['no_actions'] is True
+
+
+def test_condition_roll_mode_categories() -> None:
+    blinded = {'disadvantage_on': ['attack_roll']}
+    assert condition_roll_mode(blinded, kind='attack_roll') == 'disadvantage'
+    assert condition_roll_mode(blinded, kind='check') is None
+    poisoned = {'disadvantage_on': ['ability_checks']}
+    assert condition_roll_mode(poisoned, kind='check') == 'disadvantage'
+    assert condition_roll_mode(poisoned, kind='save', ability='dexterity') is None
+    restrained = {'disadvantage_on': ['saves_dex']}
+    assert (
+        condition_roll_mode(restrained, kind='save', ability='dexterity')
+        == 'disadvantage'
+    )
+    assert condition_roll_mode(restrained, kind='save', ability='strength') is None
+    invisible = {'advantage_on': ['attack_roll']}
+    assert condition_roll_mode(invisible, kind='attack_roll') == 'advantage'
+    both = {'advantage_on': ['attack_roll'], 'disadvantage_on': ['attack_roll']}
+    assert condition_roll_mode(both, kind='attack_roll') == 'normal'
+
+
+def test_save_and_perception_auto_fail() -> None:
+    paralyzed = {'auto_fail': ['str_saves', 'dex_saves']}
+    assert save_auto_fail(paralyzed, 'strength') is True
+    assert save_auto_fail(paralyzed, 'dexterity') is True
+    assert save_auto_fail(paralyzed, 'wisdom') is False
+    blinded = {'auto_fail': ['sight_checks']}
+    assert perception_auto_fail(blinded) is True
+    deafened = {'auto_fail': ['hearing_checks']}
+    assert perception_auto_fail(deafened) is True
+    assert perception_auto_fail({}) is False
+
+
+def test_attacks_against_mode_prone_and_invisible() -> None:
+    prone = {
+        'attacks_against_melee_advantage': True,
+        'attacks_against_ranged_disadvantage': True,
+    }
+    assert attacks_against_mode(prone, attack_kind='melee') == 'advantage'
+    assert attacks_against_mode(prone, attack_kind='ranged') == 'disadvantage'
+    paralyzed = {'attacks_against_advantage': True}
+    assert attacks_against_mode(paralyzed, attack_kind='ranged') == 'advantage'
+    invisible = {'attacks_against_disadvantage': True}
+    assert attacks_against_mode(invisible, attack_kind='melee') == 'disadvantage'
+    combined = {**prone, 'attacks_against_disadvantage': True}
+    assert attacks_against_mode(combined, attack_kind='melee') == 'normal'
+
+
+def test_crit_on_hit_only_melee() -> None:
+    flags = {'crit_melee_within_5ft': True}
+    assert crit_on_hit(flags, attack_kind='melee') is True
+    assert crit_on_hit(flags, attack_kind='ranged') is False
+    assert crit_on_hit({}, attack_kind='melee') is False
+
+
+def test_exhaustion_death_helpers() -> None:
+    assert dies_from_exhaustion({}) is False
+    assert dies_from_exhaustion({'Exhaustion': {'level': 1}}) is False
+    assert dies_from_exhaustion({'Exhaustion': {'level': 6}}) is True
+
+
+def test_validate_duration_canon_forms() -> None:
+    assert validate_duration(None) is None
+    assert validate_duration({"kind": "combat"}) == {"kind": "combat"}
+    assert validate_duration({"kind": "rounds", "rounds": 10}) == {
+        "kind": "rounds",
+        "rounds": 10,
+    }
+    assert validate_duration(
+        {"kind": "end_of_next_turn", "applied_round": 3}
+    ) == {"kind": "end_of_next_turn", "applied_round": 3}
+    assert validate_duration({"kind": "end_of_next_turn"}) == {
+        "kind": "end_of_next_turn",
+    }
+    assert validate_duration(
+        {"kind": "save_ends", "ability": "Constitution", "dc": 14}
+    ) == {"kind": "save_ends", "ability": "constitution", "dc": 14}
+    assert validate_duration({"kind": "until_damage"}) == {
+        "kind": "until_damage",
+    }
+    assert validate_duration(
+        {"kind": "until_damage", "rounds": 10}
+    ) == {"kind": "until_damage", "rounds": 10}
+    with pytest.raises(TypeError):
+        validate_duration("rounds")
+    with pytest.raises(ValueError):
+        validate_duration({"kind": "unknown"})
+    with pytest.raises(ValueError):
+        validate_duration({"kind": "rounds", "rounds": 0})
+    with pytest.raises(ValueError):
+        validate_duration({"kind": "save_ends", "ability": "luck", "dc": 14})
+    with pytest.raises(ValueError):
+        validate_duration({"kind": "save_ends", "ability": "wisdom", "dc": 99})
+
+
+def test_tick_durations_decrements_and_expires() -> None:
+    active = {
+        "Frightened": {
+            "source": "изгнание нежити",
+            "duration": {"kind": "rounds", "rounds": 2},
+        },
+        "Stunned": {
+            "source": "оглушающий удар",
+            "duration": {
+                "kind": "end_of_next_turn",
+                "applied_round": 1,
+            },
+        },
+        "Exhaustion": {"source": "голод", "level": 1, "duration": None},
+        "Charmed": {
+            "source": "заклинание",
+            "duration": {"kind": "combat"},
+        },
+    }
+    updated, removed = tick_durations(active, round_now=1)
+    assert removed == []
+    assert updated["Frightened"]["duration"] == {
+        "kind": "rounds",
+        "rounds": 1,
+    }
+    assert "Stunned" in updated
+    assert "Exhaustion" in updated
+    assert "Charmed" in updated
+
+    updated, removed = tick_durations(updated, round_now=2)
+    assert removed == ["Frightened", "Stunned"]
+    assert "Frightened" not in updated
+    assert "Stunned" not in updated
+    assert "Exhaustion" in updated
+    assert "Charmed" in updated
+
+
+def test_remove_until_damage_and_combat_durations() -> None:
+    active = {
+        "Frightened": {
+            "source": "изгнание нежити",
+            "duration": {"kind": "until_damage", "rounds": 10},
+        },
+        "Charmed": {
+            "source": "заклинание",
+            "duration": {"kind": "combat"},
+        },
+        "Exhaustion": {"source": "голод", "duration": None},
+    }
+    updated, removed = remove_until_damage(active)
+    assert removed == ["Frightened"]
+    assert "Frightened" not in updated
+
+    updated, removed = remove_combat_durations(active)
+    assert removed == ["Frightened", "Charmed"]
+    assert "Exhaustion" in updated
+    assert "Charmed" not in updated
+
+
+def test_monster_action_candidates_policy() -> None:
+    slam = {
+        "name": "Slam",
+        "kind": "melee",
+        "attack_bonus": 5,
+        "damage": [{"dice": "1d6+2", "type": "Bludgeoning"}],
+    }
+    tail = {
+        "name": "Tail",
+        "kind": "melee",
+        "attack_bonus": 6,
+        "damage": [{"dice": "2d6", "type": "Slashing"}],
+    }
+    breath = {
+        "name": "Breath",
+        "kind": "save",
+        "ability": "Dexterity",
+        "dc": 13,
+        "damage": [{"dice": "4d6", "type": "Acid"}],
+        "save_effect": "half",
+    }
+    properties = {
+        "actions": [
+            {
+                "name": "Multiattack",
+                "kind": "multiattack",
+                "attacks": [
+                    {"name": "Slam", "count": 1},
+                    {"name": "Tail", "count": 1},
+                ],
+            },
+            slam,
+            tail,
+            breath,
+        ]
+    }
+    candidates = monster_action_candidates(properties)
+    assert candidates[0] == {"plan": "attacks", "actions": [slam, tail]}
+    assert candidates[1] == {"plan": "attack", "action": tail}
+    assert candidates[2] == {"plan": "save", "action": breath}
+
+    broken = {
+        "actions": [
+            {
+                "name": "Multiattack",
+                "kind": "multiattack",
+                "attacks": [{"name": "Missing", "count": 1}],
+            },
+            slam,
+        ]
+    }
+    assert monster_action_candidates(broken) == [
+        {"plan": "attack", "action": slam}
+    ]
+
+    save_only = {"actions": [breath]}
+    assert monster_action_candidates(save_only) == [
+        {"plan": "save", "action": breath}
+    ]
+    assert monster_best_attack(save_only) is None
+    assert monster_save_action(save_only) is breath
+
+
+def test_action_available_recharge_and_uses() -> None:
+    breath = {"name": "Breath", "recharge": [5, 6]}
+    assert action_available(breath, recharge_value=5) is True
+    assert action_available(breath, recharge_value=4) is False
+    assert action_available(breath, recharge_value=None) is False
+
+    spendable = {"name": "Roar", "uses_per_day": 3}
+    assert action_available(spendable, uses_left=2) is True
+    assert action_available(spendable, uses_left=0) is False
+    assert action_available(spendable, uses_left=None) is False
+    assert action_available({"name": "Bite"}) is True
+
+
+def test_creature_uses_from_statblock() -> None:
+    statblock = {
+        "actions": [
+            {"name": "Roar", "uses_per_day": 3},
+            {"name": "Bite"},
+            {"name": "  ", "uses_per_day": 2},
+        ]
+    }
+    assert creature_uses_from_statblock(statblock) == {"Roar": 3}
+
+
+def test_limited_save_action_tried_before_attacks() -> None:
+    slam = {
+        "name": "Slam",
+        "kind": "melee",
+        "attack_bonus": 5,
+        "damage": [{"dice": "1d6+2", "type": "Bludgeoning"}],
+    }
+    limited_breath = {
+        "name": "Breath",
+        "kind": "save",
+        "ability": "Dexterity",
+        "dc": 15,
+        "damage": [{"dice": "6d6", "type": "Acid"}],
+        "save_effect": "half",
+        "recharge": [5, 6],
+    }
+    properties = {
+        "actions": [
+            {
+                "name": "Multiattack",
+                "kind": "multiattack",
+                "attacks": [{"name": "Slam", "count": 2}],
+            },
+            slam,
+            limited_breath,
+        ]
+    }
+    candidates = monster_action_candidates(properties)
+    assert candidates[0] == {"plan": "save", "action": limited_breath}
+    assert candidates[1] == {"plan": "attacks", "actions": [slam, slam]}
+    assert candidates[2] == {"plan": "attack", "action": slam}
+
+
+def test_validate_rage_and_dodge_shapes() -> None:
+    assert validate_rage(
+        {"rounds_left": 10, "damage_bonus": 2}
+    ) == {
+        "rounds_left": 10,
+        "damage_bonus": 2,
+        "attacked": False,
+        "damaged": False,
+    }
+    assert validate_rage(
+        {
+            "rounds_left": 10,
+            "damage_bonus": 2,
+            "attacked": True,
+            "damaged": False,
+        }
+    ) == {
+        "rounds_left": 10,
+        "damage_bonus": 2,
+        "attacked": True,
+        "damaged": False,
+    }
+    assert validate_rage({"rounds_left": 0, "damage_bonus": 2}) is None
+    assert validate_rage(None) is None
+
+    assert validate_dodge(
+        {"until": "start_of_next_turn", "round": 3}
+    ) == {"until": "start_of_next_turn", "round": 3}
+    assert validate_dodge({"round": 3}) is None
+    assert validate_dodge({"until": "start_of_next_turn"}) is None
+    assert validate_dodge({"until": "forever", "round": 3}) is None
+
+
+def test_tick_rage_rounds_early_end() -> None:
+    character = SimpleNamespace(
+        name="Грог",
+        data={
+            "rage": {
+                "rounds_left": 5,
+                "damage_bonus": 2,
+                "attacked": False,
+                "damaged": False,
+            }
+        },
+    )
+    events = []
+    _tick_rage_rounds(character, events=events)
+    assert character.data["rage"] is None
+    assert events[0].type == "rage"
+    assert events[0].state == "end"
+    assert "угасла" in events[0].reason
+
+    active = SimpleNamespace(
+        name="Грог",
+        data={
+            "rage": {
+                "rounds_left": 5,
+                "damage_bonus": 2,
+                "attacked": True,
+                "damaged": False,
+            }
+        },
+    )
+    events = []
+    _tick_rage_rounds(active, events=events)
+    assert active.data["rage"] == {
+        "rounds_left": 4,
+        "damage_bonus": 2,
+        "attacked": False,
+        "damaged": False,
+    }
+    assert events == []
+
+
+def test_match_creature_number_forms() -> None:
+    creatures = {
+        "c-1": {"name": "Гоблин", "dead": False},
+        "c-2": {"name": "Гоблин", "dead": False},
+    }
+    assert match_creature(
+        "я атакую гоблина 2", creatures=creatures, monsters=[]
+    )[0] == "c-2"
+    assert match_creature(
+        "я атакую гоблина №2", creatures=creatures, monsters=[]
+    )[0] == "c-2"
+    assert match_creature(
+        "я атакую номер 2 гоблина", creatures=creatures, monsters=[]
+    )[0] == "c-2"
+    _id, _creature, _statblock, ambiguous = match_creature(
+        "я атакую гоблина", creatures=creatures, monsters=[]
+    )
+    assert ambiguous is not None
+    assert "1-й, 2-й" in ambiguous

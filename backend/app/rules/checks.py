@@ -8,6 +8,13 @@ from app.rules.character_options import (
     ABILITY_LABELS,
     SKILL_ABILITIES,
 )
+from app.rules.conditions import (
+    condition_roll_mode,
+    perception_auto_fail,
+    save_auto_fail,
+    validate_condition_key,
+    validate_duration,
+)
 from app.rules.intent import (
     ABILITY_CATEGORIES,
     SKILL_CATEGORIES,
@@ -88,6 +95,7 @@ class CheckDecision:
     opposition: dict[str, Any] | None
     label: str
     contest: str | None = None
+    auto_fail: bool = False
 
 
 def _valid_dc(value: Any) -> bool:
@@ -186,6 +194,21 @@ def _valid_creature(value: Any) -> dict[str, Any] | None:
     conditions = value.get("conditions")
     if not isinstance(conditions, dict):
         conditions = {}
+    else:
+        conditions = _valid_creature_conditions(conditions)
+    uses_left = value.get("uses_left")
+    if not isinstance(uses_left, dict):
+        uses_left = {}
+    else:
+        uses_left = {
+            str(name).strip(): count
+            for name, count in uses_left.items()
+            if isinstance(name, str)
+            and name.strip()
+            and isinstance(count, int)
+            and not isinstance(count, bool)
+            and 0 <= count <= 99
+        }
     return {
         "id": creature_id,
         "key": value.get("key") if isinstance(value.get("key"), str) else None,
@@ -198,8 +221,42 @@ def _valid_creature(value: Any) -> dict[str, Any] | None:
         "initiative_bonus": initiative_bonus,
         "initiative": initiative,
         "conditions": conditions,
+        "uses_left": uses_left,
         "dead": bool(value.get("dead", False)),
     }
+
+
+def _valid_creature_conditions(
+    raw: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Валидирует состояния существа: канонический ключ, источник,
+    длительность. Невалидные записи отбрасываются (fail-closed)."""
+    cleaned: dict[str, dict[str, Any]] = {}
+    for condition_key, entry in raw.items():
+        if not isinstance(condition_key, str) or not isinstance(entry, dict):
+            continue
+        try:
+            canonical = validate_condition_key(condition_key)
+            duration = validate_duration(entry.get("duration"))
+        except (TypeError, ValueError):
+            continue
+        source = entry.get("source")
+        if not isinstance(source, str) or not source.strip():
+            continue
+        level = entry.get("level")
+        cleaned[canonical] = {
+            "source": source.strip()[:200],
+            "level": (
+                level
+                if isinstance(level, int)
+                and not isinstance(level, bool)
+                and 1 <= level <= 6
+                else None
+            ),
+            "duration": duration,
+            "applied_sequence": entry.get("applied_sequence"),
+        }
+    return cleaned
 
 
 COMBAT_KINDS = ("character", "creature")
@@ -437,6 +494,10 @@ def decide_check(
     intent: TurnIntent,
     scene_state: dict[str, Any] | None,
     character_data: dict[str, Any] | None,
+    *,
+    condition_flags: dict[str, Any] | None = None,
+    raging: bool = False,
+    dodging: bool = False,
 ) -> CheckDecision | None:
     if intent.kind != "check":
         return None
@@ -517,9 +578,12 @@ def decide_check(
 
     mode = "normal"
     mode_source: str | None = None
-    if override_mode is not None:
-        mode = override_mode
-        mode_source = "scene"
+    advantage_sources: list[str] = []
+    disadvantage_sources: list[str] = []
+    if override_mode == "advantage":
+        advantage_sources.append("scene")
+    elif override_mode == "disadvantage":
+        disadvantage_sources.append("scene")
 
     data = character_data if isinstance(character_data, dict) else {}
     tool_mode: str | None = None
@@ -543,16 +607,42 @@ def decide_check(
             tool_mode = "advantage"
 
     if tool_mode == "advantage":
-        if override_mode == "disadvantage":
-            mode = "normal"
-            mode_source = "cancelled"
-        elif override_mode is None:
-            mode = "advantage"
-            mode_source = "tool_and_skill"
-        elif override_mode == "advantage":
-            mode = "advantage"
-            mode_source = "scene"
-    elif override_mode is None:
+        advantage_sources.append("tool_and_skill")
+
+    flags = condition_flags if isinstance(condition_flags, dict) else {}
+    if dodging:
+        flags = {
+            **flags,
+            "advantage_on": sorted(
+                set(flags.get("advantage_on") or ()) | {"saves_dex"}
+            ),
+        }
+    roll_kind = "save" if kind == "saving_throw" else "check"
+    condition_mode = condition_roll_mode(flags, kind=roll_kind, ability=ability)
+    if condition_mode == "advantage":
+        advantage_sources.append("condition")
+    elif condition_mode == "disadvantage":
+        disadvantage_sources.append("condition")
+
+    if raging and ability == "strength":
+        advantage_sources.append("rage")
+
+    auto_fail = False
+    if kind == "saving_throw":
+        auto_fail = save_auto_fail(flags, ability)
+    elif kind == "skill" and skill == "Perception":
+        auto_fail = perception_auto_fail(flags)
+
+    if advantage_sources and disadvantage_sources:
+        mode = "normal"
+        mode_source = "cancelled"
+    elif advantage_sources:
+        mode = "advantage"
+        mode_source = advantage_sources[0]
+    elif disadvantage_sources:
+        mode = "disadvantage"
+        mode_source = disadvantage_sources[0]
+    else:
         mode = "normal"
         mode_source = None
 
@@ -571,4 +661,5 @@ def decide_check(
         opposition=opposition if contest else None,
         label=_check_label(kind, ability, skill, tool),
         contest=contest,
+        auto_fail=auto_fail,
     )

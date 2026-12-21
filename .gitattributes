@@ -1,1 +1,2 @@
 backend/data/catalog/*.jsonl text eol=lf
+backend/data/monsters/*.jsonl text eol=lf

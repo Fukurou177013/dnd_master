@@ -15,7 +15,25 @@ IntentKind = Literal[
     "cast",
     "rest",
     "death_save",
+    "ability",
 ]
+
+ABILITY_ACTION_KEYS = (
+    "rage",
+    "rage_end",
+    "dodge",
+    "second_wind",
+    "lay_on_hands",
+    "divine_spark",
+    "turn_undead",
+    "channel_divinity",
+    "flurry",
+    "step_of_the_wind",
+    "stunning_strike",
+    "bardic_inspiration",
+    "magical_cunning",
+    "sorcery_conversion",
+)
 
 SKILL_CATEGORIES: dict[str, str] = {
     "Acrobatics": "physical",
@@ -78,6 +96,10 @@ class TurnIntent:
     rest_kind: str | None = None
     slot_level: int | None = None
     hit_dice_count: int | None = None
+    ability_key: str | None = None
+    amount: int | None = None
+    ability_mode: str | None = None
+    stunning_strike: bool = False
 
 
 _ABILITY_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -347,6 +369,97 @@ _HIT_DICE_COUNT_RE = re.compile(
     r"(?:(?:по)?трат\w*\s+)?(\d{1,2}|одну|один|две|два|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+кост(?:ь|и|ей)(?:\s+хитов)?\b"
 )
 
+_ABILITY_ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "rage_end",
+        re.compile(
+            r"\b(?:заверш\w*|прекращ\w*|оканчив\w*|выхож\w*)\s+"
+            r"(?:из\s+)?ярост\w*"
+        ),
+    ),
+    (
+        "rage",
+        re.compile(
+            r"\b(?:впад\w*|приход\w*|вход\w*|обращ\w*|погруж\w*)\s+в\s+ярост\w*"
+            r"|\b(?:использ\w*|активиру\w*|включ\w*)\s+ярост\w*"
+            r"|\bярост\w*\s+(?:дар\w*|способност\w*)"
+        ),
+    ),
+    (
+        "dodge",
+        re.compile(
+            r"\b(?:использ\w*\s+)?(?:уклон\w+|защитн\w*\s+стойк\w*|"
+            r"терпелив\w*\s+защит\w*)"
+        ),
+    ),
+    ("second_wind", re.compile(r"\bвтор\w*\s+дыхани\w*")),
+    (
+        "lay_on_hands",
+        re.compile(
+            r"\b(?:накладыва\w*|налаг\w*|налож\w*)\s+рук\w*"
+            r"|\bналожени\w*\s+рук\w*"
+        ),
+    ),
+    (
+        "divine_spark",
+        re.compile(r"\bбожественн\w*\s+искр\w*"),
+    ),
+    (
+        "turn_undead",
+        re.compile(
+            r"\b(?:изгнани\w*\s+нежити|изгоня\w*\s+нежит\w*)"
+        ),
+    ),
+    (
+        "channel_divinity",
+        re.compile(r"\bбожественн\w*\s+канал\w*"),
+    ),
+    (
+        "flurry",
+        re.compile(
+            r"\b(?:шквал\w*\s+удар\w*|вихр\w*\s+удар\w*"
+            r"|flurry(?:\s+of\s+blows)?)"
+        ),
+    ),
+    (
+        "step_of_the_wind",
+        re.compile(r"\bшаг\w*\s+ветр\w*|step\s+of\s+the\s+wind"),
+    ),
+    (
+        "bardic_inspiration",
+        re.compile(
+            r"\b(?:бардовск\w*\s+вдохновени\w*|вдохновля\w*)"
+        ),
+    ),
+    (
+        "magical_cunning",
+        re.compile(r"\bмагическ\w*\s+хитрост\w*"),
+    ),
+    (
+        "sorcery_conversion",
+        re.compile(
+            r"(?=.*\bячейк\w*\b)(?=.*\bочк\w*\b)"
+            r"\b(?:конверт\w*|превращ\w*|обмен\w*|"
+            r"перераспредел\w*|созда\w*|трачу|потрач\w*|потратить)\b"
+        ),
+    ),
+)
+_LAY_ON_HANDS_AMOUNT_RE = re.compile(
+    r"(\d{1,3}|одну|один|две|два|три|четыре|пять|шесть|семь|восемь|девять|десять)"
+    r"\s+хит\w*"
+)
+_DIVINE_SPARK_HEAL_RE = re.compile(
+    r"\b(?:леч\w*|исцел\w*|восстанов\w*|зажив\w*|подлеч\w*)\b"
+)
+_DIVINE_SPARK_DAMAGE_RE = re.compile(
+    r"\b(?:урон\w*|рани\w*|раня\w*|ранить|некротич\w*|"
+    r"бью|бьет|атак\w*|сжига\w*)\b"
+)
+_SORCERY_SLOT_TO_POINTS_RE = re.compile(r"\b(?:на|в)\s+очк\w*")
+_STUNNING_STRIKE_RE = re.compile(
+    r"\b(?:оглуша\w*|оглуши\w*|оглушающ\w*|stunning\s+strike)"
+)
+
 _NEGATED_CHECK = re.compile(
     r"\bне\s+(?:\w+\s+)?"
     r"(?:броса\w*|кида\w*|дела\w*|проход\w*|провож\w*|хочу\s+брос\w*)"
@@ -371,7 +484,8 @@ _AMBIGUOUS = re.compile(
 _COMBAT = re.compile(
     r"\b(?:атак\w*|бью|ударя\w*|удар\w*|напада\w*|стреля\w*|"
     r"выстрел\w*|замахива\w*|рублю|режу|колю|прокалыва\w*|"
-    r"убива\w*|добива\w*|инициатив\w*|бросков?\s+атаки)\b"
+    r"убива\w*|добива\w*|инициатив\w*|бросков?\s+атаки|"
+    r"оглуша\w*|оглуши\w*|оглушающ\w*)\b"
 )
 
 _MAGIC = re.compile(
@@ -647,6 +761,116 @@ def _detect_hit_dice_count(normalized: str) -> tuple[int | None, str | None]:
     return unique[0], None
 
 
+def _detect_ability_action(normalized: str) -> TurnIntent | None:
+    """Классовые способности как действия хода.
+
+    Паттерны стоят раньше боевых и магических ключей, чтобы «бонусное
+    действие» не уходило в нераспознанный ход. Несколько совпавших
+    способностей — уточняющий вопрос."""
+    matches = [
+        key for key, pattern in _ABILITY_ACTION_PATTERNS
+        if pattern.search(normalized)
+    ]
+    unique = list(dict.fromkeys(matches))
+    if not unique:
+        return None
+    if "channel_divinity" in unique:
+        specific = [
+            key
+            for key in unique
+            if key in ("turn_undead", "divine_spark")
+        ]
+        if not specific:
+            return TurnIntent(
+                kind="ambiguous",
+                category="combat",
+                ambiguous_reason=(
+                    "уточни способность божественного канала: "
+                    "изгнание нежити или божественная искра"
+                ),
+            )
+        unique = specific
+    if len(unique) > 1:
+        return TurnIntent(
+            kind="ambiguous",
+            category="combat",
+            ambiguous_reason="указано несколько способностей одновременно",
+        )
+    ability_key = unique[0]
+    amount: int | None = None
+    ability_mode: str | None = None
+    if ability_key == "lay_on_hands":
+        amounts: list[int] = []
+        for match in _LAY_ON_HANDS_AMOUNT_RE.finditer(normalized):
+            token = match.group(1)
+            if token.isdigit():
+                amounts.append(int(token))
+            else:
+                amounts.append(_HIT_DICE_WORDS[token])
+        unique_amounts = list(dict.fromkeys(amounts))
+        if any(value < 1 for value in unique_amounts):
+            return TurnIntent(
+                kind="ambiguous",
+                category="combat",
+                ambiguous_reason="указано некорректное число хитов",
+            )
+        if len(unique_amounts) > 1:
+            return TurnIntent(
+                kind="ambiguous",
+                category="combat",
+                ambiguous_reason="указано несколько чисел хитов",
+            )
+        if unique_amounts:
+            amount = unique_amounts[0]
+    elif ability_key == "divine_spark":
+        heal = bool(_DIVINE_SPARK_HEAL_RE.search(normalized))
+        damage = bool(_DIVINE_SPARK_DAMAGE_RE.search(normalized))
+        if heal == damage:
+            return TurnIntent(
+                kind="ambiguous",
+                category="combat",
+                ambiguous_reason=(
+                    "уточни, божественная искра лечит или наносит урон"
+                ),
+            )
+        ability_mode = "heal" if heal else "damage"
+    elif ability_key == "sorcery_conversion":
+        slot_level, level_conflict = _detect_slot_level(normalized)
+        if level_conflict is not None:
+            return TurnIntent(
+                kind="ambiguous",
+                category="combat",
+                ambiguous_reason=level_conflict,
+            )
+        if slot_level is None:
+            return TurnIntent(
+                kind="ambiguous",
+                category="combat",
+                ambiguous_reason="укажи уровень ячейки для конвертации",
+            )
+        if slot_level < 1 or slot_level > 5:
+            return TurnIntent(
+                kind="ambiguous",
+                category="combat",
+                ambiguous_reason=(
+                    "конвертация чародейства доступна для ячеек 1–5 уровня"
+                ),
+            )
+        amount = slot_level
+        ability_mode = (
+            "points_from_slot"
+            if _SORCERY_SLOT_TO_POINTS_RE.search(normalized)
+            else "slot_from_points"
+        )
+    return TurnIntent(
+        kind="ability",
+        category="combat",
+        ability_key=ability_key,
+        amount=amount,
+        ability_mode=ability_mode,
+    )
+
+
 def detect_turn_intent(
     text: str,
     character_data: dict | None = None,
@@ -666,6 +890,10 @@ def detect_turn_intent(
     save_intent = _detect_save(normalized)
     if save_intent is not None:
         return save_intent
+
+    ability_action = _detect_ability_action(normalized)
+    if ability_action is not None:
+        return ability_action
 
     explicit = _detect_explicit_check(normalized, character_data)
     if explicit is not None:
@@ -721,6 +949,7 @@ def detect_turn_intent(
             kind="attack",
             category="combat",
             ambiguous_reason=None,
+            stunning_strike=bool(_STUNNING_STRIKE_RE.search(normalized)),
         )
     if _MAGIC.search(normalized):
         slot_level, slot_conflict = _detect_slot_level(normalized)

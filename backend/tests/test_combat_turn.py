@@ -258,6 +258,17 @@ async def get_scene(db_session, campaign_id: str) -> dict:
     return row.state
 
 
+async def set_scene(db_session, campaign_id: str, state: dict) -> None:
+    row = await db_session.scalar(
+        select(CampaignSceneState).where(
+            CampaignSceneState.campaign_id == UUID(str(campaign_id))
+        )
+    )
+    assert row is not None
+    row.state = state
+    await db_session.commit()
+
+
 async def last_user_message(db_session, campaign_id: str) -> CampaignMessage:
     row = await db_session.scalar(
         select(CampaignMessage)
@@ -898,7 +909,7 @@ async def test_monster_without_parseable_attack_skips_with_note(
     exchange = await send_turn(client, campaign_id, "Я атакую кота кинжалом.")
     combat = exchange["user_message"]["combat"]
     assert combat is not None
-    assert combat["note"] == "Кот пропускает ход: нет разбираемой атаки"
+    assert combat["note"] == "Кот пропускает ход: нет доступного действия"
     assert combat["round"] == 1
     assert combat["combat_over"] is True
     attack, damage_event = combat["events"]
@@ -2076,4 +2087,1977 @@ def test_guard_allows_numbers_from_rest_events() -> None:
         "После отдыха гоблин всё же атакует: итог атаки 99.",
         None,
         combat,
+    )
+
+
+def test_guard_blocks_resource_and_rage_numbers_without_events() -> None:
+    assert _has_fabricated_mechanics(
+        "Второе дыхание восстановило 5 хитов.", None, None
+    )
+    assert _has_fabricated_mechanics(
+        "Ярость добавляет 2 к урону каждой атаке.", None, None
+    )
+    assert _has_fabricated_mechanics(
+        "У тебя осталось 2 применения изгнания нежити.", None, None
+    )
+    assert _has_fabricated_mechanics(
+        "Ты восстановил 3 очка фокуса.", None, None
+    )
+
+
+def test_guard_allows_resource_and_rage_numbers_from_events() -> None:
+    combat = {
+        "version": 1,
+        "kind": "combat",
+        "initiative": [],
+        "events": [
+            {
+                "type": "heal",
+                "target": "Ariel",
+                "amount": 7,
+                "hp_before": 4,
+                "hp_after": 11,
+            },
+            {
+                "type": "resource",
+                "actor": "Ariel",
+                "resource": "second_wind",
+                "spent": 1,
+                "remaining": 1,
+                "total": 2,
+            },
+            {
+                "type": "ability",
+                "actor": "Ariel",
+                "ability": "second_wind",
+            },
+            {
+                "type": "rage",
+                "actor": "Ariel",
+                "state": "start",
+                "rounds_left": 100,
+                "damage_bonus": 2,
+            },
+            {
+                "type": "resource",
+                "actor": "Ariel",
+                "resource": "rages",
+                "spent": 1,
+                "remaining": 1,
+                "total": 2,
+            },
+        ],
+    }
+    assert not _has_fabricated_mechanics(
+        "Второе дыхание восстановило 7 хитов; ярость даёт бонус урона 2, "
+        "применений ярости осталось 1.",
+        None,
+        combat,
+    )
+
+
+async def add_character_condition(
+    db_session,
+    character_id: str,
+    *,
+    condition_key: str,
+    level: int | None = None,
+    duration: dict | None = None,
+) -> None:
+    db_session.add(
+        CharacterCondition(
+            character_id=UUID(str(character_id)),
+            condition_key=condition_key,
+            source="тестовое состояние",
+            level=level,
+            duration=duration,
+            applied_sequence=1,
+        )
+    )
+    await db_session.commit()
+
+
+async def test_round_tick_expires_character_condition(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "tickrounds@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await add_character_condition(
+        db_session,
+        character_id,
+        condition_key="Charmed",
+        duration={"kind": "rounds", "rounds": 1},
+    )
+    roll_generator.d20_sequence = [10, 14, 12, 18]
+    roll_generator.die_sequence = [1, 1, 3]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    removal = combat["events"][-1]
+    assert removal["type"] == "condition"
+    assert removal["condition"] == "Charmed"
+    assert removal["reason"] == "removed"
+    assert removal["target"] == "Ariel"
+
+    rows = list(
+        await db_session.scalars(
+            select(CharacterCondition).where(
+                CharacterCondition.character_id == UUID(str(character_id))
+            )
+        )
+    )
+    assert rows == []
+
+
+async def test_combat_end_clears_combat_duration_only(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "combattend@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await add_character_condition(
+        db_session,
+        character_id,
+        condition_key="Charmed",
+        duration={"kind": "combat"},
+    )
+    await add_character_condition(
+        db_session,
+        character_id,
+        condition_key="Exhaustion",
+        level=1,
+    )
+    roll_generator.d20_sequence = [10, 14, 12, 20]
+    roll_generator.die_sequence = [1, 1, 4, 4]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert combat["combat_over"] is True
+    removal = combat["events"][-1]
+    assert removal["type"] == "condition"
+    assert removal["condition"] == "Charmed"
+    assert removal["reason"] == "removed"
+
+    rows = {
+        row.condition_key: row
+        for row in await db_session.scalars(
+            select(CharacterCondition).where(
+                CharacterCondition.character_id == UUID(str(character_id))
+            )
+        )
+    }
+    assert set(rows) == {"Exhaustion"}
+
+
+async def test_character_damage_removes_until_damage_condition(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "untildamage@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await add_character_condition(
+        db_session,
+        character_id,
+        condition_key="Frightened",
+        duration={"kind": "until_damage", "rounds": 10},
+    )
+    roll_generator.d20_sequence = [10, 14, 12, 18]
+    roll_generator.die_sequence = [1, 1, 3]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    removal = next(
+        event
+        for event in combat["events"]
+        if event.get("type") == "condition"
+    )
+    assert removal["condition"] == "Frightened"
+    assert removal["reason"] == "removed"
+    rows = list(
+        await db_session.scalars(
+            select(CharacterCondition).where(
+                CharacterCondition.character_id == UUID(str(character_id))
+            )
+        )
+    )
+    assert rows == []
+
+
+async def test_condition_immunity_blocks_spell_condition(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "immune@example.com"
+    )
+    poison_hex = CatalogRow(
+        category="spell",
+        name="Poison Hex",
+        level=1,
+        school="Necromancy",
+        properties={
+            "saving_throw": "constitution",
+            "save_effect": "none",
+            "damage_structured": {"dice": "2d8", "type": "Necrotic"},
+            "conditions_on_fail": ["Poisoned"],
+            "concentration": False,
+        },
+    )
+    await load_catalog(db_session, [poison_hex])
+    catalog_item = await db_session.scalar(
+        select(CatalogItem).where(CatalogItem.name == "Poison Hex")
+    )
+    assert catalog_item is not None
+    await add_sheet_spell(
+        client,
+        character_id,
+        name="Poison Hex",
+        level=1,
+        catalog_item_id=str(catalog_item.id),
+    )
+    roll_generator.d20_sequence = [10, 14, 12, 2, 2]
+    roll_generator.die_sequence = [1, 4, 4]
+
+    exchange = await send_turn(
+        client,
+        campaign_id,
+        "Кастую poison hex ячейкой 1 уровня на анимированный доспех.",
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert combat["note"] == (
+        "Анимированный доспех невосприимчив к состоянию Poisoned"
+    )
+    save_event = next(
+        event for event in combat["events"] if event.get("type") == "save"
+    )
+    assert save_event["actor"] == "Анимированный доспех"
+    assert save_event["success"] is False
+    monster_attacks = [
+        event
+        for event in combat["events"]
+        if event.get("type") == "monster_attack"
+    ]
+    assert len(monster_attacks) == 2
+    condition_events = [
+        event
+        for event in combat["events"]
+        if event.get("type") == "condition"
+    ]
+    assert condition_events == []
+    state = await get_scene(db_session, campaign_id)
+    creature = next(iter(state["creatures"].values()))
+    assert creature["conditions"] == {}
+    assert creature["hp"] == 25
+
+
+async def test_blinded_character_rolls_disadvantage_and_monster_advantage(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "blinded@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await add_character_condition(db_session, character_id, condition_key="Blinded")
+    roll_generator.d20_sequence = [10, 14, 5, 15, 18, 3]
+    roll_generator.die_sequence = [1, 1]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    monster_attack, _one, _two, attack = combat["events"]
+    assert monster_attack["type"] == "monster_attack"
+    assert monster_attack["mode"] == "advantage"
+    assert monster_attack["dice"] == [5, 15]
+    assert monster_attack["d20"] == 15
+    assert monster_attack["hit"] is True
+    assert attack["mode"] == "disadvantage"
+    assert attack["dice"] == [18, 3]
+    assert attack["d20"] == 3
+    assert attack["attack_total"] == 8
+    assert attack["hit"] is False
+    for event in combat["events"][1:3]:
+        assert event["type"] == "damage"
+        assert event["target"] == "Ariel"
+
+
+async def test_paralyzed_character_cannot_act(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "paralyzed@example.com"
+    )
+    await add_character_condition(
+        db_session, character_id, condition_key="Paralyzed"
+    )
+
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+
+    assert exchange["user_message"]["combat"] is None
+    assert roll_generator.calls == 0
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "персонаж бездействует: боевые действия недоступны"
+    )
+
+
+async def test_exhaustion_penalizes_initiative_and_attack(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "exhausted@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await add_character_condition(
+        db_session, character_id, condition_key="Exhaustion", level=1
+    )
+    roll_generator.d20_sequence = [10, 14, 12, 18]
+    roll_generator.die_sequence = [1, 1, 3]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    initiative = {
+        entry["combatant"]: entry for entry in combat["initiative"]
+    }
+    assert initiative["Ariel"] == {
+        "combatant": "Ariel",
+        "bonus": 0,
+        "d20": 10,
+        "total": 10,
+    }
+    _monster_attack, _one, _two, attack, goblin_damage = combat["events"]
+    assert _monster_attack["mode"] == "normal"
+    assert attack["attack_bonus"] == 5
+    assert attack["exhaustion_penalty"] == 2
+    assert attack["attack_total"] == 21
+    assert attack["hit"] is True
+    assert goblin_damage["hp_after"] == 4
+
+
+def _goblin_creature(creature_id: str) -> dict:
+    return {
+        "id": creature_id,
+        "key": "Goblin Warrior",
+        "name": "Гоблин",
+        "is_monster": True,
+        "ac": 15,
+        "hp": 10,
+        "max_hp": 10,
+        "temp_hp": 0,
+        "initiative_bonus": 2,
+        "conditions": {},
+        "uses_left": {},
+        "dead": False,
+    }
+
+
+async def test_same_name_creatures_require_disambiguation(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "twogoblins@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await send_turn(client, campaign_id, "Я осматриваюсь.")  # создаёт сцену
+    scene = await get_scene(db_session, campaign_id)
+    scene["creatures"] = {
+        "c-1": _goblin_creature("c-1"),
+        "c-2": _goblin_creature("c-2"),
+    }
+    await set_scene(db_session, campaign_id, scene)
+
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+
+    assert exchange["user_message"]["combat"] is None
+    assert roll_generator.calls == 0
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "уточни цель: несколько существ «Гоблин» — 1-й, 2-й"
+    )
+    assert (await get_scene(db_session, campaign_id))["creatures"] == {
+        "c-1": _goblin_creature("c-1"),
+        "c-2": _goblin_creature("c-2"),
+    }
+
+
+async def test_same_name_creatures_select_by_ordinal(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "goblinordinal@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await send_turn(client, campaign_id, "Я осматриваюсь.")
+    scene = await get_scene(db_session, campaign_id)
+    scene["creatures"] = {
+        "c-1": _goblin_creature("c-1"),
+        "c-2": _goblin_creature("c-2"),
+    }
+    await set_scene(db_session, campaign_id, scene)
+    roll_generator.d20_sequence = [10, 5, 14, 12, 18, 2]
+    roll_generator.die_sequence = [1, 1, 3]
+
+    exchange = await send_turn(
+        client, campaign_id, "Я атакую второго гоблина кинжалом."
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert combat["round"] == 1
+    events = combat["events"]
+    monster_attack = events[0]
+    _first, _second = events[1:3]
+    attack, goblin_damage = events[3:5]
+    second_monster_attack = events[5]
+    assert monster_attack["attacker"] == "Гоблин"
+    assert monster_attack["hit"] is True
+    assert second_monster_attack["attacker"] == "Гоблин"
+    assert second_monster_attack["hit"] is False
+    assert attack["hit"] is True
+    assert goblin_damage["hp_after"] == 4
+    state = await get_scene(db_session, campaign_id)
+    assert state["creatures"]["c-1"]["hp"] == 10
+    assert state["creatures"]["c-2"]["hp"] == 4
+
+
+async def test_same_name_creatures_single_alive_resolves(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "goblinsingle@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await send_turn(client, campaign_id, "Я осматриваюсь.")
+    scene = await get_scene(db_session, campaign_id)
+    dead_goblin = _goblin_creature("c-2")
+    dead_goblin["dead"] = True
+    scene["creatures"] = {
+        "c-1": _goblin_creature("c-1"),
+        "c-2": dead_goblin,
+    }
+    await set_scene(db_session, campaign_id, scene)
+    roll_generator.d20_sequence = [10, 5, 18, 12]
+    roll_generator.die_sequence = [3, 1, 1]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    attack, goblin_damage, _monster_attack, _one, _two = combat["events"]
+    assert attack["hit"] is True
+    assert goblin_damage["hp_after"] == 4
+    state = await get_scene(db_session, campaign_id)
+    assert state["creatures"]["c-1"]["hp"] == 4
+
+
+async def test_monster_save_action_unavailable_recharge_skips(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "ankhegrecharge@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    roll_generator.d6 = 4
+    roll_generator.d20_sequence = [10, 2, 18]
+    roll_generator.die_sequence = [3]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую анкега кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert combat["note"] == "Анкег пропускает ход: нет доступного действия"
+    attack, ankheg_damage = combat["events"]
+    assert attack["type"] == "attack"
+    assert attack["target"] == "Анкег"
+    assert ankheg_damage["hp_after"] == 39
+
+
+async def test_monster_save_action_rolls_character_save(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "ankhegsave@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    roll_generator.d6 = 6
+    roll_generator.d20_sequence = [10, 2, 18, 5]
+    roll_generator.die_sequence = [3, 1, 1, 1, 1]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую анкега кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert "note" not in combat
+    attack, ankheg_damage, save_event, character_damage = combat["events"]
+    assert attack["type"] == "attack"
+    assert ankheg_damage["hp_after"] == 39
+    assert save_event["type"] == "save"
+    assert save_event["actor"] == "Ariel"
+    assert save_event["action"] == "Acid Spray"
+    assert save_event["ability"] == "dexterity"
+    assert save_event["dc"] == 12
+    assert save_event["d20"] == 5
+    assert save_event["modifier"] == 2
+    assert save_event["total"] == 7
+    assert save_event["success"] is False
+    assert save_event["save_effect"] == "half"
+    assert save_event["damage"] == [
+        {"dice": "4d6", "amount": 4, "type": "Acid", "critical": False}
+    ]
+    assert character_damage["type"] == "damage"
+    assert character_damage["target"] == "Ariel"
+    assert character_damage["hp_after"] == 3
+
+
+async def _set_character_data(db_session, character_id: str, mutate) -> None:
+    character = await db_session.get(Character, UUID(str(character_id)))
+    assert character is not None
+    data = dict(character.data or {})
+    mutate(data)
+    character.data = data
+    await db_session.commit()
+
+
+async def test_short_rest_restores_class_resources(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "restresources@example.com",
+        character_class="Fighter",
+        constitution=14,
+    )
+
+    def spend(data: dict) -> None:
+        resources = data.get("class_resources") or {}
+        entry = resources.get("second_wind")
+        if isinstance(entry, dict):
+            data["class_resources"] = {
+                **resources,
+                "second_wind": {**entry, "remaining": 1},
+            }
+        data["rage"] = {"rounds_left": 3, "damage_bonus": 2}
+        data["dodge"] = {"until": "start_of_next_turn", "round": 1}
+
+    await _set_character_data(db_session, character_id, spend)
+    roll_generator.die_sequence = [6]
+
+    exchange = await send_turn(client, campaign_id, "Делаю короткий отдых.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    event = combat["events"][0]
+    assert event["type"] == "short_rest"
+    assert event["resources_restored"] == {"second_wind": 1}
+
+    character = await db_session.get(Character, UUID(str(character_id)))
+    assert character is not None
+    resources = character.data["class_resources"]
+    assert resources["second_wind"] == {"total": 2, "remaining": 2}
+    assert character.data["rage"] is None
+    assert character.data["dodge"] is None
+
+
+async def test_long_rest_restores_all_class_resources(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "longrestresources@example.com",
+        character_class="Barbarian",
+        strength=16,
+        constitution=14,
+    )
+
+    def spend(data: dict) -> None:
+        resources = data.get("class_resources") or {}
+        entry = resources.get("rages")
+        if isinstance(entry, dict):
+            data["class_resources"] = {
+                **resources,
+                "rages": {**entry, "remaining": 0},
+            }
+        data["rage"] = {"rounds_left": 5, "damage_bonus": 2}
+        data["dodge"] = {"until": "start_of_next_turn", "round": 2}
+
+    await _set_character_data(db_session, character_id, spend)
+
+    exchange = await send_turn(client, campaign_id, "Делаю долгий отдых.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    event = combat["events"][0]
+    assert event["type"] == "long_rest"
+    assert event["resources_restored"] == {"rages": 2}
+
+    character = await db_session.get(Character, UUID(str(character_id)))
+    assert character is not None
+    resources = character.data["class_resources"]
+    assert resources["rages"]["remaining"] == 2
+    assert character.data["rage"] is None
+    assert character.data["dodge"] is None
+
+
+async def test_short_rest_leaves_bardic_without_font(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "bardrest@example.com",
+        character_class="Bard",
+        charisma=16,
+        constitution=14,
+    )
+
+    def spend(data: dict) -> None:
+        resources = data.get("class_resources") or {}
+        entry = resources.get("bardic_inspiration")
+        if isinstance(entry, dict):
+            data["class_resources"] = {
+                **resources,
+                "bardic_inspiration": {**entry, "remaining": 0},
+            }
+
+    await _set_character_data(db_session, character_id, spend)
+    roll_generator.die_sequence = [6]
+
+    exchange = await send_turn(client, campaign_id, "Делаю короткий отдых.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    event = combat["events"][0]
+    assert "resources_restored" not in event
+
+    character = await db_session.get(Character, UUID(str(character_id)))
+    assert character is not None
+    entry = character.data["class_resources"]["bardic_inspiration"]
+    assert entry["remaining"] == 0
+
+
+async def test_rage_activation_spends_resource_and_boosts_damage(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    battleaxe = CatalogRow(
+        category="weapon",
+        name="Battleaxe",
+        level=None,
+        school=None,
+        properties={
+            "damage": "1d8 Slashing",
+            "ranged": False,
+            "finesse": False,
+        },
+    )
+    await load_catalog(db_session, [battleaxe])
+    axe_item = await db_session.scalar(
+        select(CatalogItem).where(CatalogItem.name == "Battleaxe")
+    )
+    assert axe_item is not None
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "ragebarb@example.com",
+        character_class="Barbarian",
+        strength=16,
+        max_hp=12,
+        armor_class=14,
+    )
+    response = await client.patch(
+        f"/api/v1/characters/{character_id}/sheet",
+        json={
+            "inventory": [
+                {
+                    "name": "Battleaxe",
+                    "quantity": 1,
+                    "catalog_item_id": str(axe_item.id),
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    exchange = await send_turn(client, campaign_id, "Впадаю в ярость!")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    rage_event, resource_event, ability_event = combat["events"]
+    assert rage_event["type"] == "rage"
+    assert rage_event["state"] == "start"
+    assert rage_event["damage_bonus"] == 2
+    assert resource_event["type"] == "resource"
+    assert resource_event["resource"] == "rages"
+    assert resource_event["spent"] == 1
+    assert resource_event["remaining"] == 1
+    assert resource_event["total"] == 2
+    assert ability_event["type"] == "ability"
+    assert ability_event["ability"] == "rage"
+
+    roll_generator.d20_sequence = [14, 16, 12, 18]
+    roll_generator.die_sequence = [1, 1, 4]
+
+    exchange = await send_turn(
+        client, campaign_id, "Атакую гоблина боевым топором."
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    events = combat["events"]
+    attack = next(
+        event for event in events if event["type"] == "attack"
+    )
+    assert attack["hit"] is True
+    assert len(attack["damage"]) == 2
+    assert attack["damage"][0]["dice"] == "1d8"
+    assert attack["damage"][0]["amount"] == 4
+    assert attack["damage"][1] == {
+        "dice": "+2",
+        "amount": 2,
+        "type": None,
+        "critical": False,
+    }
+    goblin_damage = next(
+        event
+        for event in events
+        if event.get("type") == "damage" and event["target"] == "Гоблин"
+    )
+    assert goblin_damage["hp_after"] == 4
+
+    roll_generator.d20_sequence = [2]
+    exchange = await send_turn(client, campaign_id, "Завершаю ярость.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    end_event = next(
+        event for event in combat["events"] if event["type"] == "rage"
+    )
+    assert end_event["state"] == "end"
+    assert end_event["reason"] == "завершена игроком"
+    character = await db_session.get(Character, UUID(str(character_id)))
+    assert character is not None
+    assert character.data["rage"] is None
+
+
+async def test_rage_without_resource_is_deferred(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    _character_id, campaign_id = await setup_campaign(
+        client, "ragewiz@example.com"
+    )
+
+    exchange = await send_turn(client, campaign_id, "Впадаю в ярость!")
+
+    assert exchange["user_message"]["combat"] is None
+    assert roll_generator.calls == 0
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "нет доступных применений ярости"
+    )
+
+
+async def test_second_wind_heals_and_spends(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "secondwind@example.com",
+        character_class="Fighter",
+        constitution=14,
+        max_hp=10,
+    )
+
+    def damage(data: dict) -> None:
+        del data
+
+    await _set_character_data(db_session, character_id, damage)
+    character = await db_session.get(Character, UUID(str(character_id)))
+    assert character is not None
+    character.current_hp = 4
+    await db_session.commit()
+    roll_generator.die_sequence = [6]
+
+    exchange = await send_turn(
+        client, campaign_id, "Использую второе дыхание."
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    heal_event, resource_event, ability_event = combat["events"]
+    assert heal_event["type"] == "heal"
+    assert heal_event["hp_before"] == 4
+    assert heal_event["amount"] == 7
+    assert heal_event["hp_after"] == 11
+    assert resource_event["resource"] == "second_wind"
+    assert resource_event["remaining"] == 1
+    assert ability_event["ability"] == "second_wind"
+
+
+def _scene_creature(creature_id: str, key: str, name: str) -> dict:
+    return {
+        "id": creature_id,
+        "key": key,
+        "name": name,
+        "is_monster": True,
+        "ac": 15,
+        "hp": 10,
+        "max_hp": 10,
+        "temp_hp": 0,
+        "initiative_bonus": 2,
+        "conditions": {},
+        "uses_left": {},
+        "dead": False,
+    }
+
+
+async def test_turn_undead_saves_against_scene_undead(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    _character_id, campaign_id = await setup_campaign(
+        client,
+        "turnundead@example.com",
+        character_class="Cleric",
+        level=2,
+        wisdom=16,
+    )
+    await send_turn(client, campaign_id, "Я осматриваюсь.")
+    scene = await get_scene(db_session, campaign_id)
+    scene["creatures"] = {
+        "c-1": _scene_creature("c-1", "Skeleton", "Скелет"),
+        "c-2": _scene_creature("c-2", "Goblin Warrior", "Гоблин"),
+    }
+    await set_scene(db_session, campaign_id, scene)
+    roll_generator.d20_sequence = [2]
+
+    exchange = await send_turn(client, campaign_id, "Использую изгнание нежити.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    resource_event, ability_event, save_event = combat["events"][:3]
+    assert resource_event["resource"] == "channel_divinity"
+    assert resource_event["remaining"] == 1
+    assert ability_event["ability"] == "turn_undead"
+    assert save_event["actor"] == "Скелет"
+    assert save_event["ability"] == "wisdom"
+    assert save_event["dc"] == 13
+    assert save_event["action"] == "Turn Undead"
+    assert save_event["modifier"] == -1
+    assert save_event["total"] == 1
+    assert save_event["success"] is False
+    condition_events = [
+        event for event in combat["events"] if event.get("type") == "condition"
+    ]
+    assert [event["condition"] for event in condition_events] == [
+        "Frightened",
+        "Incapacitated",
+    ]
+    state = await get_scene(db_session, campaign_id)
+    skeleton_conditions = state["creatures"]["c-1"]["conditions"]
+    assert set(skeleton_conditions) == {"Frightened", "Incapacitated"}
+    assert skeleton_conditions["Frightened"]["duration"] == {
+        "kind": "until_damage",
+        "rounds": 10,
+    }
+    assert state["creatures"]["c-2"]["conditions"] == {}
+
+
+async def test_dodge_costs_focus_and_penalizes_monster_attacks(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "dodgemonk@example.com",
+        character_class="Monk",
+        level=2,
+        dexterity=16,
+        wisdom=14,
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    roll_generator.d20_sequence = [10, 5, 18]
+    roll_generator.die_sequence = [3]
+    exchange = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+    assert exchange["user_message"]["combat"] is not None
+
+    roll_generator.d20_sequence = [11, 3]
+    roll_generator.die_sequence = []
+    exchange = await send_turn(client, campaign_id, "Уклоняюсь.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    resource_event, ability_event, monster_attack = combat["events"]
+    assert resource_event["type"] == "resource"
+    assert resource_event["resource"] == "focus_points"
+    assert resource_event["remaining"] == 1
+    assert ability_event["ability"] == "dodge"
+    assert monster_attack["type"] == "monster_attack"
+    assert monster_attack["mode"] == "disadvantage"
+    assert monster_attack["dice"] == [11, 3]
+    assert monster_attack["d20"] == 3
+    assert monster_attack["hit"] is False
+
+
+async def test_magical_cunning_restores_pact_slots(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_warlock_campaign(
+        client,
+        "magicalcunning@example.com",
+        level=2,
+    )
+
+    def spend(data: dict) -> None:
+        slots = data.get("spell_slots") or {}
+        if slots.get("progression") == "warlock":
+            data["spell_slots"] = {**slots, "remaining": 0}
+
+    await _set_character_data(db_session, character_id, spend)
+
+    exchange = await send_turn(
+        client, campaign_id, "Использую магическую хитрость."
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert combat["note"] == (
+        "магическая хитрость: восстановлено pact-ячеек — 1"
+    )
+    resource_event, ability_event = combat["events"]
+    assert resource_event["resource"] == "magical_cunning"
+    assert resource_event["remaining"] == 0
+    assert ability_event["ability"] == "magical_cunning"
+    character = await db_session.get(Character, UUID(str(character_id)))
+    assert character is not None
+    assert character.data["spell_slots"]["remaining"] == 1
+
+
+async def _set_hp(
+    db_session,
+    character_id: str,
+    current_hp: int,
+    max_hp: int,
+) -> None:
+    character = await db_session.get(Character, UUID(str(character_id)))
+    assert character is not None
+    character.current_hp = current_hp
+    character.max_hp = max_hp
+    await db_session.commit()
+
+
+async def test_dodge_applies_to_pre_monster_attacks_next_round(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "dodgepre@example.com",
+        character_class="Monk",
+        level=2,
+        dexterity=16,
+        wisdom=14,
+        constitution=14,
+    )
+    await _set_hp(db_session, character_id, 30, 30)
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    roll_generator.d20_sequence = [12, 16, 10, 18]
+    roll_generator.die_sequence = [1, 1, 3]
+    first = await send_turn(client, campaign_id, "Я атакую гоблина кинжалом.")
+    assert first["user_message"]["combat"] is not None
+
+    roll_generator.d20_sequence = [12]
+    roll_generator.die_sequence = [1, 1]
+    second = await send_turn(client, campaign_id, "Уклоняюсь.")
+    assert second["user_message"]["combat"] is not None
+
+    roll_generator.d20_sequence = [11, 3, 18]
+    roll_generator.die_sequence = [3]
+    exchange = await send_turn(
+        client, campaign_id, "Я атакую гоблина кинжалом."
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    monster_attack, attack = (
+        combat["events"][0],
+        combat["events"][1],
+    )
+    assert monster_attack["type"] == "monster_attack"
+    assert monster_attack["mode"] == "disadvantage"
+    assert monster_attack["dice"] == [11, 3]
+    assert monster_attack["d20"] == 3
+    assert monster_attack["hit"] is False
+    assert attack["type"] == "attack"
+    assert attack["hit"] is True
+
+
+def _dragon_creature() -> dict:
+    return {
+        "id": "c-1",
+        "key": "Adult Black Dragon",
+        "name": "Дракон",
+        "is_monster": True,
+        "ac": 19,
+        "hp": 195,
+        "max_hp": 195,
+        "temp_hp": 0,
+        "initiative_bonus": 12,
+        "conditions": {},
+        "uses_left": {},
+        "dead": False,
+    }
+
+
+async def test_dragon_uses_recharge_breath_before_multiattack(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "dragonbreath@example.com"
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await send_turn(client, campaign_id, "Я осматриваюсь.")
+    scene = await get_scene(db_session, campaign_id)
+    scene["creatures"] = {"c-1": _dragon_creature()}
+    await set_scene(db_session, campaign_id, scene)
+    roll_generator.d6 = 6
+    roll_generator.d20_sequence = [5, 2, 2]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую дракона кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    save_event, damage_event = combat["events"]
+    assert save_event["type"] == "save"
+    assert save_event["actor"] == "Ariel"
+    assert save_event["action"] == "Acid Breath"
+    assert save_event["ability"] == "dexterity"
+    assert save_event["dc"] == 18
+    assert save_event["total"] == 4
+    assert save_event["success"] is False
+    assert save_event["save_effect"] == "half"
+    assert damage_event["type"] == "damage"
+    assert damage_event["amount"] == 12
+    assert damage_event["damage_type"] == "Acid"
+    assert not any(
+        event["type"] == "monster_attack" for event in combat["events"]
+    )
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "персонаж без сознания, действие пропущено"
+    )
+
+
+async def test_dragon_falls_back_to_multiattack_when_recharge_fails(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "dragonmulti@example.com", level=5
+    )
+    await _set_hp(db_session, character_id, 60, 60)
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await send_turn(client, campaign_id, "Я осматриваюсь.")
+    scene = await get_scene(db_session, campaign_id)
+    scene["creatures"] = {
+        "c-1": {
+            "id": "c-1",
+            "key": "Adult White Dragon",
+            "name": "Дракон",
+            "is_monster": True,
+            "ac": 18,
+            "hp": 200,
+            "max_hp": 200,
+            "temp_hp": 0,
+            "initiative_bonus": 10,
+            "conditions": {},
+            "uses_left": {},
+            "dead": False,
+        }
+    }
+    await set_scene(db_session, campaign_id, scene)
+    roll_generator.d6 = 4
+    roll_generator.d20_sequence = [5, 2, 2, 2, 2, 18]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую дракона кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    monster_attacks = [
+        event
+        for event in combat["events"]
+        if event["type"] == "monster_attack"
+    ]
+    assert [event["action"] for event in monster_attacks] == ["Rend"] * 3
+    assert not any(
+        event["type"] == "save" for event in combat["events"]
+    )
+
+
+async def test_lay_on_hands_self_heal_and_named_creature_deferred(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "layhands@example.com",
+        character_class="Paladin",
+        level=1,
+        strength=16,
+        charisma=14,
+        constitution=14,
+    )
+    await _set_hp(db_session, character_id, 4, 20)
+
+    exchange = await send_turn(
+        client, campaign_id, "Накладываю руки на гоблина, трачу 5 хитов."
+    )
+    assert exchange["user_message"]["combat"] is None
+    assert roll_generator.calls == 0
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "лечение другого существа пока арбитрское"
+    )
+
+    exchange = await send_turn(
+        client, campaign_id, "Накладываю руки на себя, трачу 5 хитов."
+    )
+    assert roll_generator.calls == 0
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    heal_event, resource_event, ability_event = combat["events"]
+    assert heal_event["type"] == "heal"
+    assert heal_event["hp_before"] == 4
+    assert heal_event["amount"] == 5
+    assert heal_event["hp_after"] == 9
+    assert resource_event["resource"] == "lay_on_hands"
+    assert resource_event["spent"] == 5
+    assert resource_event["remaining"] == 0
+    assert ability_event["ability"] == "lay_on_hands"
+
+
+async def test_magical_cunning_full_slots_deferred(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    _character_id, campaign_id = await setup_warlock_campaign(
+        client, "cunningfull@example.com", level=2
+    )
+
+    exchange = await send_turn(
+        client, campaign_id, "Использую магическую хитрость."
+    )
+    assert exchange["user_message"]["combat"] is None
+    assert roll_generator.calls == 0
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "все pact-ячейки уже полны"
+    )
+
+
+async def test_turn_undead_without_undead_deferred(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "turnundeadnone@example.com",
+        character_class="Cleric",
+        level=2,
+        wisdom=16,
+    )
+    await send_turn(client, campaign_id, "Я осматриваюсь.")
+    scene = await get_scene(db_session, campaign_id)
+    scene["creatures"] = {
+        "c-1": _scene_creature("c-1", "Goblin Warrior", "Гоблин")
+    }
+    await set_scene(db_session, campaign_id, scene)
+
+    exchange = await send_turn(client, campaign_id, "Использую изгнание нежити.")
+
+    assert exchange["user_message"]["combat"] is None
+    assert roll_generator.calls == 0
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "в сцене нет нежити"
+    )
+    character = await get_character_row(db_session, character_id)
+    assert character.data["class_resources"]["channel_divinity"][
+        "remaining"
+    ] == 2
+
+
+async def test_divine_spark_heal(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "sparkheal@example.com",
+        character_class="Cleric",
+        level=2,
+        wisdom=16,
+        constitution=14,
+    )
+    await _set_hp(db_session, character_id, 4, 20)
+    roll_generator.die_sequence = [5]
+
+    exchange = await send_turn(
+        client, campaign_id, "Божественной искрой лечу себя."
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    resource_event, heal_event, ability_event = combat["events"]
+    assert resource_event["resource"] == "channel_divinity"
+    assert resource_event["spent"] == 1
+    assert resource_event["remaining"] == 1
+    assert heal_event["type"] == "heal"
+    assert heal_event["hp_before"] == 4
+    assert heal_event["amount"] == 8
+    assert heal_event["hp_after"] == 12
+    assert ability_event["ability"] == "divine_spark"
+    assert ability_event["detail"] == "лечение"
+    assert roll_generator.calls == 1
+
+
+async def test_divine_spark_damage_save_and_halving(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    _character_id, campaign_id = await setup_campaign(
+        client,
+        "sparkdamage@example.com",
+        character_class="Cleric",
+        level=2,
+        wisdom=16,
+        constitution=14,
+    )
+    roll_generator.d20_sequence = [10, 5, 2, 2]
+    roll_generator.die_sequence = [5]
+
+    exchange = await send_turn(
+        client,
+        campaign_id,
+        "Божественной искрой наношу некротический урон гоблину.",
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    events = combat["events"]
+    resource_event, damage_event, ability_event, save_event = events[:4]
+    assert resource_event["resource"] == "channel_divinity"
+    assert damage_event["type"] == "damage"
+    assert damage_event["target"] == "Гоблин"
+    assert damage_event["amount"] == 8
+    assert damage_event["damage_type"] == "Necrotic"
+    assert damage_event["hp_after"] == 2
+    assert ability_event["ability"] == "divine_spark"
+    assert ability_event["target"] == "Гоблин"
+    assert save_event["type"] == "save"
+    assert save_event["actor"] == "Гоблин"
+    assert save_event["ability"] == "constitution"
+    assert save_event["action"] == "Divine Spark"
+    assert save_event["dc"] == 13
+    assert save_event["d20"] == 2
+    assert save_event["modifier"] == 0
+    assert save_event["total"] == 2
+    assert save_event["success"] is False
+    assert save_event["save_effect"] == "half"
+    assert save_event["damage"] == [
+        {
+            "dice": "1d8+3",
+            "amount": 8,
+            "type": "Necrotic",
+            "critical": False,
+        }
+    ]
+    assert events[4]["type"] == "monster_attack"
+
+
+async def test_flurry_of_blows_strikes_twice(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "flurry@example.com",
+        character_class="Monk",
+        level=2,
+        dexterity=16,
+        wisdom=14,
+        constitution=14,
+    )
+    await _set_hp(db_session, character_id, 30, 30)
+    roll_generator.d20_sequence = [10, 5, 18, 18]
+    roll_generator.die_sequence = [4, 4]
+
+    exchange = await send_turn(client, campaign_id, "Шквал ударов по гоблину.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    events = combat["events"]
+    (
+        resource_event,
+        ability_event,
+        first_attack,
+        first_damage,
+        second_attack,
+        second_damage,
+    ) = events
+    assert resource_event["resource"] == "focus_points"
+    assert resource_event["spent"] == 1
+    assert resource_event["remaining"] == 1
+    assert ability_event["ability"] == "flurry"
+    assert ability_event["target"] == "Гоблин"
+    for attack in (first_attack, second_attack):
+        assert attack["type"] == "attack"
+        assert attack["attack_bonus"] == 5
+        assert attack["hit"] is True
+        assert attack["damage"][0]["dice"] == "1d6+3"
+        assert attack["damage"][0]["type"] == "Bludgeoning"
+    assert first_damage["hp_after"] == 3
+    assert second_damage["hp_after"] == 0
+    assert combat["combat_over"] is True
+    character = await get_character_row(db_session, character_id)
+    assert character.data["class_resources"]["focus_points"][
+        "remaining"
+    ] == 1
+
+
+async def test_step_of_the_wind_and_bardic_inspiration(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    _monk_id, monk_campaign = await setup_campaign(
+        client,
+        "stepwind@example.com",
+        character_class="Monk",
+        level=2,
+        dexterity=16,
+        wisdom=14,
+    )
+
+    step = await send_turn(client, monk_campaign, "Шаг ветра.")
+    step_combat = step["user_message"]["combat"]
+    assert step_combat is not None
+    step_resource, step_ability = step_combat["events"]
+    assert step_resource["resource"] == "focus_points"
+    assert step_resource["spent"] == 1
+    assert step_resource["remaining"] == 1
+    assert step_ability["ability"] == "step_of_the_wind"
+    assert roll_generator.calls == 0
+
+    await register_and_login(client, "bardinspire@example.com")
+    response = await client.post(
+        "/api/v1/characters",
+        json=character_payload(
+            character_class="Bard",
+            level=1,
+            charisma=16,
+        ),
+    )
+    assert response.status_code == 201, response.text
+    character_id = response.json()["id"]
+    response = await client.post(
+        "/api/v1/campaigns",
+        json={"name": "Bard Hall", "character_id": character_id},
+    )
+    assert response.status_code == 201, response.text
+    bard_campaign = response.json()["id"]
+
+    inspire = await send_turn(
+        client, bard_campaign, "Использую бардовское вдохновение."
+    )
+    inspire_combat = inspire["user_message"]["combat"]
+    assert inspire_combat is not None
+    inspire_resource, inspire_ability = inspire_combat["events"]
+    assert inspire_resource["resource"] == "bardic_inspiration"
+    assert inspire_resource["spent"] == 1
+    assert inspire_resource["remaining"] == 2
+    assert inspire_resource["total"] == 3
+    assert inspire_ability["ability"] == "bardic_inspiration"
+    assert inspire_ability["detail"] == "кость d6"
+    assert roll_generator.calls == 0
+
+
+async def test_sorcery_conversion_both_directions(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "sorceryconv@example.com",
+        character_class="Sorcerer",
+        level=2,
+        charisma=16,
+        constitution=14,
+    )
+    character = await get_character_row(db_session, character_id)
+    assert character.data["spell_slots"] == {
+        "progression": "full",
+        "slots": {"1": {"total": 3, "remaining": 3}},
+    }
+    assert character.data["class_resources"]["sorcery_points"] == {
+        "total": 2,
+        "remaining": 2,
+    }
+
+    exchange = await send_turn(
+        client, campaign_id, "Создаю ячейку 1 уровня из очков."
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    resource_event, ability_event = combat["events"]
+    assert resource_event["resource"] == "sorcery_points"
+    assert resource_event["spent"] == 2
+    assert resource_event["remaining"] == 0
+    assert ability_event["ability"] == "sorcery_conversion"
+    assert ability_event["detail"] == "создана ячейка 1-го уровня"
+    character = await get_character_row(db_session, character_id)
+    assert character.data["spell_slots"]["slots"]["1"]["remaining"] == 4
+    assert character.data["class_resources"]["sorcery_points"][
+        "remaining"
+    ] == 0
+
+    exchange = await send_turn(
+        client, campaign_id, "Трачу ячейку 1 уровня на очки."
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    resource_event, ability_event = combat["events"]
+    assert resource_event["resource"] == "sorcery_points"
+    assert resource_event["restored"] == 1
+    assert resource_event["remaining"] == 1
+    assert resource_event["total"] == 2
+    assert ability_event["ability"] == "sorcery_conversion"
+    assert ability_event["detail"] == (
+        "ячейка 1-го уровня обменяна на очки"
+    )
+    character = await get_character_row(db_session, character_id)
+    assert character.data["spell_slots"]["slots"]["1"]["remaining"] == 3
+    assert character.data["class_resources"]["sorcery_points"][
+        "remaining"
+    ] == 1
+    assert roll_generator.calls == 0
+
+
+async def test_stunning_strike_applies_stunned_on_failed_save(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "stun@example.com",
+        character_class="Monk",
+        level=2,
+        dexterity=16,
+        wisdom=14,
+        constitution=14,
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    roll_generator.d20_sequence = [10, 5, 18, 2]
+    roll_generator.die_sequence = [3]
+
+    exchange = await send_turn(
+        client,
+        campaign_id,
+        "Бью гоблина кинжалом с оглушающим ударом.",
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    (
+        attack,
+        damage_event,
+        resource_event,
+        ability_event,
+        save_event,
+        condition_event,
+    ) = combat["events"]
+    assert attack["type"] == "attack"
+    assert attack["hit"] is True
+    assert damage_event["hp_after"] == 4
+    assert resource_event["resource"] == "focus_points"
+    assert resource_event["spent"] == 1
+    assert resource_event["remaining"] == 1
+    assert ability_event["ability"] == "stunning_strike"
+    assert ability_event["target"] == "Гоблин"
+    assert save_event["type"] == "save"
+    assert save_event["actor"] == "Гоблин"
+    assert save_event["ability"] == "constitution"
+    assert save_event["action"] == "Stunning Strike"
+    assert save_event["dc"] == 12
+    assert save_event["d20"] == 2
+    assert save_event["modifier"] == 0
+    assert save_event["success"] is False
+    assert condition_event["type"] == "condition"
+    assert condition_event["condition"] == "Stunned"
+    assert condition_event["target"] == "Гоблин"
+    assert combat["note"] == "Гоблин пропускает ход: бездействует"
+    state = await get_scene(db_session, campaign_id)
+    conditions = state["creatures"]["c-1"]["conditions"] if "c-1" in state[
+        "creatures"
+    ] else next(iter(state["creatures"].values()))["conditions"]
+    assert conditions["Stunned"]["duration"] == {
+        "kind": "end_of_next_turn",
+        "applied_round": 1,
+    }
+
+
+async def test_stunning_strike_miss_does_not_spend_focus(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "stunmiss@example.com",
+        character_class="Monk",
+        level=2,
+        dexterity=16,
+        wisdom=14,
+        constitution=14,
+    )
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    roll_generator.d20_sequence = [10, 5, 2, 2]
+
+    exchange = await send_turn(
+        client,
+        campaign_id,
+        "Бью гоблина кинжалом с оглушающим ударом.",
+    )
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert not any(
+        event["type"] == "resource" for event in combat["events"]
+    )
+    assert combat["events"][0]["hit"] is False
+    character = await get_character_row(db_session, character_id)
+    assert character.data["class_resources"]["focus_points"][
+        "remaining"
+    ] == 2
+
+
+async def test_stunning_strike_without_focus_deferred(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "stunnofocus@example.com",
+        character_class="Monk",
+        level=2,
+        dexterity=16,
+        wisdom=14,
+    )
+
+    def drain(data: dict) -> None:
+        resources = data.get("class_resources") or {}
+        entry = resources.get("focus_points")
+        if isinstance(entry, dict):
+            data["class_resources"] = {
+                **resources,
+                "focus_points": {**entry, "remaining": 0},
+            }
+
+    await _set_character_data(db_session, character_id, drain)
+
+    exchange = await send_turn(
+        client,
+        campaign_id,
+        "Бью гоблина кинжалом с оглушающим ударом.",
+    )
+    assert exchange["user_message"]["combat"] is None
+    assert roll_generator.calls == 0
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "нет очков фокуса для оглушающего удара"
+    )
+
+
+async def test_rage_halves_weapon_damage_and_bans_cast(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "rageresist@example.com",
+        character_class="Barbarian",
+        level=1,
+        strength=16,
+        dexterity=14,
+        constitution=14,
+    )
+    await _set_hp(db_session, character_id, 30, 30)
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    exchange = await send_turn(client, campaign_id, "Впадаю в ярость!")
+    assert exchange["user_message"]["combat"] is not None
+
+    roll_generator.d20_sequence = [5, 14, 12, 18]
+    roll_generator.die_sequence = [1, 1, 3]
+    exchange = await send_turn(client, campaign_id, "Атакую гоблина кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    character_damage = [
+        event
+        for event in combat["events"]
+        if event.get("type") == "damage" and event.get("target") == "Ariel"
+    ]
+    assert len(character_damage) == 1
+    assert character_damage[0]["amount"] == 1
+    assert character_damage[0]["hp_before"] == 30
+    assert character_damage[0]["hp_after"] == 29
+
+    calls_before = roll_generator.calls
+    exchange = await send_turn(client, campaign_id, "Кастую огненный шар.")
+    assert exchange["user_message"]["combat"] is None
+    assert roll_generator.calls == calls_before
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "нельзя кастовать в ярости"
+    )
+
+
+async def test_incapacitating_condition_ends_rage_and_skips_action(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "rageincap@example.com",
+        character_class="Barbarian",
+        level=1,
+        strength=16,
+        dexterity=14,
+        constitution=14,
+        charisma=10,
+    )
+    await _set_hp(db_session, character_id, 30, 30)
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    exchange = await send_turn(client, campaign_id, "Впадаю в ярость!")
+    assert exchange["user_message"]["combat"] is not None
+    await send_turn(client, campaign_id, "Я осматриваюсь.")
+    scene = await get_scene(db_session, campaign_id)
+    scene["creatures"] = {
+        "c-1": _scene_creature("c-1", "Ghost", "Призрак")
+    }
+    await set_scene(db_session, campaign_id, scene)
+    roll_generator.d6 = 6
+    roll_generator.d20_sequence = [5, 14, 2]
+
+    exchange = await send_turn(client, campaign_id, "Атакую призрака кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    events = combat["events"]
+    save_event = next(event for event in events if event["type"] == "save")
+    assert save_event["action"] == "Possession"
+    assert save_event["actor"] == "Ariel"
+    assert save_event["ability"] == "charisma"
+    assert save_event["dc"] == 13
+    assert save_event["success"] is False
+    rage_end = next(event for event in events if event["type"] == "rage")
+    assert rage_end["state"] == "end"
+    assert rage_end["reason"] == "персонаж обездвижен"
+    condition_event = next(
+        event for event in events if event["type"] == "condition"
+    )
+    assert condition_event["condition"] == "Incapacitated"
+    assert not any(
+        event["type"] == "attack" for event in events
+    )
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["combat_deferred_reason"] == (
+        "персонаж бездействует: боевые действия недоступны"
+    )
+    character = await get_character_row(db_session, character_id)
+    assert character.data["rage"] is None
+
+
+async def test_legacy_character_gets_class_resources_on_rest(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "legacyres@example.com",
+        character_class="Fighter",
+        constitution=14,
+    )
+
+    def strip(data: dict) -> None:
+        data.pop("class_resources", None)
+
+    await _set_character_data(db_session, character_id, strip)
+    roll_generator.die_sequence = [6]
+
+    exchange = await send_turn(client, campaign_id, "Делаю короткий отдых.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert combat["events"][0]["type"] == "short_rest"
+    character = await get_character_row(db_session, character_id)
+    assert character.data["class_resources"]["second_wind"] == {
+        "total": 2,
+        "remaining": 2,
+    }
+
+
+async def test_prompt_character_includes_combat_applied_condition(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+    fake_chat,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client, "promptprone@example.com"
+    )
+    await _set_hp(db_session, character_id, 30, 30)
+    await add_sheet_attack(
+        client,
+        character_id,
+        name="Кинжал",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    await send_turn(client, campaign_id, "Я осматриваюсь.")
+    scene = await get_scene(db_session, campaign_id)
+    scene["creatures"] = {
+        "c-1": _scene_creature("c-1", "Boar", "Кабан")
+    }
+    await set_scene(db_session, campaign_id, scene)
+    roll_generator.d20_sequence = [5, 14, 20, 18, 12]
+
+    exchange = await send_turn(client, campaign_id, "Я атакую кабана кинжалом.")
+
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    condition_event = next(
+        event for event in combat["events"] if event["type"] == "condition"
+    )
+    assert condition_event["condition"] == "Prone"
+    assert condition_event["target"] == "Ariel"
+    contents = [
+        call[1].content for call in fake_chat.calls if len(call) > 1
+    ]
+    assert any('"Prone"' in content for content in contents)
+
+
+async def test_guard_ignores_ordinary_narration_numbers() -> None:
+    assert not _has_fabricated_mechanics(
+        "До рассвета осталось 3 часа.", None, None
+    )
+    assert not _has_fabricated_mechanics(
+        "В колчане осталось 12 стрел.", None, None
+    )
+    assert not _has_fabricated_mechanics(
+        "Осталось только 2 дня пути.", None, None
+    )
+    assert not _has_fabricated_mechanics(
+        "Ярость бури длилась 3 дня.", None, None
     )

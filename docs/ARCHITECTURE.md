@@ -209,35 +209,146 @@ OPENCODE_GO_POLICY.md      политика провайдера
       `death_saves_reset`. Отдых при 0 хитов — deferred (канон), в активном бою
       запрещён; смерти — по канону 5.2.1 (1 — два
       провала, 20 — 1 хит и сброс, 3 успеха — стабилизация, 3 провала — смерть).
-     Раунды по инициативе (v2): первый распознанный `attack`/`cast` с целью бросает
-     инициативу персонажа (d20 + мод DEX из `data.ability_modifiers`) и всех живых
-     существ сцены, открывает блок `state.combat` (`round` + детерминированный
-     `order`: итог по убыванию, бонус по убыванию, имя по возрастанию); новый монстр
-     в активном бою входит собственным броском и вставляется в порядок. Раунд
-     продвигают только `attack`/`cast`/`death_save`: монстры с большей инициативой
-     бьют до действия игрока, с меньшей — после, каждый — одной лучшей атакой
-     (`monster_best_attack`) по `armor_class` персонажа; урон проходит через
-     временные хиты, активную концентрацию (спасбросок CON против DC = max(10,
-     урон/2), кап 30; падение до 0 снимает концентрацию без броска) и правила
-     0 хитов: монстры продолжают бить с преимуществом, каждое попадание — крит и
-     провал спасброска от смерти без броска d20 (крит — два провала), остаточный
-     урон ≥ max HP — мгновенная смерть. `condition_on_hit` атаки записывается в
-     `character_conditions` и видна мастеру; монстр без разбираемой атаки (или
-     действия со спасброском, Multiattack) пропускает ход с пометкой `note`
-     (fail-closed). Конец боя — все монстры мертвы или персонаж погиб: `creatures`
-     и блок боя очищаются, payload получает `combat_over`. Отдых в активном бою
-     запрещён (`mechanic_deferred`), `attack`/`cast` при 0 хитов или смерти
-     персонажа — deferred без продвижения раунда. Рассчитанные события собираются в
-     `metadata.combat` пользовательского сообщения (контракт: `{version, kind:
-     "combat", initiative: [{combatant, bonus, d20, total}], events: [...]}` плюс
-     опциональные `round`, `combat_over`, `note` — типизированные dataclass-ы
-     `app/rules/combat_events.py`, числа нового события `death_save_failure`
-     разрешаются проверкой ответа автоматически), изменения персонажа
-     (`current_hp`, `temp_hp`, `data`, строки `character_conditions`) и сцены
-     пишутся той же транзакцией до `add_message`; replay по `client_message_id`
-     переиспользует сохранённые события и не пишет состояния повторно.
+      Раунды по инициативе (v2): первый распознанный `attack`/`cast`/`ability` с целью бросает
+      инициативу персонажа (d20 + мод DEX из `data.ability_modifiers` − штраф истощения) и всех живых
+      существ сцены, открывает блок `state.combat` (`round` + детерминированный
+      `order`: итог по убыванию, бонус по убыванию, имя по возрастанию); новый монстр
+      в активном бою входит собственным броском и вставляется в порядок. Раунд
+      продвигают только выполненные боевые действия `attack`/`cast`/`death_save`/`ability`:
+      монстры с большей инициативой
+      бьют до действия игрока, с меньшей — после. Политика хода монстра (v3,
+      `monster_action_candidates`): 1) ограниченные save-действия
+      (`recharge`/(N/Day)) пробуются первыми: бросок d6 и счётчик
+      использования решают доступность, недоступно — fallback к атаке;
+      2) структурированный Multiattack (`kind: "multiattack"`,
+      `attacks: [{name, count}]` — все имена обязаны существовать среди атак
+      статблока) выполняет атаку по каждой единице последовательности;
+      3) иначе лучшая одиночная атака (`monster_best_attack`); 4) иначе
+      save-действие без ограничений с уроном или простым `conditions_on_fail`:
+      персонаж бросает спасбросок против DC статблока
+      (`SaveEvent.action`, провал — полный урон и состояния, успех —
+      половина при `save_effect="half"`, иначе ничего). Recharge-действия
+      (`recharge: [low, high]`) бросают d6 в начале хода монстра; счётчики
+      `uses_per_day` хранятся в `uses_left` состояния существа на бой и
+      тратятся по использованию (включая Multiattack — число использований
+      проверяется на всю последовательность). Несколько живых одноимённых
+      существ — уточняющий вопрос без броска (deferred с подсказкой «1-й,
+      2-й»); порядковые словоформы, «№2», «номер 2» и «гоблин 2» выбирают
+      цель детерминированно; единственный живой экземпляр выбирается
+      автоматически. Урон проходит через
+      временные хиты, активную концентрацию (спасбросок CON против DC = max(10,
+      урон/2), кап 30; падение до 0 снимает концентрацию без броска) и правила
+      0 хитов: монстры продолжают бить с преимуществом, каждое попадание — крит и
+      провал спасброска от смерти без броска d20 (крит — два провала), остаточный
+      урон ≥ max HP — мгновенная смерть. `condition_on_hit` атаки записывается в
+      `character_conditions` и видна мастеру; монстр без доступного действия
+      пропускает ход с пометкой `note`
+      (fail-closed). Конец боя — все монстры мертвы или персонаж погиб: `creatures`
+      и блок боя очищаются, payload получает `combat_over`, состояния персонажа
+      с боевой длительностью и transient-ключи `data.rage`/`data.dodge` снимаются
+      (`ConditionEvent`/`RageEvent`). Отдых в активном бою
+      запрещён (`mechanic_deferred`), `attack`/`cast`/`ability` при 0 хитов или смерти
+      персонажа — deferred без продвижения раунда.
+      Состояния теперь влияют на броски (pure-слой `app/rules/conditions.py`):
+      `aggregate_flags` сводит эффекты активных состояний персонажа и существ;
+      режим атаки — собственные состояния атакующего
+      (`disadvantage_on/advantage_on: attack_roll` — Blinded/Poisoned/Frightened/
+      Prone/Restrained → помеха, Invisible → преимущество) плюс состояния цели
+      (`attacks_against_advantage` и melee-вариант, `attacks_against_disadvantage`
+      и ranged-вариант — Prone: ближние с преимуществом, дальние с помехой;
+      одновременно преимущество и помеха схлопываются в normal); режимы от
+      состояний комбинируются с сценой и tool_and_skill в `decide_check`
+      (новые `mode_source`: `condition`, `rage`, `cancelled` при конфликте),
+      `data.dodge` (`{until: "start_of_next_turn", round}`) добавляет помеху
+      атакам по персонажу и преимущество DEX-спасброскам до начала следующего
+      хода (включая монстров с большей инициативой в следующем раунде),
+      ярость (`data.rage`) — преимущество проверкам/спасброскам STR.
+      Авто-провал: `str_saves`/`dex_saves` из
+      `auto_fail` (Paralyzed/Petrified/Stunned/Unconscious) — у существ и
+      персонажа, `sight/hearing_checks` — упрощённо только проверки Perception
+      персонажа. Штраф истощения −2×уровень применяется сервером ко всем d20-тестам
+      (проверки и спасброски `resolve_check`, броски атак, инициатива,
+      концентрация; спасброски от смерти — упрощение, без штрафа);
+      истощение 6 уровня убивает персонажа через существующий конвейер смерти.
+      Крит по Paralyzed/Unconscious — упрощение: любое попадание ближней атакой
+      крит (`crit_melee_within_5ft`, без позиционирования). Состояния с
+      `no_actions`/`incapacitated` блокируют боевые действия и отдых (deferred);
+      применение состояния с `breaks_concentration` сразу снимает концентрацию.
+      Длительности (`character_conditions.duration` JSONB и `conditions`
+      существа): `{"kind": "combat"}` — до конца боя (по умолчанию для
+      попаданий монстров и провалов заклинаний), `{"kind": "rounds", "rounds": N}` —
+      тик в конце каждого раунда, `{"kind": "end_of_next_turn", "applied_round": N}` —
+      до конца следующего хода персонажа, `{"kind": "save_ends", "ability", "dc"}`
+      — спасбросок владельца в конце раунда, `{"kind": "until_damage", "rounds": N}`
+      — до урона или истечения капа (Turn Undead: 10 раундов или до урона),
+      `null` — постоянное (Exhaustion); каждое снятие — `ConditionEvent`
+      `reason="removed"`. Долгий отдых снимает все непостоянные состояния,
+      кроме истощения (−1 отдельно).
+      Классовые ресурсы (`app/rules/class_resources.py`): пересоздание `data`
+      вычищает клиентские `class_resources`/`rage`/`dodge` и считает канонические
+      тоталы из `resource_table` (`"<Class> Features"`): rages (+`damage_bonus` из
+      Rage Damage), bardic_inspiration (CHA, минимум 1, +`die`), channel_divinity
+      (Cleric со 2, Paladin с 3), second_wind, focus_points (со 2) и martial_arts
+      die, lay_on_hands (5×уровень), sorcery_points (со 2), magical_cunning (со 2);
+      `remaining` сохраняется при неизменных классе и уровне (клэмп в [0, total]).
+      Отдых: короткий — Focus Points полностью, Second Wind и Channel Divinity +1
+      (кап), Bardic Inspiration полностью с Font of Inspiration (Bard 5),
+      Sorcery Points половина (округление вверх) с Sorcerous Restoration
+      (Sorcerer 5); rages и magical_cunning коротким отдыхом не восстанавливаются.
+      Долгий — все ресурсы полностью; оба отдыха снимают `data.rage`/`data.dodge`.
+      Намерение `ability` (детерминированные русские паттерны до боевых/магических
+      ключей): ярость (впадаю/использую ярость), завершение ярости, уклонение
+      (включая «терпеливую защиту»), второе дыхание, наложение рук (с числом хитов
+      «трачу N хитов» в `intent.amount`), божественная искра
+      (`intent.ability_mode`: heal/damage), изгнание нежити, шквал ударов
+      (flurry), шаг ветра, бардовское вдохновение, магическая хитрость,
+      конвертация очков чародейства и ячеек (`ability_mode`:
+      `slot_from_points`/`points_from_slot`, уровень ячейки в `intent.amount`);
+      «божественный канал» без уточнения и искра без режима — `ambiguous` с
+      подсказкой; несколько способностей сразу — `ambiguous`; «оглушающий удар»
+      в атаке выставляет `intent.stunning_strike` без отдельного намерения.
+      Выполненная способность тратит ресурс
+      (`ResourceEvent`), излучает `AbilityEvent`, а её механику считает сервер:
+      RageEvent (start/end; `data.rage = {rounds_left ≈ 100, damage_bonus,
+      attacked, damaged}`; при старте снимает концентрацию, бонус урона —
+      отдельный плоский DamageRoll к ближним оружейным STR-атакам, сопротивление
+      bludgeoning/piercing/slashing делит урон монстров пополам до временных
+      хитов; каст в ярости — deferred; в конце раунда ярость гаснет, если
+      персонаж не атаковал и не получал урон, и заканчивается на 0 раундов или
+      при Incapacitated), Second Wind (1d10 + уровень Fighter), Lay on Hands (пул
+      хитов, только само; названное существо — deferred), Divine Spark (1d8 + мод
+      WIS; heal — само, damage — спасбросок CON существа против DC = 8 + PB +
+      WIS, половина при успехе), Turn Undead (спасброски WIS всех неживых существ
+      сцены против DC = 8 + PB + мод заклинательной характеристики, провал —
+      Frightened + Incapacitated с длительностью до урона/10 раундов, иммунитеты
+      статблока уважаются; нет нежити в сцене — deferred), Magical Cunning
+      (pact-ячейки, половина тотала вверх; полные ячейки — deferred), Dodge
+      (1 очко фокуса, только в бою), Flurry of Blows (2 безоружных удара
+      монаха: PB + DEX, кость Martial Arts + DEX; безоружный удар также
+      добавляется в `attack_candidates`), Step of the Wind (1 очко фокуса,
+      перемещение нарративно), Stunning Strike (при попадании ближним
+      оружием/безоружным — 1 очко фокуса и спасбросок CON против DC = 8 + PB +
+      WIS, провал — Stunned до конца следующего хода монаха; промах — очко не
+      тратится, нет очков — deferred всего хода), Bardic Inspiration (1
+      использование, `AbilityEvent` с костью), конвертация чародейства (очки →
+      ячейка 1–5 за 2/3/5/6/7, созданные ячейки могут превышать total и
+      нормализуются долгим отдыхом; ячейка → очки по уровню с капом на total).
+      Недоступный ресурс или не-боевое уклонение — deferred с русской причиной.
+      Legacy-персонажи без `data.class_resources` лениво инициализируются при
+      входе в бой/отдых через индекс `rule_options`.
+      Рассчитанные события собираются в
+      `metadata.combat` пользовательского сообщения (контракт: `{version, kind:
+      "combat", initiative: [{combatant, bonus, d20, total}], events: [...]}` плюс
+      опциональные `round`, `combat_over`, `note` — типизированные dataclass-ы
+      `app/rules/combat_events.py`: атаки/спасброски/урон/лечение/состояния/
+      концентрация/отдых плюс новые `resource`, `ability`, `rage`; числа новых
+      событий разрешаются проверкой ответа автоматически), изменения персонажа
+      (`current_hp`, `temp_hp`, `data`, строки `character_conditions`) и сцены
+      пишутся той же транзакцией до `add_message`; replay по `client_message_id`
+      переиспользует сохранённые события и не пишет состояния повторно.
 5. Пользовательское сообщение сохраняется вместе с намерением (`metadata.intent` без
-   `dc`/`automatic`), броском (авторитетные `roll.dc`, `roll.dc_source`,
+   `dc`/`automatic`; у `ability` — `ability_key`, `amount`, `ability_mode`, у `attack` —
+   `stunning_strike`), броском (авторитетные `roll.dc`, `roll.dc_source`,
    `roll.difficulty`, `roll.mode`, `roll.dice`, `roll.contest`) и боевыми событиями
    `metadata.combat` в `metadata`; изменения
    состояния сцены записываются в той же сессии до `add_message`, чтобы его commit
@@ -272,6 +383,13 @@ OPENCODE_GO_POLICY.md      политика провайдера
    для хода
    с заклинаниями — названия найденных латинских терминов в Title Case (`Hex spell
    description`, `Eldritch Blast spell description`) плюс общий контекст заклинаний,
+   для активаций классовых способностей (маркеры `_MECHANIC_HINT`: ярость,
+   второе дыхание, божественный канал/искра, изгнание нежити, очки фокуса,
+   шквал/вихрь ударов, шаг ветра, оглушающий удар, бардовское вдохновение,
+   магическая хитрость, конвертация ячеек) — `ability_rules_query`: английский
+   запрос по каноническим feature-именам (Rage, Second Wind, Channel Divinity,
+   Focus Points, Bardic Inspiration, Magical Cunning, Sorcery Points) без
+   расширения списка разрешённых LLM чисел,
    для прочего правила — общий запрос по проверкам и действиям. Сырой русский текст
    игрока в корпус не уходит. На чисто нарративных ходах (действие, реплика, вопрос
    о броске) embeddings не вызываются, источники не прикрепляются к ответу, а prompt
@@ -308,10 +426,17 @@ OPENCODE_GO_POLICY.md      политика провайдера
      повторном сбое ход завершается retryable `503` без assistant-сообщения.
      Проверка механики событийно-зависима: когда сервер рассчитал боевые события
      (`metadata.combat`), разрешены ровно числа из событий (итог атаки, AC, DC,
-     урон, хиты, инициатива); любые другие числа атаки/урона/инициативы, а также
+     урон, хиты, инициатива, ресурсы/ярость); любые другие числа
+     атаки/урона/инициативы, а также
      `d20` и итог проверки — по-прежнему выдумка. На ходах без броска и без событий
      работают прежние безусловные запреты (result-формы атаки, «против AC/DC»,
-     урон и инициатива с числами, таблица инициативы). При срабатывании мастер
+     урон и инициатива с числами, таблица инициативы), а также узкие
+     ресурсные формы: восстановление с числом и словом-ресурсом («восстановило
+     5 хитов», «восстановлено очков 3»), бонус ярости с маркером/знаком
+     («ярость добавляет 2 к урону», «ярость: +2»), остаток использований
+     («осталось 2 применения», «применений ярости осталось 1»). Обычные
+     повествовательные числа («осталось 3 часа», «в колчане 12 стрел»,
+     «ярость бури длилась 3 дня») не срабатывают. При срабатывании мастер
      получает один повтор с напоминанием, а повторная выдумка даёт retryable `503`.
      Отдельная проверка ловит непереведённые `pact`/`patron`/`warlock`
     и кальку «патрон»: ответ повторяется с глоссарием (`Warlock` — колдун,
@@ -481,15 +606,24 @@ Endpoint не вызывает embeddings.
   (`data.rule_options`: вид, подвид, предыстория, класс, подкласс, черты, языки),
   серверные `data.currency` (`gp`/`sp`/`cp`) и `data.passive_effects` (скорость,
   тёмное зрение, сопротивления, языки, владения, черта предыстории),
-  производные значения (`ability_modifiers`, `saving_throws`, `initiative`,
-  `passive_perception`, `passive_skills` = `{навык: 10 + skill_modifier}`,
-  `species_speed`, `darkvision`, `skill_proficiencies`, `skill_modifiers`) и боевые
-  серверные ключи `data.hit_dice` (`{die, total, remaining}` — кости хитов),
-  `data.spell_slots` (для заклинателей: `{progression: full|half, slots: {уровень:
-  {total, remaining}}}`, для warlock `{total, remaining, slot_level}`; `null` для
-  не-заклинателей), `data.death_saves` (`{successes, failures, stable, dead}`) и
-  `data.concentration` (`{catalog_item_id, name}` или `null`) — в `data`
-  (JSONB); все они вычищаются из клиентского `data` и пересчитываются сервером.
+   производные значения (`ability_modifiers`, `saving_throws`, `initiative`,
+   `passive_perception`, `passive_skills` = `{навык: 10 + skill_modifier}`,
+   `species_speed`, `darkvision`, `skill_proficiencies`, `skill_modifiers`), боевые
+   серверные ключи `data.hit_dice` (`{die, total, remaining}` — кости хитов),
+   `data.spell_slots` (для заклинателей: `{progression: full|half, slots: {уровень:
+   {total, remaining}}}`, для warlock `{total, remaining, slot_level}`; `null` для
+   не-заклинателей), `data.class_resources` (канонические тоталы из
+   `resource_table`: `{rages: {total, remaining, damage_bonus},
+   bardic_inspiration: {total, remaining, die}, channel_divinity, second_wind,
+   focus_points, lay_on_hands, sorcery_points, magical_cunning: {total, remaining},
+   martial_arts: {die}}`; Rogue/Druid/Ranger/Wizard — пустой словарь,
+   отложенные ресурсы не моделируются), transient-ключи `data.rage`
+   (`{rounds_left, damage_bonus, attacked, damaged}` или `null`) и `data.dodge`
+   (`{until: "start_of_next_turn", round}` или `null`), `data.death_saves` (`{successes, failures, stable, dead}`) и
+   `data.concentration` (`{catalog_item_id, name}` или `null`) — в `data`
+   (JSONB); все они вычищаются из клиентского `data` и пересчитываются сервером
+   (для `class_resources` remaining сохраняется при неизменных классе/уровне,
+   `rage`/`dodge` сохраняются после валидации формы).
   `passive_perception` согласован с `passive_skills["Perception"]`.
   Отдельной колонки метода нет; строки без `data.ability_score_method` считаются
   legacy и не пересчитывают характеристики при `PATCH` без явного метода.
@@ -528,8 +662,14 @@ Endpoint не вызывает embeddings.
   proficiency_bonus}`, `traits`, структурированные `actions`/
   `bonus_actions`/`reactions`/`legendary_actions` (атаки с `attack_bonus`,
   `reach`/`range` и `damage [{dice, type}]`; действия со `kind: save` несут
-  `ability`, `dc`, урон провала и `save_effect`; `condition_on_hit` для простых
-  «цель получает состояние X») и курируемые `aliases_ru` (русские алиасы —
+  `ability`, `dc`, урон провала, `save_effect` и простые
+  `conditions_on_fail` («цель получает состояние X»; доминирование и повторные
+  спасброски не структурируются); `condition_on_hit` для простых
+  «цель получает состояние X»; простые Multiattack — `kind: "multiattack"`,
+  `attacks: [{name, count}]` с проверкой имён по атакам статблока, сложные
+  формулировки остаются текстом; `recharge: [low, high]` из «(Recharge 5-6)»
+  и `uses_per_day` из «(N/Day)» вычищаются из имени действия) и курируемые
+  `aliases_ru` (русские алиасы —
   константы кода/JSONL, словарь намерений не обращается к SRD), атрибуция
   CC BY 4.0, уникальный `chunk_key`, `license`. Каталог грузится при старте
   backend идемпотентным upsert с `prune=True` и fail-fast проверкой объёма
@@ -557,29 +697,36 @@ Endpoint не вызывает embeddings.
 - `campaign_scene_states` — `campaign_id` (PK, FK на `campaigns.id` с
   `ON DELETE CASCADE`), `state` JSONB (по умолчанию `{}`), `updated_at`; строка
   создаётся в транзакции создания кампании или лениво при первом ходе legacy-кампании
-  под advisory-lock. Валидная структура `state`: `dc_overrides` (`check_key` из
+  под advisory-lock.   Валидная структура `state`: `dc_overrides` (`check_key` из
   `skill:<Skill>`, `ability:<ability>`, `save:<ability>`, `tool:<name>`,
   `action:hide`, `action:search_hidden`, `action:<category>` → `{dc 5..30 | difficulty |
   mode}`), `opposition` (`name`, `passive_perception`, `perception_modifier`, `active`)
   и `hidden_total` (целое число, приводится к диапазону DC 5..30), `creatures`
   (боевое состояние сцены: `{id: {key, name, is_monster, ac, hp, max_hp, temp_hp,
-  initiative_bonus, initiative {d20, bonus, total}, conditions, dead}}` — экземпляры
-  монстров из `monster_statblocks`, добавленные боем; уникальный `id` вида
-  `c-<hex>`) и `combat` (активный бой: `None | {round: int >= 1, order: [{id,
-  kind: "character"|"creature", name, d20, bonus, total}]}` — порядок инициативы,
+  initiative_bonus, initiative {d20, bonus, total}, conditions, uses_left, dead}}` —
+  экземпляры монстров из `monster_statblocks`, добавленные боем; уникальный `id`
+  вида `c-<hex>`; `conditions` — валидированные записи `{source, level, duration,
+  applied_sequence}` с каноническим ключом состояния, `uses_left` — счётчики
+  действий `(N/Day)` на текущий бой) и `combat` (активный бой: `None | {round:
+  int >= 1, order: [{id, kind: "character"|"creature", name, d20, bonus, total}]}` —
+  порядок инициативы,
   отсортированный по итогу/бонусу/имени; невалидный блок целиком отбрасывается,
   fail-closed, и бой считается неактивным). Невалидные
-  поля/override/существа отбрасываются (fail-closed), ход
+  поля/override/существа/состояния отбрасываются (fail-closed), ход
   продолжается по таблице сложности; `default_difficulty` нет. Конец боя очищает
   `creatures` и `combat`. Пишет только серверный
   `scene_state.py`/`combat.py`; клиентского endpoint'а нет.
 - `character_conditions` — активные состояния персонажа: `character_id` (FK
   CASCADE), `condition_key` (проверяется по `rule_options.category=condition`),
-  `source` (текст ≤200), nullable `level` (Exhaustion 1..6), `duration` JSONB,
-  nullable `applied_sequence`; уникально `(character_id, condition_key)`. Боевой
-  движок v2 пишет состояния от попаданий монстров (`condition_on_hit`, upsert по
-  ключу, Exhaustion стекается); эффекты состояний на проверки и автоматическое
-  снятие — следующая итерация.
+  `source` (текст ≤200), nullable `level` (Exhaustion 1..6), `duration` JSONB
+  (`null` — постоянное; `{"kind": "combat"|"rounds"|"end_of_next_turn"|
+  "save_ends"|"until_damage"}` — боевая длительность, снимается концом боя,
+  тиком раунда, спасброском или уроном), nullable `applied_sequence`; уникально
+  `(character_id, condition_key)`. Боевой движок пишет состояния от попаданий
+  монстров (`condition_on_hit`, upsert по ключу, боевая длительность),
+  провалов спасбросков заклинаний и способностей (Turn Undead — до урона/10
+  раундов); Exhaustion стекается, 6 уровень убивает; применение состояния с
+  `breaks_concentration` снимает концентрацию.
 - `campaign_messages` — роль, текст, `sequence`, `client_message_id`, `metadata` (намерение
   `intent` без `dc`/`automatic`, `roll` расширенного контракта, боевые события
   `combat` и опциональная причина деградации `combat_deferred_reason`,
@@ -931,12 +1078,14 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
   позиций нет — атака по 0 хитов всегда крит при попадании; нарративные ходы
   «замораживают» монстров (раунд продвигают только боевые ходы); отложенный ход
   раунд не продвигает, поэтому игрок может избегать ударов нераспознанными
-  формулировками (fail-closed важнее); состояния записываются, но не влияют на
-  проверки и не снимаются автоматически (кроме истощения на долгом отдыхе).
-  Действия монстров со спасброском
-  (`kind="save"`) и Multiattack не реализованы — такой монстр пропускает ход с
-  пометкой. Выбор цели из нескольких одноимённых существ — арбитрский/отложен:
-  мастер повествует без чисел, проверка ответа это отсекает.
+   формулировками (fail-closed важнее); состояния записываются и применяются
+   серверным pure-слоем эффектов, но позиций нет — крит по Paralyzed/Unconscious
+   даёт любая ближняя атака без дистанции. Действия монстров со спасброском,
+   Multiattack, recharge и лимиты `(N/Day)` реализованы в политике хода v3;
+   сложные формулировки Multiattack (замены атак, Spellcasting) остаются
+   текстом и не структурируются. Выбор цели из нескольких одноимённых существ
+   решён детерминированно: уточняющий вопрос или порядковое слово; составные
+   бои с союзниками-существами не поддерживаются.
 - Упрощения среза 1 §4.5: регенерация `spells.jsonl` требует локального корпуса
   SRD (в CI его нет), изменения ограничены лечащими заклинаниями, `chunk_key`
   стабилен — связи листов не рвутся, но живая БД без переимпорта
@@ -950,17 +1099,36 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
   вниз (минимум 0); upcast заклинаний без данных масштабирования (Hold Person,
   доп. цели) тратит ячейку без механического эффекта — доп. эффекты арбитрские;
   еда/питьё для истощения не отслеживаются, истощение −1 только на долгом отдыхе.
+- Срез 2 §4.5 (классовые ресурсы и состояния) реализован: pure-слой эффектов
+  состояний на все d20-тесты (режимы, авто-провалы, штраф истощения, смерть
+  на 6 уровне), длительности состояний с тиками раунда и снятием по урону,
+  политика хода монстра v3 (Multiattack, save-действия, recharge, `(N/Day)`),
+  выбор цели из одноимённых существ, классовые ресурсы из `resource_table`
+  с восстановлением на отдыхах, намерение `ability` (ярость с сопротивлением
+  B/P/S и досрочным завершением, уклонение, второе дыхание, наложение рук,
+  божественная искра, изгнание нежити, магическая хитрость, шквал ударов,
+  шаг ветра, бардовское вдохновение, конвертация чародейства, оглушающий
+  удар монаха), события `resource`/`ability`/`rage` и их карточки фронтенда.
+  Упрощения среза:
+  `sight/hearing` авто-провал применяется только к проверкам Perception;
+  штраф истощения не действует на спасброски от смерти; ярость длится
+  10 минут ≈ 100 раундов и фактически до конца боя; save_ends у существ
+  бросается в конце раунда, а не их хода; Bardic Inspiration/Channel Divinity
+  применяются к персонажу без расхода кубика воздействия на союзников;
+  Lay on Hands и лечение Divine Spark — только себя (названное существо —
+  deferred). Отложенные ресурсы: Rogue Sneak Attack,
+  Druid Wild Shape, Ranger Favored Enemy, Fighter Action Surge, Eldritch
+  Invocations, подклассовые особенности, а также неклассовые способности —
+  арбитрские, в `data.class_resources` их нет.
 - Структурированные данные правил персонажа (§4.1) реализованы: `rule_options` из
-  JSONL, валидация подвида/подкласса/черт/языков, пассивные эффекты, стартовая валюта
-  и выданное снаряжение. Полный слой проверок (§4.2) реализован: все 18 навыков,
-  6 характеристик, 6 спасбросков, инструменты, пассивные значения, уровни сложности
-  SRD, преимущество/помеха и временный контест. Боевой движок v2 (ROADMAP §4.4)
-  реализован в описанном выше объёме. Эффекты состояний на проверки (кроме
-  истощения на долгом отдыхе), спасброски персонажа от действий монстров и
-  классовые ресурсы (ярость, ци, Channel Divinity) остаются отложенными;
-  арбитр вдохновения по-прежнему не получает контекста
-  персонажа. Порядок крупных фаз и границы этого направления — в
-  `docs/ROADMAP.md`.
+  JSONL, валидация подвида/подкласса/черт/языков, пассивные эффекты, стартовая
+  валюта и выданное снаряжение. Полный слой проверок (§4.2) реализован: все 18
+  навыков, 6 характеристик, 6 спасбросков, инструменты, пассивные значения,
+  уровни сложности SRD, преимущество/помеха и временный контест. Боевой движок
+  v2/v3 (ROADMAP §4.4 и срезы §4.5) реализован в описанном выше объёме.
+  Механика черт по-прежнему только валидируется при выборе и не применяется
+  в бою; арбитр вдохновения по-прежнему не получает контекста персонажа.
+  Порядок крупных фаз и границы этого направления — в `docs/ROADMAP.md`.
 - Точный лимит слотов черт/ASI по уровням (в SRD 5.2.1 — кратные четырём) ещё не
   считается: сейчас есть общий предел 20 выбранных черт, проверка уровня,
   prerequisites, повторяемости и классовых особенностей Fighting Style/Spellcasting.
@@ -981,6 +1149,7 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
 | Распознавание намерения хода (все проверки, боевые/магические/отдых, конфликты) | `backend/app/rules/intent.py`, `backend/tests/test_intent.py` |
 | Уровни сложности, `decide_check`, режимы и контест | `backend/app/rules/checks.py`, `backend/app/services/dice.py`, `backend/tests/test_check_layer.py` |
 | Боевой движок: события, атака/урон/смерть/концентрация, состояния, отдых | `backend/app/rules/combat_events.py`, `backend/app/rules/combat.py`, `backend/app/rules/conditions.py`, `backend/app/rules/rests.py`, `backend/app/services/combat.py`, `backend/tests/test_combat_engine.py`, `backend/tests/test_combat_turn.py` |
+| Классовые ресурсы, длительности и transient-состояния | `backend/app/rules/class_resources.py`, `backend/app/rules/character_options.py`, `backend/app/services/conditions.py`, `backend/tests/test_character_sheet.py` |
 | Монстры: парсер, JSONL, импорт, поиск и API | `backend/app/scripts/parse_monsters.py`, `backend/app/scripts/import_monsters.py`, `backend/app/services/monsters.py`, `backend/app/schemas/monster.py`, `backend/tests/test_monsters.py` |
 | Состояние сцены и эффекты хода | `backend/app/services/scene_state.py`, `backend/app/models/campaign.py`, миграции `a9c4e7d2b3f5`, `b2f7d8a3c6e1` |
 | Политика контента и безопасный отказ | `backend/app/services/content_policy.py` |

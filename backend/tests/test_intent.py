@@ -320,3 +320,142 @@ def test_long_rest_does_not_declare_hit_dice() -> None:
     assert intent.kind == "rest"
     assert intent.rest_kind == "long"
     assert intent.hit_dice_count is None
+
+
+@pytest.mark.parametrize(
+    ("text", "ability_key"),
+    [
+        ("Впадаю в ярость!", "rage"),
+        ("Я впадаю в ярость и бросаюсь на гоблина.", "rage"),
+        ("Использую ярость.", "rage"),
+        ("Завершаю ярость.", "rage_end"),
+        ("Выхожу из ярости.", "rage_end"),
+        ("Использую уклонение.", "dodge"),
+        ("Уклоняюсь.", "dodge"),
+        ("Бонусным действием использую второе дыхание.", "second_wind"),
+        ("Использую второе дыхание.", "second_wind"),
+        ("Накладываю руки, трачу 5 хитов.", "lay_on_hands"),
+        ("Использую наложение рук.", "lay_on_hands"),
+        ("Использую изгнание нежити.", "turn_undead"),
+        ("Божественным каналом изгоняю нежить.", "turn_undead"),
+        ("Бонусным действием использую магическую хитрость.", (
+            "magical_cunning"
+        )),
+    ],
+)
+def test_ability_actions_detected(text: str, ability_key: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "ability"
+    assert intent.ability_key == ability_key
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ("Впадаю в ярость и использую второе дыхание."),
+        ("Уклоняюсь и использую изгнание нежити."),
+    ],
+)
+def test_multiple_ability_actions_are_ambiguous(text: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "ambiguous"
+    assert intent.ambiguous_reason is not None
+
+
+def test_lay_on_hands_declares_amount() -> None:
+    intent = detect_turn_intent("Накладываю руки, трачу 5 хитов.")
+    assert intent.kind == "ability"
+    assert intent.ability_key == "lay_on_hands"
+    assert intent.amount == 5
+
+    worded = detect_turn_intent("Накладываю руки, пять хитов.")
+    assert worded.amount == 5
+
+    missing = detect_turn_intent("Использую наложение рук.")
+    assert missing.kind == "ability"
+    assert missing.ability_key == "lay_on_hands"
+    assert missing.amount is None
+
+    conflicting = detect_turn_intent("Накладываю руки: 2 хита и 3 хита.")
+    assert conflicting.kind == "ambiguous"
+
+
+@pytest.mark.parametrize(
+    ("text", "ability_key", "mode"),
+    [
+        ("Божественной искрой лечу себя.", "divine_spark", "heal"),
+        ("Божественной искрой исцеляю союзника.", "divine_spark", "heal"),
+        (
+            "Божественной искрой наношу некротический урон гоблину.",
+            "divine_spark",
+            "damage",
+        ),
+        ("Шквал ударов по гоблину.", "flurry", None),
+        ("Использую вихрь ударов.", "flurry", None),
+        ("Шаг ветра.", "step_of_the_wind", None),
+        ("Терпеливой защитой уклоняюсь.", "dodge", None),
+        ("Использую бардовское вдохновение.", "bardic_inspiration", None),
+        ("Вдохновляю союзника.", "bardic_inspiration", None),
+    ],
+)
+def test_extended_ability_actions_detected(
+    text: str,
+    ability_key: str,
+    mode: str | None,
+) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "ability"
+    assert intent.ability_key == ability_key
+    assert intent.ability_mode == mode
+
+
+def test_channel_divinity_and_divine_spark_ambiguity() -> None:
+    generic = detect_turn_intent("Использую божественный канал.")
+    assert generic.kind == "ambiguous"
+    assert generic.ambiguous_reason is not None
+    assert "изгнание нежити" in generic.ambiguous_reason
+
+    unclear = detect_turn_intent("Божественная искра.")
+    assert unclear.kind == "ambiguous"
+    assert "лечит или наносит урон" in unclear.ambiguous_reason
+
+    both = detect_turn_intent(
+        "Божественной искрой лечу и наношу урон гоблину."
+    )
+    assert both.kind == "ambiguous"
+
+
+def test_stunning_strike_flag_in_attack() -> None:
+    intent = detect_turn_intent("Бью гоблина посохом с оглушающим ударом.")
+    assert intent.kind == "attack"
+    assert intent.stunning_strike is True
+
+    plain = detect_turn_intent("Бью гоблина посохом.")
+    assert plain.kind == "attack"
+    assert plain.stunning_strike is False
+
+    verbal = detect_turn_intent("Оглушаю гоблина.")
+    assert verbal.kind == "attack"
+    assert verbal.stunning_strike is True
+
+
+def test_sorcery_conversion_modes_and_levels() -> None:
+    create = detect_turn_intent("Создаю ячейку 1 уровня из очков.")
+    assert create.kind == "ability"
+    assert create.ability_key == "sorcery_conversion"
+    assert create.ability_mode == "slot_from_points"
+    assert create.amount == 1
+
+    convert = detect_turn_intent("Трачу ячейку 2 уровня на очки.")
+    assert convert.kind == "ability"
+    assert convert.ability_key == "sorcery_conversion"
+    assert convert.ability_mode == "points_from_slot"
+    assert convert.amount == 2
+
+    missing_level = detect_turn_intent("Конвертирую очки в ячейку.")
+    assert missing_level.kind == "ambiguous"
+    assert "уровень ячейки" in (missing_level.ambiguous_reason or "")
+
+    too_high = detect_turn_intent("Трачу ячейку 6 уровня на очки.")
+    assert too_high.kind == "ambiguous"
+    assert "1–5" in (too_high.ambiguous_reason or "")

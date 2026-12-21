@@ -11,7 +11,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import CharacterCondition, MonsterStatblock
 from app.rules.attacks import derive_attacks
 from app.rules.character_options import CharacterRulesError
+from app.rules.class_resources import (
+    SORCERY_SLOT_COST,
+    SORCERY_SLOT_MAX_LEVEL,
+    compute_class_resources,
+    restored_on_long_rest,
+    restored_on_short_rest,
+)
 from app.rules.combat import (
+    action_available,
     apply_damage,
     apply_heal,
     attack_outcome,
@@ -21,7 +29,7 @@ from app.rules.combat import (
     damage_kills_instantly,
     death_save_failures_from_damage,
     initiative_order_entry,
-    monster_best_attack,
+    monster_action_candidates,
     parse_dice_expression,
     resolve_concentration_save,
     resolve_death_save,
@@ -31,6 +39,7 @@ from app.rules.combat import (
     upcast_bonus_expression,
 )
 from app.rules.combat_events import (
+    AbilityEvent,
     AttackEvent,
     CombatEvent,
     ConcentrationBreakEvent,
@@ -41,13 +50,33 @@ from app.rules.combat_events import (
     DeathSaveFailureEvent,
     HealEvent,
     InitiativeEntry,
+    RageEvent,
+    ResourceEvent,
     SaveEvent,
 )
-from app.rules.conditions import upsert_condition, validate_condition_key
+from app.rules.conditions import (
+    aggregate_flags,
+    attacks_against_mode,
+    condition_roll_mode,
+    crit_on_hit,
+    dies_from_exhaustion,
+    remove_combat_durations,
+    remove_condition,
+    remove_until_damage,
+    save_auto_fail,
+    tick_durations,
+    upsert_condition,
+    validate_condition_key,
+)
 from app.rules.intent import TurnIntent
 from app.rules.rests import resolve_long_rest, resolve_short_rest
 from app.services.campaigns import next_sequence
+from app.services.conditions import (
+    character_condition_flags,
+    condition_effects,
+)
 from app.services.dice import RollGenerator
+from app.services.rules_catalog import get_rules_index
 from app.services.scene_state import get_or_create_scene_state, read_scene_state
 
 SPELL_ALIASES_RU: dict[str, tuple[str, ...]] = {
@@ -115,6 +144,18 @@ class _PreparedCast:
     slot_level: int | None = None
 
 
+@dataclass(frozen=True)
+class _PreparedAbility:
+    key: str
+    amount: int | None = None
+    mode: str | None = None
+    target: _TargetRef | None = None
+
+
+RAGE_MAX_ROUNDS = 100
+RAGE_RESIST_TYPES = frozenset({"bludgeoning", "piercing", "slashing"})
+
+
 _DAMAGE_SPLIT_RE = re.compile(r"^\s*(\d+d\d+(?:\s*[+-]\s*\d+)?)\s*(.*)$")
 
 
@@ -139,15 +180,23 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", text.casefold().replace("ё", "е")).strip()
 
 
+def _attack_matches(attack: dict[str, Any], normalized: str) -> bool:
+    names = [str(attack.get("name") or "")]
+    aliases = attack.get("aliases")
+    if isinstance(aliases, list):
+        names.extend(str(alias) for alias in aliases)
+    return any(
+        name.strip() and name.strip().casefold() in normalized
+        for name in names
+    )
+
+
 def match_attack(
     attacks: list[dict[str, Any]],
     normalized: str,
 ) -> dict[str, Any] | None:
     matches = [
-        attack
-        for attack in attacks
-        if attack.get("name")
-        and str(attack["name"]).strip().casefold() in normalized
+        attack for attack in attacks if _attack_matches(attack, normalized)
     ]
     if len(matches) == 1:
         return matches[0]
@@ -156,19 +205,83 @@ def match_attack(
     return None
 
 
+_ORDINALS_RU: dict[str, int] = {
+    "первого": 1,
+    "первый": 1,
+    "1-го": 1,
+    "1-й": 1,
+    "второго": 2,
+    "второй": 2,
+    "2-го": 2,
+    "2-й": 2,
+    "третьего": 3,
+    "третий": 3,
+    "3-го": 3,
+    "3-й": 3,
+    "четвертого": 4,
+    "четвертый": 4,
+    "4-го": 4,
+    "4-й": 4,
+}
+
+
+def _ordinal_number(
+    normalized: str,
+    *,
+    names: list[str],
+) -> int | None:
+    """Порядковый номер цели: словоформы, «№N», «номер N», «гоблин N»."""
+    for token, ordinal in _ORDINALS_RU.items():
+        if token in normalized:
+            return ordinal
+    explicit = re.search(r"№\s*(\d+)|\bномер\s+(\d+)", normalized)
+    if explicit is not None:
+        return int(explicit.group(1) or explicit.group(2))
+    for name in names:
+        needle = re.escape(_normalize_text(name))
+        if not needle:
+            continue
+        suffix = re.search(rf"(?<!\w){needle}\w*\s+(\d+)\b", normalized)
+        if suffix is not None:
+            return int(suffix.group(1))
+    return None
+
+
 def match_creature(
     normalized: str,
     *,
     creatures: dict[str, dict[str, Any]],
     monsters: list[MonsterStatblock],
-) -> tuple[str, dict[str, Any] | None, MonsterStatblock | None]:
-    """Ищет цель: сперва активные существа сцены, затем каталог монстров."""
+) -> tuple[str, dict[str, Any] | None, MonsterStatblock | None, str | None]:
+    """Ищет цель: сперва активные существа сцены, затем каталог монстров.
+
+    Несколько живых одноимённых существ: выбор по порядковому слову
+    («первого», «№2», «гоблин 2») или уточняющий вопрос (ambiguous_reason)."""
+    matched: list[tuple[str, dict[str, Any]]] = []
     for creature_id, creature in creatures.items():
         if creature.get("dead"):
             continue
         name = str(creature.get("name", "")).casefold()
         if name and name in normalized:
-            return creature_id, creature, None
+            matched.append((creature_id, creature))
+    if len(matched) == 1:
+        creature_id, creature = matched[0]
+        return creature_id, creature, None, None
+    if len(matched) > 1:
+        names = sorted({str(c["name"]) for _, c in matched})
+        ordinal = _ordinal_number(normalized, names=names)
+        if ordinal is not None and 1 <= ordinal <= len(matched):
+            creature_id, creature = matched[ordinal - 1]
+            return creature_id, creature, None, None
+        hint = ", ".join(f"{i + 1}-й" for i in range(len(matched)))
+        return (
+            "",
+            None,
+            None,
+            "уточни цель: несколько существ"
+            + (" " + " / ".join(names) if len(names) > 1 else f" «{names[0]}»")
+            + f" — {hint}",
+        )
     best_alias: str | None = None
     best_statblock: MonsterStatblock | None = None
     for monster in monsters:
@@ -187,8 +300,8 @@ def match_creature(
                 best_alias = needle
                 best_statblock = monster
     if best_statblock is not None:
-        return best_alias or "", None, best_statblock
-    return "", None, None
+        return best_alias or "", None, best_statblock, None
+    return "", None, None, None
 
 
 def match_spell(
@@ -287,10 +400,51 @@ def attack_candidates(
                 "damage": str(row.damage),
                 "ability": None,
                 "kind": "weapon",
+                "ranged": False,
                 "catalog_item_id": None,
             }
         )
+    unarmed = _unarmed_attack(character)
+    if unarmed is not None:
+        candidates.append(unarmed)
     return candidates
+
+
+def _ability_modifier(character: Any, ability: str) -> int:
+    data = character.data if isinstance(character.data, dict) else {}
+    modifiers = data.get("ability_modifiers") or {}
+    mod = modifiers.get(ability)
+    if isinstance(mod, int) and not isinstance(mod, bool):
+        return mod
+    score = getattr(character, ability, 10)
+    return (int(score) - 10) // 2
+
+
+def _unarmed_attack(character: Any) -> dict[str, Any] | None:
+    """Безоружный удар монаха: кость Martial Arts + DEX, бонус PB + DEX."""
+    data = character.data if isinstance(character.data, dict) else {}
+    resources = data.get("class_resources") or {}
+    arts = resources.get("martial_arts")
+    die = arts.get("die") if isinstance(arts, dict) else None
+    if not isinstance(die, str) or not die.strip():
+        return None
+    dex_mod = _ability_modifier(character, "dexterity")
+    proficiency = _proficiency(character)
+    damage = (
+        f"{die.strip()}{dex_mod:+d} Bludgeoning"
+        if dex_mod
+        else f"{die.strip()} Bludgeoning"
+    )
+    return {
+        "name": "Безоружный удар",
+        "aliases": ["безоружн"],
+        "attack_bonus": proficiency + dex_mod,
+        "damage": damage,
+        "ability": "dexterity",
+        "kind": "weapon",
+        "ranged": False,
+        "catalog_item_id": None,
+    }
 
 
 def _spell_ability_modifier(character: Any) -> tuple[str, int]:
@@ -342,16 +496,23 @@ def _character_initiative_bonus(character: Any) -> int:
     return (int(character.dexterity) - 10) // 2
 
 
-def _constitution_save_modifier(character: Any) -> int:
+def _character_save_modifier(character: Any, ability: str) -> int:
+    """Модификатор спасброска персонажа: сохранённый итог или модификатор
+    характеристики."""
     data = character.data if isinstance(character.data, dict) else {}
-    stored = (data.get("saving_throws") or {}).get("constitution")
+    stored = (data.get("saving_throws") or {}).get(ability)
     if isinstance(stored, int) and not isinstance(stored, bool):
         return stored
     modifiers = data.get("ability_modifiers") or {}
-    mod = modifiers.get("constitution")
+    mod = modifiers.get(ability)
     if isinstance(mod, int) and not isinstance(mod, bool):
         return mod
-    return (int(character.constitution) - 10) // 2
+    score = getattr(character, ability, 10)
+    return (int(score) - 10) // 2
+
+
+def _constitution_save_modifier(character: Any) -> int:
+    return _character_save_modifier(character, "constitution")
 
 
 def _character_data(character: Any) -> dict[str, Any]:
@@ -392,6 +553,7 @@ def _new_creature_from_statblock(
             "ac": properties.get("ac"),
             "hp": properties.get("hp"),
             "initiative": properties.get("initiative"),
+            "actions": properties.get("actions"),
         },
         instance_id=creature_instance_id(),
         display_name=display_name,
@@ -414,6 +576,7 @@ def _start_combat(
     *,
     state: dict[str, Any],
     generator: RollGenerator,
+    exhaustion_penalty: int = 0,
 ) -> dict[str, Any]:
     """Бросает инициативу персонажа и всех живых существ сцены, раунд = 1."""
     order: list[dict[str, Any]] = []
@@ -424,7 +587,7 @@ def _start_combat(
             kind="character",
             name=character.name,
             d20=d20,
-            bonus=_character_initiative_bonus(character),
+            bonus=_character_initiative_bonus(character) - exhaustion_penalty,
         )
     )
     for creature_id, creature in state["creatures"].items():
@@ -478,11 +641,17 @@ async def _upsert_character_condition(
     condition_key: str,
     source: str,
     applied_sequence: int,
+    events: list[Any] | None = None,
+    effects: dict[str, dict[str, Any]] | None = None,
+    duration: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Записывает состояние персонажа в character_conditions (upsert по ключу).
 
     Неизвестный ключ или источник пропускается (fail-closed): ход монстра
-    продолжается без состояния."""
+    продолжается без состояния. Без явной длительности состояние получает
+    боевую длительность (снимается в конце боя). Состояние с
+    breaks_concentration сразу снимает концентрацию; истощение 6 уровня
+    убивает персонажа."""
     rows = list(
         await db.scalars(
             select(CharacterCondition).where(
@@ -501,13 +670,20 @@ async def _upsert_character_condition(
         }
         row_by_key[row.condition_key.casefold()] = row
     try:
+        canonical = validate_condition_key(condition_key)
+    except ValueError:
+        return None
+    effective_duration = duration
+    if effective_duration is None and canonical != "Exhaustion":
+        effective_duration = {"kind": "combat"}
+    try:
         updated, _created = upsert_condition(
             active,
             condition_key=condition_key,
             source=source,
             applied_sequence=applied_sequence,
+            duration=effective_duration,
         )
-        canonical = validate_condition_key(condition_key)
     except ValueError:
         return None
     entry = updated[canonical]
@@ -528,6 +704,48 @@ async def _upsert_character_condition(
         existing.level = entry.get("level")
         existing.duration = entry.get("duration")
         existing.applied_sequence = entry.get("applied_sequence")
+    if events is not None:
+        condition_effects_map = effects or {}
+        effect = condition_effects_map.get(canonical) or {}
+        data = _character_data(character)
+        if effect.get("breaks_concentration"):
+            concentration = data.get("concentration")
+            if isinstance(concentration, dict) and concentration.get("name"):
+                events.append(
+                    ConcentrationBreakEvent(
+                        actor=character.name,
+                        spell=str(concentration["name"]),
+                    )
+                )
+                character.data = {**data, "concentration": None}
+        if dies_from_exhaustion(updated) and not _character_dead(character):
+            _set_death_saves(
+                character,
+                {"successes": 0, "failures": 0, "stable": False, "dead": True},
+            )
+            events.append(
+                DeathSaveFailureEvent(
+                    actor=character.name,
+                    source=f"{source}: истощение",
+                    failures_added=0,
+                    successes=0,
+                    failures=0,
+                    dead=True,
+                )
+            )
+        if effect.get("incapacitated") or effect.get("no_actions"):
+            current = _character_data(character)
+            if isinstance(current.get("rage"), dict):
+                character.data = {**current, "rage": None}
+                events.append(
+                    RageEvent(
+                        actor=character.name,
+                        state="end",
+                        rounds_left=0,
+                        damage_bonus=0,
+                        reason="персонаж обездвижен",
+                    )
+                )
     return {"condition": canonical, "level": entry.get("level")}
 
 
@@ -538,6 +756,7 @@ def _break_concentration_from_damage(
     hp_after: int,
     events: list[Any],
     generator: RollGenerator,
+    exhaustion_penalty: int = 0,
 ) -> None:
     """Урон при активной концентрации: падение до 0 снимает её без спасброска,
     иначе спасбросок CON против DC = max(10, урон/2), кап 30."""
@@ -552,7 +771,7 @@ def _break_concentration_from_damage(
             ConcentrationBreakEvent(actor=character.name, spell=spell_name)
         )
         return
-    modifier = _constitution_save_modifier(character)
+    modifier = _constitution_save_modifier(character) - exhaustion_penalty
     dc = concentration_save_dc(damage_amount)
     d20 = generator.roll_d20()
     success = resolve_concentration_save(
@@ -577,84 +796,324 @@ def _break_concentration_from_damage(
         )
 
 
-async def _monster_attack(
+def _combined_attack_mode(
+    attacker_flags: dict[str, Any] | None,
+    target_flags: dict[str, Any] | None,
+    *,
+    attack_kind: str,
+) -> str:
+    """Режим броска атаки: собственные состояния атакующего + состояния цели.
+
+    Одновременные преимущество и помеха схлопываются в normal."""
+    modes: list[str] = []
+    attacker_mode = condition_roll_mode(
+        attacker_flags or {}, kind="attack_roll"
+    )
+    if attacker_mode in ("advantage", "disadvantage"):
+        modes.append(attacker_mode)
+    target_mode = attacks_against_mode(
+        target_flags or {}, attack_kind=attack_kind
+    )
+    if target_mode in ("advantage", "disadvantage"):
+        modes.append(target_mode)
+    if "advantage" in modes and "disadvantage" in modes:
+        return "normal"
+    if "advantage" in modes:
+        return "advantage"
+    if "disadvantage" in modes:
+        return "disadvantage"
+    return "normal"
+
+
+async def _character_condition_rows(
+    db: AsyncSession,
+    character: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[str, CharacterCondition]]:
+    active: dict[str, dict[str, Any]] = {}
+    row_by_key: dict[str, CharacterCondition] = {}
+    for row in await db.scalars(
+        select(CharacterCondition).where(
+            CharacterCondition.character_id == character.id
+        )
+    ):
+        active[row.condition_key] = {
+            "source": row.source,
+            "level": row.level,
+            "duration": row.duration,
+            "applied_sequence": row.applied_sequence,
+        }
+        row_by_key[row.condition_key.casefold()] = row
+    return active, row_by_key
+
+
+def _emit_removals(
+    events: list[Any],
+    *,
+    target: str,
+    removed: list[str],
+    active: dict[str, dict[str, Any]],
+) -> None:
+    for key in removed:
+        entry = active.get(key) or {}
+        events.append(
+            ConditionEvent(
+                target=target,
+                condition=key,
+                source=str(entry.get("source") or "истёкшая длительность"),
+                reason="removed",
+            )
+        )
+
+
+async def _remove_character_conditions_by_kind(
     db: AsyncSession,
     character: Any,
     *,
-    campaign_id: Any,
-    creature: dict[str, Any],
-    action: dict[str, Any],
+    events: list[Any],
+    kind: str,
+) -> None:
+    """Снятие состояний персонажа с длительностью заданного вида."""
+    active, row_by_key = await _character_condition_rows(db, character)
+    matching = [
+        key
+        for key, entry in active.items()
+        if isinstance(entry.get("duration"), dict)
+        and entry["duration"].get("kind") == kind
+    ]
+    if not matching:
+        return
+    _emit_removals(events, target=character.name, removed=matching, active=active)
+    for key in matching:
+        row = row_by_key.get(key.casefold())
+        if row is not None:
+            await db.delete(row)
+
+
+async def _tick_condition_durations(
+    db: AsyncSession,
+    character: Any,
+    *,
+    state: dict[str, Any],
+    monsters_by_key: dict[str, MonsterStatblock],
+    effects: dict[str, dict[str, Any]],
     generator: RollGenerator,
     events: list[Any],
-) -> bool:
-    """Ход монстра: одна лучшая атака по персонажу. Возвращает True, если
-    персонаж погиб."""
-    attack_bonus = int(action.get("attack_bonus") or 0)
-    action_name = str(action.get("name") or "атака")
-    target_ac = int(character.armor_class)
-    at_zero_hp = int(character.current_hp) <= 0
-    if at_zero_hp:
-        first = generator.roll_d20()
-        second = generator.roll_d20()
-        d20 = choose_advantage_d20(first, second)
-        dice: tuple[int, ...] = (first, second)
-        mode = "advantage"
-    else:
+    round_now: int,
+) -> None:
+    """Тик длительностей в конце боевого раунда: персонаж и существа сцены.
+
+    Упрощение: save_ends у существ бросается в конце раунда, а не их хода."""
+    active, row_by_key = await _character_condition_rows(db, character)
+    save_ends_keys = [
+        key
+        for key, entry in active.items()
+        if isinstance(entry.get("duration"), dict)
+        and entry["duration"].get("kind") == "save_ends"
+    ]
+    data = _character_data(character)
+    saves = data.get("saving_throws") or {}
+    modifiers = data.get("ability_modifiers") or {}
+    for key in save_ends_keys:
+        duration = active[key]["duration"]
+        ability = str(duration.get("ability") or "constitution")
+        dc = int(duration.get("dc") or 10)
+        stored = saves.get(ability)
+        modifier = (
+            stored
+            if isinstance(stored, int) and not isinstance(stored, bool)
+            else int(modifiers.get(ability, 0))
+        )
         d20 = generator.roll_d20()
-        dice = (d20,)
-        mode = "normal"
-    outcome = attack_outcome(attack_bonus, d20, target_ac, critical_on_nat20=True)
-    critical = bool(outcome["critical"]) or (at_zero_hp and outcome["hit"])
-    damage_rolls: list[DamageRoll] = []
-    if outcome["hit"]:
-        for entry in action.get("damage") or []:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                roll = roll_damage(
-                    generator,
-                    str(entry.get("dice") or ""),
-                    critical=critical,
-                )
-            except CharacterRulesError:
-                continue
-            damage_rolls.append(
-                DamageRoll(
-                    dice=roll.dice,
-                    amount=roll.amount,
-                    damage_type=entry.get("type"),
-                    critical=roll.critical,
+        success = d20 + modifier >= dc
+        events.append(
+            SaveEvent(
+                actor=character.name,
+                ability=ability,
+                dc=dc,
+                d20=d20,
+                modifier=modifier,
+                success=success,
+                save_total=d20 + modifier,
+            )
+        )
+        if success:
+            entry = dict(active.get(key) or {})
+            active, _removed = remove_condition(active, key)
+            events.append(
+                ConditionEvent(
+                    target=character.name,
+                    condition=key,
+                    source=str(entry.get("source") or "истёкшая длительность"),
+                    reason="removed",
                 )
             )
-    events.append(
-        AttackEvent(
-            attacker=str(creature["name"]),
-            target=character.name,
-            attack_bonus=attack_bonus,
-            d20=d20,
-            dice=dice,
-            mode=mode,
-            target_ac=target_ac,
-            hit=bool(outcome["hit"]),
-            critical=critical,
-            attack_total=int(outcome["attack_total"]),
-            damage=tuple(damage_rolls),
-            attack_name=action_name,
+            row = row_by_key.get(key.casefold())
+            if row is not None:
+                await db.delete(row)
+    updated, removed = tick_durations(active, round_now=round_now)
+    if removed:
+        _emit_removals(
+            events, target=character.name, removed=removed, active=active
         )
-    )
-    total = sum(roll.amount for roll in damage_rolls)
-    if not outcome["hit"] or total <= 0:
+        for key in removed:
+            row = row_by_key.get(key.casefold())
+            if row is not None:
+                await db.delete(row)
+    for key, entry in updated.items():
+        previous = active.get(key) or {}
+        if entry == previous:
+            continue
+        row = row_by_key.get(key.casefold())
+        if row is not None:
+            row.duration = entry.get("duration")
+
+    for creature_id, creature in state["creatures"].items():
+        conditions = creature.get("conditions") or {}
+        if not conditions:
+            continue
+        creature_save_ends = [
+            key
+            for key, entry in conditions.items()
+            if isinstance(entry.get("duration"), dict)
+            and entry["duration"].get("kind") == "save_ends"
+        ]
+        statblock = monsters_by_key.get(str(creature.get("key") or ""))
+        statblock_saves: dict[str, Any] = {}
+        if statblock is not None and isinstance(statblock.properties, dict):
+            statblock_saves = statblock.properties.get("saving_throws") or {}
+        for key in creature_save_ends:
+            duration = conditions[key]["duration"]
+            ability = str(duration.get("ability") or "constitution").casefold()
+            modifier = int(statblock_saves.get(ability, 0))
+            dc = int(duration.get("dc") or 10)
+            d20 = generator.roll_d20()
+            success = d20 + modifier >= dc
+            events.append(
+                SaveEvent(
+                    actor=str(creature["name"]),
+                    ability=ability,
+                    dc=dc,
+                    d20=d20,
+                    modifier=modifier,
+                    success=success,
+                    save_total=d20 + modifier,
+                )
+            )
+            if success:
+                conditions, _ = remove_condition(conditions, key)
+                _emit_removals(
+                    events,
+                    target=str(creature["name"]),
+                    removed=[key],
+                    active=conditions,
+                )
+        creature_updated, creature_removed = tick_durations(
+            conditions, round_now=round_now
+        )
+        if creature_removed:
+            _emit_removals(
+                events,
+                target=str(creature["name"]),
+                removed=creature_removed,
+                active=conditions,
+            )
+        if creature_updated != conditions or creature_removed:
+            state["creatures"] = {
+                **state["creatures"],
+                creature_id: {**creature, "conditions": creature_updated},
+            }
+
+
+async def _clear_combat_conditions(
+    db: AsyncSession,
+    character: Any,
+    *,
+    events: list[Any],
+) -> None:
+    """Конец боя: снимаются все состояния персонажа с боевой длительностью."""
+    active, row_by_key = await _character_condition_rows(db, character)
+    updated, removed = remove_combat_durations(active)
+    if removed:
+        _emit_removals(
+            events, target=character.name, removed=removed, active=active
+        )
+        for key in removed:
+            row = row_by_key.get(key.casefold())
+            if row is not None:
+                await db.delete(row)
+        del updated
+
+
+def _remove_creature_until_damage(
+    creature: dict[str, Any],
+    *,
+    events: list[Any],
+) -> dict[str, Any]:
+    """Урон по существу снимает его состояния с длительностью until_damage."""
+    conditions = creature.get("conditions") or {}
+    updated, removed = remove_until_damage(conditions)
+    if removed:
+        _emit_removals(
+            events,
+            target=str(creature.get("name", "")),
+            removed=removed,
+            active=conditions,
+        )
+    return {**creature, "conditions": updated}
+
+
+def _roll_attack_d20(
+    generator: RollGenerator,
+    mode: str,
+) -> tuple[int, tuple[int, ...]]:
+    if mode == "advantage":
+        first = generator.roll_d20()
+        second = generator.roll_d20()
+        return max(first, second), (first, second)
+    if mode == "disadvantage":
+        first = generator.roll_d20()
+        second = generator.roll_d20()
+        return min(first, second), (first, second)
+    d20 = generator.roll_d20()
+    return d20, (d20,)
+
+
+async def _apply_character_damage(
+    db: AsyncSession,
+    character: Any,
+    *,
+    source: str,
+    damage_rolls: list[DamageRoll],
+    events: list[Any],
+    generator: RollGenerator,
+    character_flags: dict[str, Any] | None = None,
+    critical: bool = False,
+) -> bool:
+    """Пропускает урон по персонажу через конвейер: сопротивления ярости,
+    временные хиты, концентрация, правила 0 хитов, снятие until_damage.
+    Возвращает True, если персонаж погиб."""
+    raging = isinstance(_character_data(character).get("rage"), dict)
+    effective: list[tuple[DamageRoll, int]] = []
+    for roll in damage_rolls:
+        amount = roll.amount
+        if (
+            raging
+            and str(roll.damage_type or "").casefold() in RAGE_RESIST_TYPES
+        ):
+            amount = amount // 2
+        if amount > 0:
+            effective.append((roll, amount))
+    total = sum(amount for _, amount in effective)
+    if total <= 0:
         return False
+    _mark_rage_flag(character, "damaged")
     hp_before = int(character.current_hp)
     temp_before = int(getattr(character, "temp_hp", 0) or 0)
-    source = f"{creature['name']} ({action_name})"
     character_state = _character_state(character)
-    for roll in damage_rolls:
-        if roll.amount <= 0:
-            continue
+    for roll, amount in effective:
         character_state, damage_event = apply_damage(
             character_state,
-            roll.amount,
+            amount,
             damage_type=roll.damage_type,
         )
         events.append(damage_event)
@@ -667,6 +1126,7 @@ async def _monster_attack(
         hp_after=hp_after,
         events=events,
         generator=generator,
+        exhaustion_penalty=int((character_flags or {}).get("d20_penalty", 0)),
     )
     if knocked_out and damage_kills_instantly(
         hp_before=hp_before,
@@ -711,15 +1171,227 @@ async def _monster_attack(
         )
         if new_saves["dead"]:
             return True
+    await _remove_character_conditions_by_kind(
+        db, character, events=events, kind="until_damage"
+    )
+    return False
+
+
+async def _monster_attack(
+    db: AsyncSession,
+    character: Any,
+    *,
+    campaign_id: Any,
+    creature: dict[str, Any],
+    action: dict[str, Any],
+    generator: RollGenerator,
+    events: list[Any],
+    character_flags: dict[str, Any] | None = None,
+    effects: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """Ход монстра: одна атака по персонажу. Возвращает True, если
+    персонаж погиб."""
+    attack_bonus = int(action.get("attack_bonus") or 0)
+    action_name = str(action.get("name") or "атака")
+    action_kind = str(action.get("kind") or "melee")
+    attack_kind = "ranged" if action_kind == "ranged" else "melee"
+    target_ac = int(character.armor_class)
+    creature_flags = aggregate_flags(
+        creature.get("conditions") or {}, effects or {}
+    )
+    mode = _combined_attack_mode(
+        creature_flags,
+        character_flags,
+        attack_kind=attack_kind,
+    )
+    at_zero_hp = int(character.current_hp) <= 0
+    if at_zero_hp:
+        first = generator.roll_d20()
+        second = generator.roll_d20()
+        d20 = choose_advantage_d20(first, second)
+        dice: tuple[int, ...] = (first, second)
+        mode = "advantage"
+    else:
+        d20, dice = _roll_attack_d20(generator, mode)
+    outcome = attack_outcome(attack_bonus, d20, target_ac, critical_on_nat20=True)
+    critical = bool(outcome["critical"]) or (at_zero_hp and outcome["hit"])
+    if outcome["hit"] and crit_on_hit(
+        character_flags or {}, attack_kind=attack_kind
+    ):
+        critical = True
+    damage_rolls: list[DamageRoll] = []
     if outcome["hit"]:
-        raw_condition = action.get("condition_on_hit")
-        if isinstance(raw_condition, str) and raw_condition.strip():
+        for entry in action.get("damage") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                roll = roll_damage(
+                    generator,
+                    str(entry.get("dice") or ""),
+                    critical=critical,
+                )
+            except CharacterRulesError:
+                continue
+            damage_rolls.append(
+                DamageRoll(
+                    dice=roll.dice,
+                    amount=roll.amount,
+                    damage_type=entry.get("type"),
+                    critical=roll.critical,
+                )
+            )
+    events.append(
+        AttackEvent(
+            attacker=str(creature["name"]),
+            target=character.name,
+            attack_bonus=attack_bonus,
+            d20=d20,
+            dice=dice,
+            mode=mode,
+            target_ac=target_ac,
+            hit=bool(outcome["hit"]),
+            critical=critical,
+            attack_total=int(outcome["attack_total"]),
+            damage=tuple(damage_rolls),
+            attack_name=action_name,
+        )
+    )
+    source = f"{creature['name']} ({action_name})"
+    if not outcome["hit"]:
+        return False
+    died = await _apply_character_damage(
+        db,
+        character,
+        source=source,
+        damage_rolls=damage_rolls,
+        events=events,
+        generator=generator,
+        character_flags=character_flags,
+        critical=critical,
+    )
+    if died:
+        return True
+    raw_condition = action.get("condition_on_hit")
+    if isinstance(raw_condition, str) and raw_condition.strip():
+        applied = await _upsert_character_condition(
+            db,
+            character,
+            condition_key=raw_condition,
+            source=source,
+            applied_sequence=await next_sequence(db, campaign_id),
+            events=events,
+            effects=effects,
+        )
+        if applied is not None:
+            events.append(
+                ConditionEvent(
+                    target=character.name,
+                    condition=str(applied["condition"]),
+                    source=source,
+                    level=applied.get("level"),
+                )
+            )
+    return False
+
+
+async def _monster_save_action(
+    db: AsyncSession,
+    character: Any,
+    *,
+    campaign_id: Any,
+    creature: dict[str, Any],
+    action: dict[str, Any],
+    generator: RollGenerator,
+    events: list[Any],
+    character_flags: dict[str, Any] | None = None,
+    effects: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """Save-действие монстра: спасбросок персонажа против DC статблока.
+
+    Провал — полный урон и состояния, успех — половина при
+    save_effect="half", иначе ничего. Возвращает True, если персонаж
+    погиб."""
+    action_name = str(action.get("name") or "действие")
+    ability = str(action.get("ability") or "constitution").casefold()
+    dc = int(action.get("dc") or 10)
+    flags = character_flags or {}
+    exhaustion_penalty = int(flags.get("d20_penalty", 0))
+    modifier = _character_save_modifier(character, ability) - exhaustion_penalty
+    auto_fail = save_auto_fail(flags, ability)
+    save_mode = condition_roll_mode(flags, kind="save", ability=ability)
+    if save_mode in ("advantage", "disadvantage"):
+        first = generator.roll_d20()
+        second = generator.roll_d20()
+        d20 = (
+            max(first, second)
+            if save_mode == "advantage"
+            else min(first, second)
+        )
+    else:
+        d20 = generator.roll_d20()
+    success = (not auto_fail) and d20 + modifier >= dc
+    save_effect = action.get("save_effect")
+    source = f"{creature['name']} ({action_name})"
+    damage_rolls: list[DamageRoll] = []
+    for entry in action.get("damage") or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            roll = roll_damage(
+                generator,
+                str(entry.get("dice") or ""),
+            )
+        except CharacterRulesError:
+            continue
+        amount = roll.amount
+        if success and save_effect == "half":
+            amount = max(amount // 2, 0)
+        elif success:
+            continue
+        damage_rolls.append(
+            DamageRoll(
+                dice=roll.dice,
+                amount=amount,
+                damage_type=entry.get("type"),
+                critical=False,
+            )
+        )
+    events.append(
+        SaveEvent(
+            actor=character.name,
+            ability=ability,
+            dc=dc,
+            d20=d20,
+            modifier=modifier,
+            success=success,
+            save_total=d20 + modifier,
+            damage=tuple(damage_rolls),
+            save_effect=save_effect if isinstance(save_effect, str) else None,
+            action=action_name,
+        )
+    )
+    if damage_rolls:
+        died = await _apply_character_damage(
+            db,
+            character,
+            source=source,
+            damage_rolls=damage_rolls,
+            events=events,
+            generator=generator,
+            character_flags=character_flags,
+        )
+        if died:
+            return True
+    if not success:
+        for raw_condition in action.get("conditions_on_fail") or []:
             applied = await _upsert_character_condition(
                 db,
                 character,
-                condition_key=raw_condition,
+                condition_key=str(raw_condition),
                 source=source,
                 applied_sequence=await next_sequence(db, campaign_id),
+                events=events,
+                effects=effects,
             )
             if applied is not None:
                 events.append(
@@ -744,6 +1416,8 @@ async def _run_monster_turns(
     generator: RollGenerator,
     events: list[Any],
     notes: list[str],
+    character_flags: dict[str, Any] | None = None,
+    effects: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
     """Ходы монстров в порядке инициативы. Возвращает True, если персонаж
     погиб."""
@@ -753,6 +1427,14 @@ async def _run_monster_turns(
         creature = state["creatures"].get(str(entry.get("id")))
         if creature is None or creature.get("dead"):
             continue
+        creature_flags = aggregate_flags(
+            creature.get("conditions") or {}, effects or {}
+        )
+        if creature_flags.get("no_actions"):
+            notes.append(
+                f"{creature['name']} пропускает ход: бездействует"
+            )
+            continue
         statblock = monsters_by_key.get(str(creature.get("key") or ""))
         if statblock is None:
             notes.append(f"{creature['name']} пропускает ход: статблок недоступен")
@@ -760,20 +1442,77 @@ async def _run_monster_turns(
         properties = (
             statblock.properties if isinstance(statblock.properties, dict) else {}
         )
-        action = monster_best_attack(properties)
-        if action is None:
-            notes.append(f"{creature['name']} пропускает ход: нет разбираемой атаки")
+        uses_left = dict(creature.get("uses_left") or {})
+        candidates = monster_action_candidates(properties)
+        chosen: dict[str, Any] | None = None
+        for candidate in candidates:
+            actions = (
+                candidate["actions"]
+                if candidate["plan"] == "attacks"
+                else [candidate["action"]]
+            )
+            pending_uses = dict(uses_left)
+            gated = []
+            for action in actions:
+                recharge = action.get("recharge")
+                recharge_value: int | None = None
+                if isinstance(recharge, list) and len(recharge) == 2:
+                    recharge_value = generator.roll_d6()
+                name = str(action.get("name") or "")
+                if not action_available(
+                    action,
+                    recharge_value=recharge_value,
+                    uses_left=pending_uses.get(name),
+                ):
+                    gated = []
+                    break
+                if name in pending_uses:
+                    pending_uses[name] = max(int(pending_uses[name]) - 1, 0)
+                gated.append(action)
+            if gated:
+                chosen = {
+                    "plan": candidate["plan"],
+                    "actions": gated,
+                }
+                uses_left = pending_uses
+                break
+        if chosen is None:
+            notes.append(f"{creature['name']} пропускает ход: нет доступного действия")
             continue
-        died = await _monster_attack(
-            db,
-            character,
-            campaign_id=campaign_id,
-            creature=creature,
-            action=action,
-            generator=generator,
-            events=events,
-        )
-        if died:
+        character_died = False
+        for action in chosen["actions"]:
+            if chosen["plan"] == "save" or action.get("kind") == "save":
+                character_died = await _monster_save_action(
+                    db,
+                    character,
+                    campaign_id=campaign_id,
+                    creature=creature,
+                    action=action,
+                    generator=generator,
+                    events=events,
+                    character_flags=character_flags,
+                    effects=effects,
+                )
+            else:
+                character_died = await _monster_attack(
+                    db,
+                    character,
+                    campaign_id=campaign_id,
+                    creature=creature,
+                    action=action,
+                    generator=generator,
+                    events=events,
+                    character_flags=character_flags,
+                    effects=effects,
+                )
+            if character_died:
+                break
+        if uses_left != dict(creature.get("uses_left") or {}):
+            state["creatures"] = {
+                **state["creatures"],
+                str(creature["id"]): {**creature, "uses_left": uses_left},
+            }
+        if character_died:
             return True
     return False
 
@@ -794,6 +1533,13 @@ async def resolve_combat_turn(
     if intent.kind == "rest":
         if state["combat"] is not None:
             return _deferred("нельзя отдыхать в активном бою", "rest")
+        effects = await condition_effects(db)
+        rest_flags = await character_condition_flags(db, character)
+        if rest_flags.get("no_actions"):
+            return _deferred(
+                "персонаж бездействует: отдых недоступен",
+                "rest",
+            )
         return await _resolve_rest(db, character, intent, generator=generator)
 
     if intent.kind == "death_save":
@@ -805,7 +1551,7 @@ async def resolve_combat_turn(
             generator=generator,
         )
 
-    if intent.kind not in {"attack", "cast"}:
+    if intent.kind not in {"attack", "cast", "ability"}:
         return _deferred("неизвестный тип боевого хода", intent.kind)
 
     if character.current_hp <= 0 or _character_dead(character):
@@ -814,10 +1560,50 @@ async def resolve_combat_turn(
             intent.kind,
         )
 
+    await _ensure_class_resources(db, character)
+    data_at_start = _character_data(character)
+    if (
+        intent.kind == "cast"
+        and isinstance(data_at_start.get("rage"), dict)
+    ):
+        return _deferred("нельзя кастовать в ярости", "cast")
+
+    effects = await condition_effects(db)
+    base_flags = await character_condition_flags(db, character)
+    character_flags = _merge_dodge_flags(base_flags, data_at_start)
+    if character_flags.get("no_actions"):
+        return _deferred(
+            "персонаж бездействует: боевые действия недоступны",
+            intent.kind,
+        )
+
+    if intent.kind == "attack" and intent.stunning_strike:
+        if str(getattr(character, "character_class", "") or "") != "Monk":
+            return _deferred(
+                "оглушающий удар доступен только монаху", "attack"
+            )
+        focus = _resource_entry(data_at_start, "focus_points")
+        if focus is None or focus["remaining"] <= 0:
+            return _deferred(
+                "нет очков фокуса для оглушающего удара", "attack"
+            )
+
     monsters = await load_monsters(db)
     monsters_by_key = _monsters_by_key(monsters)
 
-    if intent.kind == "attack":
+    prepared_ability: _PreparedAbility | None = None
+    if intent.kind == "ability":
+        prepared_ability, reason = _prepare_ability(
+            intent,
+            character=character,
+            state=state,
+            normalized=normalized,
+            monsters=monsters,
+            monsters_by_key=monsters_by_key,
+        )
+        prepared_attack = None
+        prepared_cast = None
+    elif intent.kind == "attack":
         manual_attacks = await load_character_attacks(db, character.id)
         item_rows = await load_character_items(db, character.id)
         spell_rows = await load_character_spells(db, character.id)
@@ -827,7 +1613,7 @@ async def resolve_combat_turn(
         prepared_attack, reason = _prepare_attack(
             normalized, attacks=attacks, state=state, monsters=monsters
         )
-        prepared_cast: _PreparedCast | None = None
+        prepared_cast = None
     else:
         spell_rows = await load_character_spells(db, character.id)
         prepared_cast, reason = _prepare_cast(
@@ -839,13 +1625,25 @@ async def resolve_combat_turn(
             slot_level=intent.slot_level,
         )
         prepared_attack = None
-    if prepared_attack is None and prepared_cast is None:
+    if (
+        prepared_attack is None
+        and prepared_cast is None
+        and prepared_ability is None
+    ):
         return _deferred(reason or "боевой ход не распознан", intent.kind)
 
     target = (
         prepared_attack.target
         if prepared_attack is not None
-        else (prepared_cast.target if prepared_cast is not None else None)
+        else (
+            prepared_cast.target
+            if prepared_cast is not None
+            else (
+                prepared_ability.target
+                if prepared_ability is not None
+                else None
+            )
+        )
     )
     events: list[Any] = []
     notes: list[str] = []
@@ -864,7 +1662,14 @@ async def resolve_combat_turn(
                     **state["creatures"],
                     str(materialized["id"]): materialized,
                 }
-            combat = _start_combat(character, state=state, generator=generator)
+            combat = _start_combat(
+                character,
+                state=state,
+                generator=generator,
+                exhaustion_penalty=int(
+                    character_flags.get("d20_penalty", 0)
+                ),
+            )
             initiative_entries = [
                 InitiativeEntry(
                     combatant=str(entry["name"]),
@@ -921,6 +1726,8 @@ async def resolve_combat_turn(
                 generator=generator,
                 events=events,
                 notes=notes,
+                character_flags=character_flags,
+                effects=effects,
             )
 
     deferred_reason: str | None = None
@@ -930,37 +1737,82 @@ async def resolve_combat_turn(
         if character.current_hp <= 0:
             deferred_reason = "персонаж без сознания, действие пропущено"
         else:
-            if target is not None:
-                if target.creature is not None:
-                    target_creature_id = str(target.creature["id"])
-                    target_creature = target.creature
-                else:
-                    target_creature_id = str(materialized["id"])
-                    target_creature = materialized
+            data_now = _character_data(character)
+            if combat is not None:
+                _expire_dodge(character, data_now, round_now, notes)
+            await db.refresh(character, ["conditions"])
+            base_flags = await character_condition_flags(db, character)
+            character_flags = _merge_dodge_flags(
+                base_flags, _character_data(character)
+            )
+            if character_flags.get("no_actions"):
+                deferred_reason = (
+                    "персонаж бездействует: боевые действия недоступны"
+                )
             else:
-                target_creature_id = ""
-                target_creature = None
-            if prepared_attack is not None:
-                _execute_attack(
-                    character,
-                    attack=prepared_attack.attack,
-                    creature_id=target_creature_id,
-                    creature=target_creature,
-                    state=state,
-                    generator=generator,
-                    events=events,
-                )
-            elif prepared_cast is not None:
-                _execute_cast(
-                    character,
-                    prepared=prepared_cast,
-                    creature_id=target_creature_id or None,
-                    creature=target_creature,
-                    state=state,
-                    monsters_by_key=monsters_by_key,
-                    generator=generator,
-                    events=events,
-                )
+                if target is not None:
+                    if target.creature is not None:
+                        target_creature_id = str(target.creature["id"])
+                        target_creature = target.creature
+                    else:
+                        target_creature_id = str(materialized["id"])
+                        target_creature = materialized
+                else:
+                    target_creature_id = ""
+                    target_creature = None
+                if prepared_ability is not None:
+                    await _execute_ability(
+                        db,
+                        character,
+                        campaign_id=campaign_id,
+                        state=state,
+                        prepared=prepared_ability,
+                        creature_id=target_creature_id or None,
+                        creature=target_creature,
+                        monsters_by_key=monsters_by_key,
+                        generator=generator,
+                        events=events,
+                        notes=notes,
+                        effects=effects,
+                        character_flags=character_flags,
+                    )
+                    character_flags = _merge_dodge_flags(
+                        base_flags, _character_data(character)
+                    )
+                elif prepared_attack is not None:
+                    target_statblock = None
+                    if target_creature is not None:
+                        target_statblock = monsters_by_key.get(
+                            str(target_creature.get("key") or "")
+                        )
+                    _execute_attack(
+                        character,
+                        attack=prepared_attack.attack,
+                        creature_id=target_creature_id,
+                        creature=target_creature,
+                        state=state,
+                        generator=generator,
+                        events=events,
+                        character_flags=character_flags,
+                        effects=effects,
+                        stunning_strike=intent.stunning_strike,
+                        round_now=round_now,
+                        target_statblock=target_statblock,
+                    )
+                elif prepared_cast is not None:
+                    _execute_cast(
+                        character,
+                        prepared=prepared_cast,
+                        creature_id=target_creature_id or None,
+                        creature=target_creature,
+                        state=state,
+                        monsters_by_key=monsters_by_key,
+                        generator=generator,
+                        events=events,
+                        character_flags=character_flags,
+                        effects=effects,
+                        notes=notes,
+                    )
         if combat is not None:
             _, post_entries = _split_combat_order(combat)
             if post_entries:
@@ -974,6 +1826,8 @@ async def resolve_combat_turn(
                     generator=generator,
                     events=events,
                     notes=notes,
+                    character_flags=character_flags,
+                    effects=effects,
                 )
 
     combat_over = False
@@ -984,8 +1838,21 @@ async def resolve_combat_turn(
             combat_over = True
             state["creatures"] = {}
             state["combat"] = None
+            await _clear_combat_conditions(db, character, events=events)
+            _clear_transient_combat_state(character, events=events)
         else:
             state["combat"] = {**combat, "round": int(combat["round"]) + 1}
+            await _tick_condition_durations(
+                db,
+                character,
+                state=state,
+                monsters_by_key=monsters_by_key,
+                effects=effects,
+                generator=generator,
+                events=events,
+                round_now=int(round_now or combat["round"]),
+            )
+            _tick_rage_rounds(character, events=events)
 
     payload = CombatEvent(
         initiative=tuple(initiative_entries),
@@ -998,7 +1865,11 @@ async def resolve_combat_turn(
         combat=payload,
         deferred_reason=deferred_reason,
         intent_kind=intent.kind,
-        scene_state=state if combat is not None else None,
+        scene_state=(
+            state
+            if combat is not None or prepared_ability is not None
+            else None
+        ),
     )
 
 
@@ -1010,9 +1881,11 @@ def _prepare_attack(
     monsters: list[MonsterStatblock],
 ) -> tuple[_PreparedAttack | None, str | None]:
     """Чистая валидация атаки: без кубика и без изменения состояния."""
-    creature_id, creature, statblock = match_creature(
+    creature_id, creature, statblock, ambiguous = match_creature(
         normalized, creatures=state["creatures"], monsters=monsters
     )
+    if ambiguous is not None:
+        return None, ambiguous
     if creature is None and statblock is None:
         return None, "цель боя не распознана"
     if not attacks:
@@ -1032,6 +1905,1006 @@ def _prepare_attack(
         statblock=statblock,
     )
     return _PreparedAttack(attack=attack, target=target), None
+
+
+def _resource_entry(data: dict[str, Any], key: str) -> dict[str, Any] | None:
+    entry = (data.get("class_resources") or {}).get(key)
+    if (
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("total"), int)
+        or isinstance(entry.get("total"), bool)
+        or not isinstance(entry.get("remaining"), int)
+        or isinstance(entry.get("remaining"), bool)
+    ):
+        return None
+    return entry
+
+
+def _spend_class_resource(
+    character: Any,
+    key: str,
+    *,
+    amount: int = 1,
+) -> dict[str, Any] | None:
+    """Тратит классовый ресурс и возвращает обновлённую запись."""
+    data = _character_data(character)
+    entry = _resource_entry(data, key)
+    if entry is None or entry["remaining"] < amount:
+        return None
+    remaining = entry["remaining"] - amount
+    character.data = {
+        **data,
+        "class_resources": {
+            **(data.get("class_resources") or {}),
+            key: {**entry, "remaining": remaining},
+        },
+    }
+    return {**entry, "remaining": remaining}
+
+
+def _merge_dodge_flags(
+    flags: dict[str, Any],
+    data: dict[str, Any],
+) -> dict[str, Any]:
+    """Dodge: помеха атакам по персонажу и преимущество DEX-спасбросков."""
+    if not isinstance(data.get("dodge"), dict):
+        return flags
+    advantage_on = set(flags.get("advantage_on") or ())
+    advantage_on.add("saves_dex")
+    return {
+        **flags,
+        "attacks_against_disadvantage": True,
+        "advantage_on": sorted(advantage_on),
+    }
+
+
+def _expire_dodge(
+    character: Any,
+    data: dict[str, Any],
+    round_now: int | None,
+    notes: list[str],
+) -> None:
+    """Уклонение действует до начала следующего хода персонажа."""
+    dodge = data.get("dodge")
+    if not isinstance(dodge, dict):
+        return
+    dodge_round = dodge.get("round")
+    if (
+        isinstance(dodge_round, int)
+        and not isinstance(dodge_round, bool)
+        and isinstance(round_now, int)
+        and dodge_round < round_now
+    ):
+        character.data = {**data, "dodge": None}
+        notes.append("уклонение закончилось")
+    elif not isinstance(dodge_round, int):
+        character.data = {**data, "dodge": None}
+
+
+def _clear_transient_combat_state(
+    character: Any,
+    *,
+    events: list[Any],
+) -> None:
+    """Конец боя: ярость и уклонение прекращаются."""
+    data = _character_data(character)
+    rage = data.get("rage")
+    if isinstance(rage, dict):
+        events.append(
+            RageEvent(
+                actor=character.name,
+                state="end",
+                rounds_left=0,
+                damage_bonus=0,
+                reason="бой окончен",
+            )
+        )
+    character.data = {**data, "rage": None, "dodge": None}
+
+
+def _mark_rage_flag(character: Any, flag: str) -> None:
+    """Отмечает в data.rage, что персонаж атаковал или получал урон."""
+    data = _character_data(character)
+    rage = data.get("rage")
+    if not isinstance(rage, dict) or rage.get(flag) is True:
+        return
+    character.data = {**data, "rage": {**rage, flag: True}}
+
+
+def _tick_rage_rounds(character: Any, *, events: list[Any]) -> None:
+    """Конец боевого раунда: ярость гаснет, если персонаж не атаковал и не
+    получал урон; иначе rounds_left −1 (10 минут ≈ 100 раундов), конец на 0."""
+    data = _character_data(character)
+    rage = data.get("rage")
+    if not isinstance(rage, dict):
+        return
+    rounds_left = rage.get("rounds_left")
+    if not isinstance(rounds_left, int) or isinstance(rounds_left, bool):
+        return
+    attacked = bool(rage.get("attacked"))
+    damaged = bool(rage.get("damaged"))
+    if not attacked and not damaged:
+        character.data = {**data, "rage": None}
+        events.append(
+            RageEvent(
+                actor=character.name,
+                state="end",
+                rounds_left=0,
+                damage_bonus=0,
+                reason="угасла: персонаж не атаковал и не получал урон",
+            )
+        )
+        return
+    if rounds_left <= 1:
+        character.data = {**data, "rage": None}
+        events.append(
+            RageEvent(
+                actor=character.name,
+                state="end",
+                rounds_left=0,
+                damage_bonus=0,
+                reason="истекла",
+            )
+        )
+        return
+    character.data = {
+        **data,
+        "rage": {
+            **rage,
+            "rounds_left": rounds_left - 1,
+            "attacked": False,
+            "damaged": False,
+        },
+    }
+
+
+def _creature_type(
+    monsters_by_key: dict[str, MonsterStatblock],
+    creature: dict[str, Any],
+) -> str:
+    statblock = monsters_by_key.get(str(creature.get("key") or ""))
+    if statblock is None or not isinstance(statblock.properties, dict):
+        return ""
+    return str(statblock.properties.get("type") or "").casefold()
+
+
+async def _ensure_class_resources(db: AsyncSession, character: Any) -> None:
+    """Ленивая инициализация legacy-персонажей без data.class_resources."""
+    data = _character_data(character)
+    if isinstance(data.get("class_resources"), dict):
+        return
+    rules = await get_rules_index(db, categories=("resource_table",))
+    character_class = str(getattr(character, "character_class", "") or "")
+    if not character_class:
+        return
+    modifiers = data.get("ability_modifiers") or {}
+    charisma = modifiers.get("charisma")
+    charisma_mod = (
+        charisma
+        if isinstance(charisma, int) and not isinstance(charisma, bool)
+        else 0
+    )
+    computed = compute_class_resources(
+        rules,
+        character_class=character_class,
+        level=int(getattr(character, "level", 1) or 1),
+        charisma_mod=charisma_mod,
+    )
+    character.data = {
+        **_character_data(character),
+        "class_resources": computed,
+    }
+
+
+def _prepared_target(
+    normalized: str,
+    *,
+    state: dict[str, Any],
+    monsters: list[MonsterStatblock],
+) -> tuple[_TargetRef | None, str | None]:
+    creature_id, creature, statblock, ambiguous = match_creature(
+        normalized, creatures=state["creatures"], monsters=monsters
+    )
+    if ambiguous is not None:
+        return None, ambiguous
+    if creature is None and statblock is None:
+        return None, None
+    return (
+        _TargetRef(
+            creature_id=creature_id,
+            creature=creature,
+            statblock=statblock,
+        ),
+        None,
+    )
+
+
+def _prepare_ability(
+    intent: TurnIntent,
+    *,
+    character: Any,
+    state: dict[str, Any],
+    normalized: str,
+    monsters: list[MonsterStatblock],
+    monsters_by_key: dict[str, MonsterStatblock],
+) -> tuple[_PreparedAbility | None, str | None]:
+    """Чистая валидация классовой способности: без кубика и без мутаций."""
+    data = _character_data(character)
+    key = str(intent.ability_key or "")
+    character_class = str(getattr(character, "character_class", "") or "")
+    if key == "rage":
+        if isinstance(data.get("rage"), dict):
+            return None, "персонаж уже в ярости"
+        entry = _resource_entry(data, "rages")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет доступных применений ярости"
+        return _PreparedAbility("rage"), None
+    if key == "rage_end":
+        if not isinstance(data.get("rage"), dict):
+            return None, "персонаж не в ярости"
+        return _PreparedAbility("rage_end"), None
+    if key == "dodge":
+        if state["combat"] is None:
+            return None, "уклонение доступно только в бою"
+        entry = _resource_entry(data, "focus_points")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет очков фокуса для уклонения"
+        return _PreparedAbility("dodge"), None
+    if key == "second_wind":
+        entry = _resource_entry(data, "second_wind")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет доступных применений второго дыхания"
+        return _PreparedAbility("second_wind"), None
+    if key == "lay_on_hands":
+        entry = _resource_entry(data, "lay_on_hands")
+        if entry is None:
+            return None, "нет запаса наложения рук"
+        if intent.amount is None:
+            return None, "укажи, сколько хитов потратить наложением рук"
+        if intent.amount <= 0:
+            return None, "некорректное число хитов наложения рук"
+        if intent.amount > entry["remaining"]:
+            return None, "недостаточно хитов в запасе наложения рук"
+        target, target_reason = _prepared_target(
+            normalized,
+            state=state,
+            monsters=monsters,
+        )
+        if target_reason is not None:
+            return None, target_reason
+        if target is not None:
+            return None, "лечение другого существа пока арбитрское"
+        return _PreparedAbility("lay_on_hands", amount=intent.amount), None
+    if key == "divine_spark":
+        if character_class != "Cleric":
+            return None, "божественная искра доступна только жрецу"
+        entry = _resource_entry(data, "channel_divinity")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет применений божественного канала"
+        mode = str(intent.ability_mode or "")
+        if mode == "heal":
+            target, target_reason = _prepared_target(
+                normalized,
+                state=state,
+                monsters=monsters,
+            )
+            if target_reason is not None:
+                return None, target_reason
+            if target is not None:
+                return None, "лечение другого существа пока арбитрское"
+            return _PreparedAbility("divine_spark", mode="heal"), None
+        if mode == "damage":
+            target, target_reason = _prepared_target(
+                normalized,
+                state=state,
+                monsters=monsters,
+            )
+            if target_reason is not None:
+                return None, target_reason
+            if target is None:
+                return None, "цель божественной искры не распознана"
+            return (
+                _PreparedAbility("divine_spark", mode="damage", target=target),
+                None,
+            )
+        return None, "уточни, божественная искра лечит или наносит урон"
+    if key == "turn_undead":
+        if character_class not in {"Cleric", "Paladin"}:
+            return None, "изгнание нежити доступно жрецу или паладину"
+        entry = _resource_entry(data, "channel_divinity")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет применений божественного канала"
+        has_undead = any(
+            not creature.get("dead")
+            and _creature_type(monsters_by_key, creature) == "undead"
+            for creature in state["creatures"].values()
+        )
+        if not has_undead:
+            return None, "в сцене нет нежити"
+        return _PreparedAbility("turn_undead"), None
+    if key == "flurry":
+        if character_class != "Monk":
+            return None, "шквал ударов доступен только монаху"
+        entry = _resource_entry(data, "focus_points")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет очков фокуса для шквала ударов"
+        if _unarmed_attack(character) is None:
+            return None, "нет данных о кости боевых искусств"
+        target, target_reason = _prepared_target(
+            normalized,
+            state=state,
+            monsters=monsters,
+        )
+        if target_reason is not None:
+            return None, target_reason
+        if target is None:
+            return None, "цель шквала ударов не распознана"
+        return _PreparedAbility("flurry", target=target), None
+    if key == "step_of_the_wind":
+        if character_class != "Monk":
+            return None, "шаг ветра доступен только монаху"
+        entry = _resource_entry(data, "focus_points")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет очков фокуса для шага ветра"
+        return _PreparedAbility("step_of_the_wind"), None
+    if key == "bardic_inspiration":
+        entry = _resource_entry(data, "bardic_inspiration")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет использований бардовского вдохновения"
+        return _PreparedAbility("bardic_inspiration"), None
+    if key == "magical_cunning":
+        entry = _resource_entry(data, "magical_cunning")
+        if entry is None or entry["remaining"] <= 0:
+            return None, "нет применений магической хитрости"
+        slots = data.get("spell_slots") or {}
+        if slots.get("progression") != "warlock":
+            return None, "магическая хитрость доступна только колдуну"
+        total = slots.get("total")
+        remaining = slots.get("remaining")
+        if (
+            isinstance(total, int)
+            and not isinstance(total, bool)
+            and isinstance(remaining, int)
+            and not isinstance(remaining, bool)
+            and remaining >= total
+        ):
+            return None, "все pact-ячейки уже полны"
+        return _PreparedAbility("magical_cunning"), None
+    if key == "sorcery_conversion":
+        if character_class != "Sorcerer":
+            return None, "конвертация чародейства доступна только чародею"
+        resource = _resource_entry(data, "sorcery_points")
+        if resource is None:
+            return None, "нет очков чародейства"
+        mode = str(intent.ability_mode or "")
+        level = int(intent.amount or 0)
+        if level < 1 or level > SORCERY_SLOT_MAX_LEVEL:
+            return None, "уровень ячейки для конвертации не распознан"
+        slots = data.get("spell_slots") or {}
+        if slots.get("progression") not in ("full", "half"):
+            return None, "конвертация чародейства требует ячеек заклинаний"
+        if mode == "slot_from_points":
+            cost = SORCERY_SLOT_COST[level]
+            if resource["remaining"] < cost:
+                return None, "недостаточно очков чародейства"
+            return (
+                _PreparedAbility(
+                    "sorcery_conversion",
+                    amount=level,
+                    mode="slot_from_points",
+                ),
+                None,
+            )
+        if mode == "points_from_slot":
+            slot_entry = (slots.get("slots") or {}).get(str(level))
+            if (
+                not isinstance(slot_entry, dict)
+                or int(slot_entry.get("remaining") or 0) < 1
+            ):
+                return None, f"нет свободной ячейки {level}-го уровня"
+            if resource["remaining"] >= resource["total"]:
+                return None, "очки чародейства уже на максимуме"
+            return (
+                _PreparedAbility(
+                    "sorcery_conversion",
+                    amount=level,
+                    mode="points_from_slot",
+                ),
+                None,
+            )
+        return None, "уточни направление конвертации чародейства"
+    return None, "способность пока арбитрская"
+
+
+async def _execute_ability(
+    db: AsyncSession,
+    character: Any,
+    *,
+    campaign_id: Any,
+    state: dict[str, Any],
+    prepared: _PreparedAbility,
+    creature_id: str | None = None,
+    creature: dict[str, Any] | None = None,
+    monsters_by_key: dict[str, MonsterStatblock],
+    generator: RollGenerator,
+    events: list[Any],
+    notes: list[str],
+    effects: dict[str, dict[str, Any]],
+    character_flags: dict[str, Any] | None = None,
+) -> None:
+    del db, campaign_id
+    key = prepared.key
+    if key == "rage":
+        entry = _spend_class_resource(character, "rages")
+        if entry is None:
+            return
+        damage_bonus = entry.get("damage_bonus")
+        damage_bonus = (
+            int(damage_bonus)
+            if isinstance(damage_bonus, int)
+            and not isinstance(damage_bonus, bool)
+            else 0
+        )
+        data = _character_data(character)
+        concentration = data.get("concentration")
+        if isinstance(concentration, dict) and concentration.get("name"):
+            events.append(
+                ConcentrationBreakEvent(
+                    actor=character.name,
+                    spell=str(concentration["name"]),
+                )
+            )
+            data = {**data, "concentration": None}
+        character.data = {
+            **data,
+            "rage": {
+                "rounds_left": RAGE_MAX_ROUNDS,
+                "damage_bonus": damage_bonus,
+                "attacked": True,
+                "damaged": False,
+            },
+        }
+        events.append(
+            RageEvent(
+                actor=character.name,
+                state="start",
+                rounds_left=RAGE_MAX_ROUNDS,
+                damage_bonus=damage_bonus,
+            )
+        )
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="rages",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(AbilityEvent(actor=character.name, ability="rage"))
+        return
+    if key == "rage_end":
+        data = _character_data(character)
+        character.data = {**data, "rage": None}
+        events.append(
+            RageEvent(
+                actor=character.name,
+                state="end",
+                rounds_left=0,
+                damage_bonus=0,
+                reason="завершена игроком",
+            )
+        )
+        return
+    if key == "dodge":
+        entry = _spend_class_resource(character, "focus_points")
+        if entry is None:
+            return
+        combat_round = int((state.get("combat") or {}).get("round") or 1)
+        data = _character_data(character)
+        character.data = {
+            **data,
+            "dodge": {"until": "start_of_next_turn", "round": combat_round},
+        }
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="focus_points",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(
+            AbilityEvent(
+                actor=character.name,
+                ability="dodge",
+                detail="до начала следующего хода",
+            )
+        )
+        return
+    if key == "second_wind":
+        entry = _spend_class_resource(character, "second_wind")
+        if entry is None:
+            return
+        level = int(getattr(character, "level", 1) or 1)
+        heal_die = generator.roll_die(10)
+        amount = heal_die + level
+        character_state = _character_state(character)
+        updated, heal_event = apply_heal(character_state, amount)
+        _apply_character_state(character, updated)
+        events.append(
+            HealEvent(
+                target=character.name,
+                amount=heal_event.amount,
+                hp_before=heal_event.hp_before,
+                hp_after=heal_event.hp_after,
+            )
+        )
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="second_wind",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(AbilityEvent(actor=character.name, ability="second_wind"))
+        return
+    if key == "lay_on_hands":
+        amount = int(prepared.amount or 0)
+        entry = _spend_class_resource(
+            character, "lay_on_hands", amount=amount
+        )
+        if entry is None:
+            return
+        character_state = _character_state(character)
+        updated, heal_event = apply_heal(character_state, amount)
+        _apply_character_state(character, updated)
+        events.append(
+            HealEvent(
+                target=character.name,
+                amount=heal_event.amount,
+                hp_before=heal_event.hp_before,
+                hp_after=heal_event.hp_after,
+            )
+        )
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="lay_on_hands",
+                spent=amount,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(
+            AbilityEvent(actor=character.name, ability="lay_on_hands")
+        )
+        return
+    if key == "divine_spark":
+        entry = _spend_class_resource(character, "channel_divinity")
+        if entry is None:
+            return
+        wis_mod = _ability_modifier(character, "wisdom")
+        roll = roll_damage(
+            generator,
+            f"1d8{wis_mod:+d}" if wis_mod else "1d8",
+        )
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="channel_divinity",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        if prepared.mode == "heal":
+            character_state = _character_state(character)
+            updated, heal_event = apply_heal(character_state, roll.amount)
+            _apply_character_state(character, updated)
+            events.append(
+                HealEvent(
+                    target=character.name,
+                    amount=heal_event.amount,
+                    hp_before=heal_event.hp_before,
+                    hp_after=heal_event.hp_after,
+                )
+            )
+            if heal_event.hp_before == 0 and heal_event.hp_after > 0:
+                data = _character_data(character)
+                if data.get("death_saves"):
+                    character.data = {
+                        **data,
+                        "death_saves": {
+                            "successes": 0,
+                            "failures": 0,
+                            "stable": False,
+                            "dead": False,
+                        },
+                    }
+            events.append(
+                AbilityEvent(
+                    actor=character.name,
+                    ability="divine_spark",
+                    detail="лечение",
+                )
+            )
+            return
+        if creature is None or creature_id is None:
+            return
+        dc = 8 + _proficiency(character) + wis_mod
+        statblock = monsters_by_key.get(str(creature.get("key") or ""))
+        statblock_saves: dict[str, Any] = {}
+        if statblock is not None and isinstance(statblock.properties, dict):
+            statblock_saves = statblock.properties.get("saving_throws") or {}
+        modifier = int(statblock_saves.get("constitution", 0))
+        d20 = generator.roll_d20()
+        success = d20 + modifier >= dc
+        amount = roll.amount // 2 if success else roll.amount
+        damage_rolls: tuple[DamageRoll, ...] = ()
+        if amount > 0:
+            damage_rolls = (
+                DamageRoll(
+                    dice=roll.dice,
+                    amount=amount,
+                    damage_type="Necrotic",
+                    critical=False,
+                ),
+            )
+            creature, damage_event = apply_damage(
+                creature,
+                amount,
+                damage_type="Necrotic",
+            )
+            creature = _remove_creature_until_damage(creature, events=events)
+            state["creatures"] = {
+                **state["creatures"],
+                creature_id: creature,
+            }
+            events.append(damage_event)
+        events.append(
+            AbilityEvent(
+                actor=character.name,
+                ability="divine_spark",
+                target=str(creature["name"]),
+                detail=f"спасбросок телосложения против DC {dc}",
+            )
+        )
+        events.append(
+            SaveEvent(
+                actor=str(creature["name"]),
+                ability="constitution",
+                dc=dc,
+                d20=d20,
+                modifier=modifier,
+                success=success,
+                save_total=d20 + modifier,
+                damage=damage_rolls,
+                save_effect="half",
+                action="Divine Spark",
+            )
+        )
+        return
+    if key == "flurry":
+        unarmed = _unarmed_attack(character)
+        if unarmed is None or creature is None or creature_id is None:
+            return
+        entry = _spend_class_resource(character, "focus_points")
+        if entry is None:
+            return
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="focus_points",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(
+            AbilityEvent(
+                actor=character.name,
+                ability="flurry",
+                target=str(creature["name"]),
+                detail="два безоружных удара",
+            )
+        )
+        current_creature = creature
+        for _ in range(2):
+            _execute_attack(
+                character,
+                attack=unarmed,
+                creature_id=creature_id,
+                creature=current_creature,
+                state=state,
+                generator=generator,
+                events=events,
+                character_flags=character_flags,
+                effects=effects,
+            )
+            updated_creature = state["creatures"].get(creature_id)
+            if updated_creature is None or int(
+                updated_creature.get("hp") or 0
+            ) <= 0:
+                break
+            current_creature = updated_creature
+        return
+    if key == "step_of_the_wind":
+        entry = _spend_class_resource(character, "focus_points")
+        if entry is None:
+            return
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="focus_points",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(
+            AbilityEvent(
+                actor=character.name,
+                ability="step_of_the_wind",
+                detail="рывок или отход (перемещение нарративно)",
+            )
+        )
+        return
+    if key == "bardic_inspiration":
+        entry = _spend_class_resource(character, "bardic_inspiration")
+        if entry is None:
+            return
+        die = entry.get("die")
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="bardic_inspiration",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        detail = f"кость {die}" if isinstance(die, str) and die else None
+        events.append(
+            AbilityEvent(
+                actor=character.name,
+                ability="bardic_inspiration",
+                detail=detail,
+            )
+        )
+        return
+    if key == "sorcery_conversion":
+        _execute_sorcery_conversion(
+            character,
+            prepared=prepared,
+            events=events,
+        )
+        return
+    if key == "turn_undead":
+        entry = _spend_class_resource(character, "channel_divinity")
+        if entry is None:
+            return
+        _spell_ability, spell_mod = _spell_ability_modifier(character)
+        dc = 8 + _proficiency(character) + spell_mod
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="channel_divinity",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(
+            AbilityEvent(
+                actor=character.name,
+                ability="turn_undead",
+                detail=f"спасбросок мудрости против DC {dc}",
+            )
+        )
+        undead_seen = False
+        for target_creature_id, target_creature in state["creatures"].items():
+            if target_creature.get("dead"):
+                continue
+            statblock = monsters_by_key.get(
+                str(target_creature.get("key") or "")
+            )
+            properties = (
+                statblock.properties
+                if statblock is not None
+                and isinstance(statblock.properties, dict)
+                else {}
+            )
+            if str(properties.get("type") or "").casefold() != "undead":
+                continue
+            undead_seen = True
+            statblock_saves = properties.get("saving_throws") or {}
+            modifier = int(statblock_saves.get("wisdom", 0))
+            d20 = generator.roll_d20()
+            success = d20 + modifier >= dc
+            events.append(
+                SaveEvent(
+                    actor=str(target_creature["name"]),
+                    ability="wisdom",
+                    dc=dc,
+                    d20=d20,
+                    modifier=modifier,
+                    success=success,
+                    save_total=d20 + modifier,
+                    action="Turn Undead",
+                )
+            )
+            if success:
+                continue
+            immunities = {
+                str(item).casefold()
+                for item in properties.get("condition_immunities") or []
+            }
+            creature_conditions = target_creature.get("conditions") or {}
+            for condition_key in ("Frightened", "Incapacitated"):
+                if condition_key.casefold() in immunities:
+                    continue
+                creature_conditions, _ = upsert_condition(
+                    creature_conditions,
+                    condition_key=condition_key,
+                    source="изгнание нежити",
+                    duration={"kind": "until_damage", "rounds": 10},
+                )
+                events.append(
+                    ConditionEvent(
+                        target=str(target_creature["name"]),
+                        condition=condition_key,
+                        source="изгнание нежити",
+                    )
+                )
+            state["creatures"] = {
+                **state["creatures"],
+                target_creature_id: {
+                    **target_creature,
+                    "conditions": creature_conditions,
+                },
+            }
+        if not undead_seen:
+            notes.append("нежити в сцене нет")
+        return
+    if key == "magical_cunning":
+        entry = _spend_class_resource(character, "magical_cunning")
+        if entry is None:
+            return
+        data = _character_data(character)
+        slots = data.get("spell_slots") or {}
+        total = slots.get("total")
+        remaining = slots.get("remaining")
+        if (
+            slots.get("progression") == "warlock"
+            and isinstance(total, int)
+            and not isinstance(total, bool)
+            and isinstance(remaining, int)
+            and not isinstance(remaining, bool)
+        ):
+            restored = min((total + 1) // 2, total - remaining)
+            if restored > 0:
+                character.data = {
+                    **data,
+                    "spell_slots": {**slots, "remaining": remaining + restored},
+                }
+                notes.append(
+                    f"магическая хитрость: восстановлено pact-ячеек — {restored}"
+                )
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="magical_cunning",
+                spent=1,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(
+            AbilityEvent(actor=character.name, ability="magical_cunning")
+        )
+        return
+
+
+def _execute_sorcery_conversion(
+    character: Any,
+    *,
+    prepared: _PreparedAbility,
+    events: list[Any],
+) -> None:
+    """Конвертация чародейства: очки → ячейка и ячейка → очки.
+
+    Созданные ячейки могут превышать total (нормализуются долгим
+    отдыхом); очки при обмене ячейки не превышают total."""
+    data = _character_data(character)
+    level = int(prepared.amount or 0)
+    slots = data.get("spell_slots") or {}
+    slot_map = dict(slots.get("slots") or {})
+    key_level = str(level)
+    if prepared.mode == "slot_from_points":
+        cost = SORCERY_SLOT_COST.get(level)
+        if cost is None:
+            return
+        entry = _spend_class_resource(character, "sorcery_points", amount=cost)
+        if entry is None:
+            return
+        data = _character_data(character)
+        slots = data.get("spell_slots") or {}
+        slot_map = dict(slots.get("slots") or {})
+        existing = slot_map.get(key_level)
+        if (
+            isinstance(existing, dict)
+            and isinstance(existing.get("total"), int)
+            and isinstance(existing.get("remaining"), int)
+        ):
+            slot_map[key_level] = {
+                **existing,
+                "remaining": int(existing["remaining"]) + 1,
+            }
+        else:
+            slot_map[key_level] = {"total": 0, "remaining": 1}
+        character.data = {
+            **data,
+            "spell_slots": {**slots, "slots": slot_map},
+        }
+        events.append(
+            ResourceEvent(
+                actor=character.name,
+                resource="sorcery_points",
+                spent=cost,
+                remaining=entry["remaining"],
+                total=entry["total"],
+            )
+        )
+        events.append(
+            AbilityEvent(
+                actor=character.name,
+                ability="sorcery_conversion",
+                detail=f"создана ячейка {level}-го уровня",
+            )
+        )
+        return
+    existing = slot_map.get(key_level)
+    if not isinstance(existing, dict) or int(existing.get("remaining") or 0) < 1:
+        return
+    resource = _resource_entry(data, "sorcery_points")
+    if resource is None:
+        return
+    gained = min(level, resource["total"] - resource["remaining"])
+    if gained <= 0:
+        return
+    slot_map[key_level] = {
+        **existing,
+        "remaining": int(existing["remaining"]) - 1,
+    }
+    remaining = resource["remaining"] + gained
+    character.data = {
+        **data,
+        "class_resources": {
+            **(data.get("class_resources") or {}),
+            "sorcery_points": {**resource, "remaining": remaining},
+        },
+        "spell_slots": {**slots, "slots": slot_map},
+    }
+    events.append(
+        ResourceEvent(
+            actor=character.name,
+            resource="sorcery_points",
+            restored=gained,
+            remaining=remaining,
+            total=resource["total"],
+        )
+    )
+    events.append(
+        AbilityEvent(
+            actor=character.name,
+            ability="sorcery_conversion",
+            detail=f"ячейка {level}-го уровня обменяна на очки",
+        )
+    )
 
 
 def _resolve_effective_slot(
@@ -1126,9 +2999,11 @@ def _prepare_cast(
             parse_dice_expression(dice_expr)
         except CharacterRulesError:
             return None, f"не удалось разобрать урон заклинания: {dice_expr}"
-        creature_id, creature, statblock = match_creature(
+        creature_id, creature, statblock, ambiguous = match_creature(
             normalized, creatures=state["creatures"], monsters=monsters
         )
+        if ambiguous is not None:
+            return None, ambiguous
         if creature is None and statblock is None:
             return None, "цель заклинания не распознана"
         target = _TargetRef(
@@ -1137,9 +3012,11 @@ def _prepare_cast(
             statblock=statblock,
         )
     else:
-        named_creature_id, named_creature, _ = match_creature(
+        named_creature_id, named_creature, _, named_ambiguous = match_creature(
             normalized, creatures=state["creatures"], monsters=monsters
         )
+        if named_ambiguous is not None:
+            return None, named_ambiguous
         if named_creature is not None or named_creature_id:
             return None, "лечение другого существа пока арбитрское"
     return (
@@ -1158,6 +3035,21 @@ def _prepare_cast(
     )
 
 
+def _rage_damage_bonus(character: Any, *, attack: dict[str, Any]) -> int:
+    """Бонус урона ярости к ближним оружейным STR-атакам (без ranged)."""
+    rage = _character_data(character).get("rage")
+    if not isinstance(rage, dict):
+        return 0
+    if attack.get("kind") != "weapon" or attack.get("ranged"):
+        return 0
+    if attack.get("ability") != "strength":
+        return 0
+    bonus = rage.get("damage_bonus")
+    if isinstance(bonus, int) and not isinstance(bonus, bool) and bonus > 0:
+        return bonus
+    return 0
+
+
 def _execute_attack(
     character: Any,
     *,
@@ -1167,14 +3059,33 @@ def _execute_attack(
     state: dict[str, Any],
     generator: RollGenerator,
     events: list[Any],
+    character_flags: dict[str, Any] | None = None,
+    effects: dict[str, dict[str, Any]] | None = None,
+    stunning_strike: bool = False,
+    round_now: int | None = None,
+    target_statblock: MonsterStatblock | None = None,
 ) -> None:
-    d20 = generator.roll_d20()
+    attack_kind = "ranged" if attack.get("ranged") else "melee"
+    creature_flags = aggregate_flags(
+        creature.get("conditions") or {}, effects or {}
+    )
+    mode = _combined_attack_mode(
+        character_flags,
+        creature_flags,
+        attack_kind=attack_kind,
+    )
+    exhaustion_penalty = int((character_flags or {}).get("d20_penalty", 0))
+    effective_bonus = int(attack["attack_bonus"]) - exhaustion_penalty
+    d20, dice = _roll_attack_d20(generator, mode)
     outcome = attack_outcome(
-        int(attack["attack_bonus"]),
+        effective_bonus,
         d20,
         int(creature["ac"]),
         critical_on_nat20=True,
     )
+    if outcome["hit"] and crit_on_hit(creature_flags, attack_kind=attack_kind):
+        outcome["critical"] = True
+    _mark_rage_flag(character, "attacked")
     damage_rolls: tuple[DamageRoll, ...] = ()
     damage_event = None
     if outcome["hit"]:
@@ -1188,11 +3099,25 @@ def _execute_attack(
             critical=roll.critical,
         )
         damage_rolls = (roll,)
+        rage_bonus = _rage_damage_bonus(character, attack=attack)
+        if rage_bonus > 0:
+            damage_rolls = damage_rolls + (
+                DamageRoll(
+                    dice=f"+{rage_bonus}",
+                    amount=rage_bonus,
+                    damage_type=None,
+                    critical=False,
+                ),
+            )
         creature, damage_event = apply_damage(
             creature,
-            roll.amount,
-            damage_type=roll.damage_type,
+            sum(item.amount for item in damage_rolls),
+            damage_type=damage_type,
         )
+        if sum(item.amount for item in damage_rolls) > 0:
+            creature = _remove_creature_until_damage(
+                creature, events=events
+            )
         state["creatures"] = {**state["creatures"], creature_id: creature}
     events.append(
         AttackEvent(
@@ -1200,17 +3125,112 @@ def _execute_attack(
             target=str(creature["name"]),
             attack_bonus=int(attack["attack_bonus"]),
             d20=d20,
-            dice=(d20,),
-            mode="normal",
+            dice=dice,
+            mode=mode,
             target_ac=int(creature["ac"]),
             hit=bool(outcome["hit"]),
             critical=bool(outcome["critical"]),
             attack_total=int(outcome["attack_total"]),
             damage=damage_rolls,
+            exhaustion_penalty=exhaustion_penalty or None,
         )
     )
     if damage_event is not None:
         events.append(damage_event)
+    if (
+        stunning_strike
+        and outcome["hit"]
+        and attack.get("kind") == "weapon"
+        and not attack.get("ranged")
+        and int(creature.get("hp") or 0) > 0
+    ):
+        _execute_stunning_strike(
+            character,
+            creature=creature,
+            creature_id=creature_id,
+            state=state,
+            generator=generator,
+            events=events,
+            round_now=round_now,
+            target_statblock=target_statblock,
+        )
+
+
+def _execute_stunning_strike(
+    character: Any,
+    *,
+    creature: dict[str, Any],
+    creature_id: str,
+    state: dict[str, Any],
+    generator: RollGenerator,
+    events: list[Any],
+    round_now: int | None,
+    target_statblock: MonsterStatblock | None,
+) -> None:
+    """Оглушающий удар монаха: трата 1 очка фокуса, спасбросок CON
+    существа против DC = 8 + PB + мод WIS; провал — Stunned до конца
+    следующего хода монаха."""
+    focus = _spend_class_resource(character, "focus_points")
+    if focus is None:
+        return
+    events.append(
+        ResourceEvent(
+            actor=character.name,
+            resource="focus_points",
+            spent=1,
+            remaining=focus["remaining"],
+            total=focus["total"],
+        )
+    )
+    events.append(
+        AbilityEvent(
+            actor=character.name,
+            ability="stunning_strike",
+            target=str(creature["name"]),
+            detail="спасбросок телосложения",
+        )
+    )
+    dc = 8 + _proficiency(character) + _ability_modifier(character, "wisdom")
+    statblock_saves: dict[str, Any] = {}
+    if target_statblock is not None and isinstance(
+        target_statblock.properties, dict
+    ):
+        statblock_saves = target_statblock.properties.get("saving_throws") or {}
+    modifier = int(statblock_saves.get("constitution", 0))
+    d20 = generator.roll_d20()
+    success = d20 + modifier >= dc
+    events.append(
+        SaveEvent(
+            actor=str(creature["name"]),
+            ability="constitution",
+            dc=dc,
+            d20=d20,
+            modifier=modifier,
+            success=success,
+            save_total=d20 + modifier,
+            action="Stunning Strike",
+        )
+    )
+    if success:
+        return
+    creature_conditions, _ = upsert_condition(
+        creature.get("conditions") or {},
+        condition_key="Stunned",
+        source="оглушающий удар",
+        duration={
+            "kind": "end_of_next_turn",
+            "applied_round": int(round_now or 1),
+        },
+    )
+    creature = {**creature, "conditions": creature_conditions}
+    state["creatures"] = {**state["creatures"], creature_id: creature}
+    events.append(
+        ConditionEvent(
+            target=str(creature["name"]),
+            condition="Stunned",
+            source="оглушающий удар",
+        )
+    )
 
 
 def _execute_cast(
@@ -1223,6 +3243,9 @@ def _execute_cast(
     monsters_by_key: dict[str, MonsterStatblock],
     generator: RollGenerator,
     events: list[Any],
+    character_flags: dict[str, Any] | None = None,
+    effects: dict[str, dict[str, Any]] | None = None,
+    notes: list[str] | None = None,
 ) -> None:
     catalog = prepared.catalog
     properties = prepared.properties
@@ -1242,12 +3265,27 @@ def _execute_cast(
             character_level=character_level,
             slot_level=prepared.slot_level,
             events=events,
+            character_flags=character_flags,
+            effects=effects,
+            attack_kind=(
+                "melee"
+                if properties.get("attack_type") == "melee"
+                else "ranged"
+            ),
         )
     elif prepared.effect == "save":
         statblock_saves: dict[str, Any] = {}
+        condition_immunities: list[str] = []
         statblock = monsters_by_key.get(str((creature or {}).get("key") or ""))
         if statblock is not None and isinstance(statblock.properties, dict):
             statblock_saves = statblock.properties.get("saving_throws") or {}
+            immunities = statblock.properties.get("condition_immunities")
+            if isinstance(immunities, list):
+                condition_immunities = [
+                    str(item).strip()
+                    for item in immunities
+                    if isinstance(item, str) and item.strip()
+                ]
         _execute_cast_save(
             character,
             creature_id=creature_id,
@@ -1260,10 +3298,13 @@ def _execute_cast(
             damage_structured=prepared.damage_structured or {},
             saving_throw=prepared.saving_throw or "",
             statblock_saves=statblock_saves,
+            condition_immunities=condition_immunities,
             catalog_name=str(catalog.name),
             character_level=character_level,
             slot_level=prepared.slot_level,
             events=events,
+            effects=effects,
+            notes=notes,
         )
     else:
         _execute_cast_heal(
@@ -1310,17 +3351,32 @@ def _execute_cast_attack(
     character_level: int,
     slot_level: int | None,
     events: list[Any],
+    character_flags: dict[str, Any] | None = None,
+    effects: dict[str, dict[str, Any]] | None = None,
+    attack_kind: str = "ranged",
 ) -> None:
     if creature is None or creature_id is None:
         return
     attack_bonus = proficiency + spell_mod
-    d20 = generator.roll_d20()
+    creature_flags = aggregate_flags(
+        creature.get("conditions") or {}, effects or {}
+    )
+    mode = _combined_attack_mode(
+        character_flags,
+        creature_flags,
+        attack_kind=attack_kind,
+    )
+    exhaustion_penalty = int((character_flags or {}).get("d20_penalty", 0))
+    effective_bonus = attack_bonus - exhaustion_penalty
+    d20, dice = _roll_attack_d20(generator, mode)
     outcome = attack_outcome(
-        attack_bonus,
+        effective_bonus,
         d20,
         int(creature["ac"]),
         critical_on_nat20=True,
     )
+    if outcome["hit"] and crit_on_hit(creature_flags, attack_kind=attack_kind):
+        outcome["critical"] = True
     damage_rolls: tuple[DamageRoll, ...] = ()
     damage_events: list[Any] = []
     if outcome["hit"]:
@@ -1367,6 +3423,10 @@ def _execute_cast_attack(
                 damage_type=roll.damage_type,
             )
             damage_events.append(damage_event)
+        if any(roll.amount > 0 for roll in damage_rolls):
+            creature = _remove_creature_until_damage(
+                creature, events=events
+            )
         state["creatures"] = {**state["creatures"], creature_id: creature}
     events.append(
         AttackEvent(
@@ -1374,14 +3434,15 @@ def _execute_cast_attack(
             target=str(creature["name"]),
             attack_bonus=attack_bonus,
             d20=d20,
-            dice=(d20,),
-            mode="normal",
+            dice=dice,
+            mode=mode,
             target_ac=int(creature["ac"]),
             hit=bool(outcome["hit"]),
             critical=bool(outcome["critical"]),
             attack_total=int(outcome["attack_total"]),
             damage=damage_rolls,
             slot_level=slot_level,
+            exhaustion_penalty=exhaustion_penalty or None,
         )
     )
     events.extend(damage_events)
@@ -1400,18 +3461,38 @@ def _execute_cast_save(
     damage_structured: dict[str, Any],
     saving_throw: str,
     statblock_saves: dict[str, Any],
+    condition_immunities: list[str] | None = None,
     catalog_name: str,
     character_level: int,
     slot_level: int | None,
     events: list[Any],
+    effects: dict[str, dict[str, Any]] | None = None,
+    notes: list[str] | None = None,
 ) -> None:
     del character
     if creature is None or creature_id is None:
         return
     dc = 8 + proficiency + spell_mod
-    d20 = generator.roll_d20()
+    save_ability = saving_throw.casefold()
+    creature_flags = aggregate_flags(
+        creature.get("conditions") or {}, effects or {}
+    )
+    auto_fail = save_auto_fail(creature_flags, save_ability)
+    save_mode = condition_roll_mode(
+        creature_flags, kind="save", ability=save_ability
+    )
+    if save_mode in ("advantage", "disadvantage"):
+        first = generator.roll_d20()
+        second = generator.roll_d20()
+        d20 = (
+            max(first, second)
+            if save_mode == "advantage"
+            else min(first, second)
+        )
+    else:
+        d20 = generator.roll_d20()
     modifier = int(statblock_saves.get(saving_throw, 0))
-    success = d20 + modifier >= dc
+    success = (not auto_fail) and d20 + modifier >= dc
     save_effect = properties.get("save_effect")
     damage_rolls: tuple[DamageRoll, ...] = ()
     dice_expr = scaled_cantrip_dice(
@@ -1465,13 +3546,32 @@ def _execute_cast_save(
                 damage_type=roll.damage_type,
             )
             events.append(damage_event)
+        if any(roll.amount > 0 for roll in damage_rolls):
+            creature = _remove_creature_until_damage(
+                creature, events=events
+            )
         state["creatures"] = {**state["creatures"], creature_id: creature}
     if not success:
+        immunities = {
+            item.casefold() for item in condition_immunities or []
+        }
         for condition_key in properties.get("conditions_on_fail") or []:
+            try:
+                canonical = validate_condition_key(condition_key)
+            except ValueError:
+                continue
+            if canonical.casefold() in immunities:
+                if notes is not None:
+                    notes.append(
+                        f"{creature['name']} невосприимчив"
+                        f" к состоянию {canonical}"
+                    )
+                continue
             creature_conditions, _ = upsert_condition(
                 creature.get("conditions") or {},
                 condition_key=condition_key,
                 source=catalog_name,
+                duration={"kind": "combat"},
             )
             creature = {**creature, "conditions": creature_conditions}
             state["creatures"] = {
@@ -1481,7 +3581,7 @@ def _execute_cast_save(
             events.append(
                 ConditionEvent(
                     target=str(creature["name"]),
-                    condition=condition_key,
+                    condition=canonical,
                     source=catalog_name,
                 )
             )
@@ -1581,9 +3681,16 @@ async def _resolve_death_save_turn(
     monsters_by_key: dict[str, MonsterStatblock] = {}
     pre_entries: list[dict[str, Any]] = []
     post_entries: list[dict[str, Any]] = []
+    effects: dict[str, dict[str, Any]] = {}
+    character_flags: dict[str, Any] = {}
     if combat is not None:
         round_now = int(combat["round"])
         monsters_by_key = _monsters_by_key(await load_monsters(db))
+        effects = await condition_effects(db)
+        character_flags = _merge_dodge_flags(
+            await character_condition_flags(db, character),
+            _character_data(character),
+        )
         pre_entries, post_entries = _split_combat_order(combat)
         if pre_entries:
             died_in_monster_turns = await _run_monster_turns(
@@ -1596,6 +3703,8 @@ async def _resolve_death_save_turn(
                 generator=generator,
                 events=events,
                 notes=notes,
+                character_flags=character_flags,
+                effects=effects,
             )
             character_died = died_in_monster_turns
     if not character_died:
@@ -1639,6 +3748,8 @@ async def _resolve_death_save_turn(
                 generator=generator,
                 events=events,
                 notes=notes,
+                character_flags=character_flags,
+                effects=effects,
             )
     combat_over = False
     if combat is not None:
@@ -1646,8 +3757,20 @@ async def _resolve_death_save_turn(
             combat_over = True
             state["creatures"] = {}
             state["combat"] = None
+            await _clear_combat_conditions(db, character, events=events)
+            _clear_transient_combat_state(character, events=events)
         else:
             state["combat"] = {**combat, "round": int(combat["round"]) + 1}
+            await _tick_condition_durations(
+                db,
+                character,
+                state=state,
+                monsters_by_key=monsters_by_key,
+                effects=effects,
+                generator=generator,
+                events=events,
+                round_now=int(round_now or combat["round"]),
+            )
     payload = CombatEvent(
         events=tuple(events),
         note="; ".join(notes) if notes else None,
@@ -1673,6 +3796,7 @@ async def _resolve_rest(
     *,
     generator: RollGenerator,
 ) -> CombatTurnResult:
+    await _ensure_class_resources(db, character)
     data = character.data if isinstance(character.data, dict) else {}
     hit_dice = data.get("hit_dice") or {}
     die = hit_dice.get("die")
@@ -1720,10 +3844,25 @@ async def _resolve_rest(
                     "remaining": total,
                 }
                 slots_restored = {"pact": total - slots_remaining}
+        restored = await _restored_resources(
+            db, character, updated_data, rest_kind="short"
+        )
+        resources_restored: dict[str, int] | None = None
+        if restored:
+            updated_data["class_resources"] = _apply_resource_restore(
+                updated_data.get("class_resources"), restored
+            )
+            resources_restored = restored
+        if updated_data.get("rage") is not None:
+            updated_data["rage"] = None
+        if updated_data.get("dodge") is not None:
+            updated_data["dodge"] = None
         character.data = updated_data
         event = result["event"]
         if slots_restored is not None:
             event = replace(event, slots_restored=slots_restored)
+        if resources_restored is not None:
+            event = replace(event, resources_restored=resources_restored)
         return CombatTurnResult(
             combat=CombatEvent(events=(event,)).to_payload(),
             deferred_reason=None,
@@ -1797,6 +3936,17 @@ async def _resolve_rest(
             "stable": False,
             "dead": False,
         }
+        long_restored = await _restored_resources(
+            db, character, updated_data, rest_kind="long"
+        )
+        long_resources_restored: dict[str, int] | None = None
+        if long_restored:
+            updated_data["class_resources"] = _apply_resource_restore(
+                updated_data.get("class_resources"), long_restored
+            )
+            long_resources_restored = long_restored
+        updated_data["rage"] = None
+        updated_data["dodge"] = None
         rest_events: list[Any] = []
         concentration = updated_data.get("concentration")
         if isinstance(concentration, dict) and concentration.get("name"):
@@ -1808,6 +3958,27 @@ async def _resolve_rest(
             )
             updated_data["concentration"] = None
         character.data = updated_data
+        rest_condition_rows = list(
+            await db.scalars(
+                select(CharacterCondition).where(
+                    CharacterCondition.character_id == character.id
+                )
+            )
+        )
+        for condition_row in rest_condition_rows:
+            if condition_row.condition_key.casefold() == "exhaustion":
+                continue
+            if condition_row.duration is None:
+                continue
+            rest_events.append(
+                ConditionEvent(
+                    target=character.name,
+                    condition=condition_row.condition_key,
+                    source=str(condition_row.source),
+                    reason="removed",
+                )
+            )
+            await db.delete(condition_row)
         exhaustion_row = await _find_exhaustion_row(db, character)
         if exhaustion_row is not None:
             current_level = exhaustion_row.level
@@ -1842,6 +4013,7 @@ async def _resolve_rest(
             hit_dice_restored=hit_dice_restored or None,
             slots_restored=slots_restored,
             death_saves_reset=True if death_saves_reset else None,
+            resources_restored=long_resources_restored,
         )
         return CombatTurnResult(
             combat=CombatEvent(events=(event, *rest_events)).to_payload(),
@@ -1849,6 +4021,52 @@ async def _resolve_rest(
             intent_kind="rest",
         )
     return _deferred("не уточнено, какой отдых", "rest")
+
+
+async def _restored_resources(
+    db: AsyncSession,
+    character: Any,
+    updated_data: dict[str, Any],
+    *,
+    rest_kind: str,
+) -> dict[str, int]:
+    class_resources = updated_data.get("class_resources")
+    if not isinstance(class_resources, dict) or not class_resources:
+        return {}
+    if rest_kind == "short":
+        rules = await get_rules_index(db, categories=("resource_table",))
+        return restored_on_short_rest(
+            rules,
+            character_class=str(getattr(character, "character_class", "") or ""),
+            level=int(getattr(character, "level", 1) or 1),
+            class_resources=class_resources,
+        )
+    return restored_on_long_rest(class_resources)
+
+
+def _apply_resource_restore(
+    class_resources: Any,
+    restored: dict[str, int],
+) -> dict[str, Any]:
+    updated = dict(class_resources or {})
+    for key, amount in restored.items():
+        entry = updated.get(key)
+        if not isinstance(entry, dict):
+            continue
+        total = entry.get("total")
+        value = entry.get("remaining")
+        if (
+            not isinstance(total, int)
+            or isinstance(total, bool)
+            or not isinstance(value, int)
+            or isinstance(value, bool)
+        ):
+            continue
+        updated[key] = {
+            **entry,
+            "remaining": min(value + amount, total),
+        }
+    return updated
 
 
 async def _find_exhaustion_row(

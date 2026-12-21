@@ -3,6 +3,12 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
+from app.rules.class_resources import (
+    compute_class_resources,
+    preserve_remaining,
+    validate_dodge,
+    validate_rage,
+)
 from app.rules.rules_catalog import (
     LANGUAGE_KEYS,
     RARE_LANGUAGE_KEYS,
@@ -1015,6 +1021,9 @@ def build_character_values(
     data.pop("passive_skills", None)
     data.pop("hit_dice", None)
     data.pop("spell_slots", None)
+    data.pop("class_resources", None)
+    data.pop("rage", None)
+    data.pop("dodge", None)
     data.pop("concentration", None)
     data.pop("death_saves", None)
 
@@ -1131,6 +1140,23 @@ def build_character_values(
                     "remaining": remaining,
                 }
             data["spell_slots"] = {"progression": progression, "slots": slots}
+
+    level_changed = (
+        existing is None
+        or int(getattr(existing, "level", 0) or 0) != level
+    )
+    data["class_resources"] = preserve_remaining(
+        compute_class_resources(
+            rules,
+            character_class=character_class,
+            level=level,
+            charisma_mod=modifiers["charisma"],
+        ),
+        previous_data.get("class_resources"),
+        class_changed=class_changed or level_changed,
+    )
+    data["rage"] = validate_rage(previous_data.get("rage"))
+    data["dodge"] = validate_dodge(previous_data.get("dodge"))
 
     previous_concentration = previous_data.get("concentration")
     data["concentration"] = (

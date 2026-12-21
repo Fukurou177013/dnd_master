@@ -217,3 +217,40 @@ def test_turn_rules_query_answers_direct_rules_question() -> None:
 )
 def test_turn_rules_query_skips_pure_narrative(text: str) -> None:
     assert turn_rules_query(text, None) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Впадаю в ярость!", "rage barbarian feature"),
+        ("Использую второе дыхание.", "second wind fighter feature"),
+        (
+            "Божественной искрой лечу себя.",
+            "channel divinity cleric feature, divine spark",
+        ),
+        ("Использую изгнание нежити.", "turn undead"),
+        ("Шквал ударов по гоблину.", "focus points monk feature"),
+        ("Шаг ветра.", "step of the wind"),
+        (
+            "Бью гоблина с оглушающим ударом.",
+            "stunning strike",
+        ),
+        (
+            "Использую бардовское вдохновение.",
+            "bardic inspiration bard feature",
+        ),
+        (
+            "Использую магическую хитрость.",
+            "magical cunning warlock feature",
+        ),
+        (
+            "Создаю ячейку 1 уровня из очков.",
+            "sorcery points sorcerer feature",
+        ),
+    ],
+)
+def test_turn_rules_query_ability_queries(text: str, expected: str) -> None:
+    query = turn_rules_query(text, None)
+    assert query is not None
+    assert query.isascii()
+    assert expected in query.casefold()

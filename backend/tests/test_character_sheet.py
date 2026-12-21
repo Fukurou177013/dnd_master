@@ -259,3 +259,135 @@ async def test_sheet_defaults_for_legacy_character(
     summary = listed.json()[0]
     assert summary["inspiration"] is False
     assert "inventory" not in summary
+
+
+def _class_payload(
+    character_class: str,
+    *,
+    level: int = 1,
+    charisma: int = 10,
+) -> dict:
+    payload = character_payload()
+    payload["character_class"] = character_class
+    payload["level"] = level
+    payload["charisma"] = charisma
+    payload["max_hp"] = 8 + level
+    return payload
+
+
+async def _create_with_payload(
+    client: AsyncClient,
+    email: str,
+    payload: dict,
+) -> dict:
+    await register_and_login(client, email)
+    response = await client.post("/api/v1/characters", json=payload)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def test_class_resources_computed_on_create(
+    client: AsyncClient,
+) -> None:
+    barbarian = await _create_with_payload(
+        client,
+        "resources-barb@example.com",
+        _class_payload("Barbarian", level=3),
+    )
+    assert barbarian["data"]["class_resources"] == {
+        "rages": {"total": 3, "remaining": 3, "damage_bonus": 2}
+    }
+    assert barbarian["data"]["rage"] is None
+    assert barbarian["data"]["dodge"] is None
+
+    bard = await _create_with_payload(
+        client,
+        "resources-bard@example.com",
+        _class_payload("Bard", level=1, charisma=16),
+    )
+    assert bard["data"]["class_resources"] == {
+        "bardic_inspiration": {"total": 3, "remaining": 3, "die": "d6"}
+    }
+
+    cleric = await _create_with_payload(
+        client,
+        "resources-cleric@example.com",
+        _class_payload("Cleric", level=1),
+    )
+    assert cleric["data"]["class_resources"] == {}
+
+    fighter = await _create_with_payload(
+        client,
+        "resources-fighter@example.com",
+        _class_payload("Fighter", level=1),
+    )
+    assert fighter["data"]["class_resources"] == {
+        "second_wind": {"total": 2, "remaining": 2}
+    }
+
+    monk = await _create_with_payload(
+        client,
+        "resources-monk@example.com",
+        _class_payload("Monk", level=2),
+    )
+    assert monk["data"]["class_resources"] == {
+        "focus_points": {"total": 2, "remaining": 2},
+        "martial_arts": {"die": "1d6"},
+    }
+
+    paladin = await _create_with_payload(
+        client,
+        "resources-paladin@example.com",
+        _class_payload("Paladin", level=3),
+    )
+    assert paladin["data"]["class_resources"] == {
+        "channel_divinity": {"total": 2, "remaining": 2},
+        "lay_on_hands": {"total": 15, "remaining": 15},
+    }
+
+    sorcerer = await _create_with_payload(
+        client,
+        "resources-sorcerer@example.com",
+        _class_payload("Sorcerer", level=2),
+    )
+    assert sorcerer["data"]["class_resources"] == {
+        "sorcery_points": {"total": 2, "remaining": 2}
+    }
+
+    warlock = await _create_with_payload(
+        client,
+        "resources-warlock@example.com",
+        _class_payload("Warlock", level=2),
+    )
+    assert warlock["data"]["class_resources"] == {
+        "magical_cunning": {"total": 1, "remaining": 1}
+    }
+
+    wizard = await _create_with_payload(
+        client,
+        "resources-wizard@example.com",
+        _class_payload("Wizard", level=1),
+    )
+    assert wizard["data"]["class_resources"] == {}
+    assert wizard["data"]["rage"] is None
+
+
+async def test_class_resources_survive_client_data_and_recompute(
+    client: AsyncClient,
+) -> None:
+    payload = _class_payload("Fighter", level=1)
+    payload["data"] = {
+        "skills": ["Athletics"],
+        "class_resources": {"second_wind": {"total": 99, "remaining": 99}},
+        "rage": {"rounds_left": 5, "damage_bonus": 2},
+        "dodge": {"round": 1},
+    }
+    created = await _create_with_payload(
+        client, "resources-client@example.com", payload
+    )
+    data = created["data"]
+    assert data["class_resources"] == {
+        "second_wind": {"total": 2, "remaining": 2}
+    }
+    assert data["rage"] is None
+    assert data["dodge"] is None

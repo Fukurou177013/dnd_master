@@ -209,6 +209,38 @@ export interface HitDiceState {
   remaining: number;
 }
 
+export interface ClassResourceEntry {
+  total: number;
+  remaining: number;
+  damage_bonus?: number;
+  die?: string;
+}
+
+export interface ClassResourcesState {
+  rages?: ClassResourceEntry;
+  bardic_inspiration?: ClassResourceEntry;
+  channel_divinity?: ClassResourceEntry;
+  second_wind?: ClassResourceEntry;
+  focus_points?: ClassResourceEntry;
+  lay_on_hands?: ClassResourceEntry;
+  sorcery_points?: ClassResourceEntry;
+  magical_cunning?: ClassResourceEntry;
+  martial_arts?: { die: string };
+  [key: string]: unknown;
+}
+
+export interface RageState {
+  rounds_left: number;
+  damage_bonus: number;
+  attacked?: boolean;
+  damaged?: boolean;
+}
+
+export interface DodgeState {
+  until: "start_of_next_turn";
+  round?: number;
+}
+
 export interface SpellSlotEntry {
   total: number;
   remaining: number;
@@ -257,6 +289,9 @@ export interface CharacterData {
   passive_effects?: PassiveEffects;
   hit_dice?: HitDiceState;
   spell_slots?: SpellSlotsState;
+  class_resources?: ClassResourcesState;
+  rage?: RageState | null;
+  dodge?: DodgeState | null;
   death_saves?: DeathSavesState;
   concentration?: ConcentrationState | null;
   [key: string]: unknown;
@@ -457,6 +492,8 @@ export interface Roll {
   dc: number;
   total: number;
   success: boolean;
+  auto_fail?: boolean;
+  exhaustion_penalty?: number;
   contest?: RollContest | null;
 }
 
@@ -497,7 +534,10 @@ export interface CombatEvent {
     | "concentration_save"
     | "concentration_break"
     | "short_rest"
-    | "long_rest";
+    | "long_rest"
+    | "resource"
+    | "ability"
+    | "rage";
   attacker?: string;
   actor?: string;
   target?: string;
@@ -511,6 +551,7 @@ export interface CombatEvent {
   critical?: boolean;
   attack_total?: number;
   damage?: CombatDamageRoll[];
+  exhaustion_penalty?: number;
   ability?: string;
   dc?: number;
   modifier?: number;
@@ -542,8 +583,17 @@ export interface CombatEvent {
   slots_restored?: Record<string, number>;
   hit_dice_restored?: number;
   death_saves_reset?: boolean;
+  resources_restored?: Record<string, number>;
   reason?: string;
   level?: number;
+  resource?: string;
+  spent?: number;
+  restored?: number;
+  remaining?: number;
+  detail?: string;
+  state?: string;
+  rounds_left?: number;
+  damage_bonus?: number;
 }
 
 export interface CombatPayload {
