@@ -42,6 +42,11 @@ export function AuthPage() {
 
   return (
     <main className="auth-shell">
+      <div className="fx-embers" aria-hidden="true">
+        {Array.from({ length: 12 }, (_, index) => (
+          <span key={index} />
+        ))}
+      </div>
       <section className="auth-card">
         <div className="brand">
           <span className="brand-mark">D20</span>

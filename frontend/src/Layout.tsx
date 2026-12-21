@@ -13,6 +13,11 @@ export function Layout() {
 
   return (
     <div className="app-shell">
+      <div className="fx-embers" aria-hidden="true">
+        {Array.from({ length: 12 }, (_, index) => (
+          <span key={index} />
+        ))}
+      </div>
       <header className="topbar">
         <NavLink to="/characters" className="brand compact">
           <span className="brand-mark">D20</span>
