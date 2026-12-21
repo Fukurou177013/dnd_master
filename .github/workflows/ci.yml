@@ -3,7 +3,6 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
 
 jobs:
   backend:
@@ -37,10 +36,13 @@ jobs:
         run: uv sync --locked
       - name: Lint
         working-directory: backend
-        run: uv run ruff check app
+        run: uv run ruff check app tests
       - name: Check migrations
         working-directory: backend
-        run: uv run alembic upgrade head
+        run: >-
+          uv run alembic upgrade head &&
+          uv run alembic downgrade base &&
+          uv run alembic upgrade head
       - name: Test
         working-directory: backend
         run: uv run pytest -q

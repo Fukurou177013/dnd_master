@@ -1,6 +1,7 @@
 .venv/
 .run/
 .env
+.kilo/skills/
 __pycache__/
 *.pyc
 .pytest_cache/

@@ -68,11 +68,6 @@ DIFFICULTY_BY_CATEGORY: dict[str, str] = {
     "social": "medium",
 }
 
-DIFFICULTY_BY_CHECK_KIND: dict[str, str] = {
-    "saving_throw": "medium",
-    "tool": "medium",
-}
-
 ACTION_CATEGORIES = ("physical", "investigative", "social", "combat", "magic")
 HIDE_DIFFICULTY = "medium"
 
@@ -109,6 +104,12 @@ def _valid_int(value: Any, minimum: int, maximum: int) -> bool:
         and not isinstance(value, bool)
         and minimum <= value <= maximum
     )
+
+
+def clamp_hidden_total(value: Any) -> int | None:
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    return max(5, min(value, 30))
 
 
 def _validate_override(value: Any) -> dict[str, Any] | None:
@@ -172,9 +173,9 @@ def normalize_scene_state(raw: Any) -> dict[str, Any]:
             if cleaned is not None:
                 normalized["dc_overrides"][key] = cleaned
     normalized["opposition"] = _validate_opposition(raw.get("opposition"))
-    hidden_total = raw.get("hidden_total")
-    if hidden_total is not None and _valid_int(hidden_total, -10, 60):
-        normalized["hidden_total"] = hidden_total
+    clamped_hidden_total = clamp_hidden_total(raw.get("hidden_total"))
+    if clamped_hidden_total is not None:
+        normalized["hidden_total"] = clamped_hidden_total
     return normalized
 
 
@@ -387,16 +388,13 @@ def decide_check(
         if contest == "perceive" and hidden_total is not None:
             dc = hidden_total
             difficulty = None
-            active = bool(opposition and opposition.get("active"))
-            dc_source = "contest:active" if active else "contest:passive"
+            dc_source = "contest:passive"
         elif check_key == "action:hide":
             difficulty = HIDE_DIFFICULTY
             dc = DIFFICULTY_CLASSES[difficulty]
             dc_source = "rule:hide"
         else:
             tier = DIFFICULTY_BY_CATEGORY.get(category)
-            if tier is None:
-                tier = DIFFICULTY_BY_CHECK_KIND.get(kind)
             if tier is None:
                 return None
             difficulty = tier
@@ -453,7 +451,7 @@ def decide_check(
         check_key=check_key,
         difficulty=difficulty,
         dc=dc,
-        dc_source=dc_source or "difficulty_table:medium",
+        dc_source=dc_source,
         mode=mode,
         mode_source=mode_source,
         opposition=opposition if contest else None,

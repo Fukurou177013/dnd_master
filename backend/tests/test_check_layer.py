@@ -312,6 +312,125 @@ def test_scene_state_normalization_drops_invalid_entries() -> None:
     }
 
 
+def test_hidden_total_is_clamped_to_dc_range() -> None:
+    assert normalize_scene_state({"hidden_total": 35})["hidden_total"] == 30
+    assert normalize_scene_state({"hidden_total": 2})["hidden_total"] == 5
+    assert (
+        normalize_scene_state({"hidden_total": "not-a-number"})["hidden_total"]
+        is None
+    )
+    hide_decision = decide_check(
+        detect_turn_intent("Я прячусь."),
+        default_scene_state(),
+        {},
+    )
+    assert hide_decision is not None
+    updated = apply_turn_scene_effects(
+        {"dc_overrides": {}, "opposition": None, "hidden_total": 14},
+        decision=hide_decision,
+        roll={"success": True, "total": 35},
+    )
+    assert updated["hidden_total"] == 30
+    perceive_decision = decide_check(
+        detect_turn_intent("Я прислушиваюсь к двери."),
+        {"dc_overrides": {}, "opposition": None, "hidden_total": 35},
+        {},
+    )
+    assert perceive_decision is not None
+    assert perceive_decision.dc == 30
+    assert perceive_decision.dc_source == "contest:passive"
+
+
+def test_perceive_with_scene_override_keeps_hidden_total() -> None:
+    scene = {
+        "dc_overrides": {"skill:Perception": {"dc": 10}},
+        "opposition": None,
+        "hidden_total": 22,
+    }
+    decision = decide_check(
+        detect_turn_intent("Я прислушиваюсь к двери."),
+        scene,
+        {},
+    )
+    assert decision is not None
+    assert decision.dc == 10
+    assert decision.dc_source == "scene"
+    assert decision.contest == "perceive"
+    updated = apply_turn_scene_effects(
+        scene,
+        decision=decision,
+        roll={"success": True, "total": 20},
+    )
+    assert updated["hidden_total"] == 22
+
+    direct = {"dc_overrides": {}, "opposition": None, "hidden_total": 22}
+    direct_decision = decide_check(
+        detect_turn_intent("Я прислушиваюсь к двери."),
+        direct,
+        {},
+    )
+    assert direct_decision is not None
+    assert direct_decision.dc_source == "contest:passive"
+    cleared = apply_turn_scene_effects(
+        direct,
+        decision=direct_decision,
+        roll={"success": True, "total": 22},
+    )
+    assert cleared["hidden_total"] is None
+
+
+def test_perceive_with_active_opposition_is_passive_contest() -> None:
+    scene = {
+        "dc_overrides": {},
+        "opposition": {
+            "name": "Страж",
+            "passive_perception": 12,
+            "perception_modifier": 2,
+            "active": True,
+        },
+        "hidden_total": 16,
+    }
+    decision = decide_check(
+        detect_turn_intent("Я прислушиваюсь к двери."),
+        scene,
+        {},
+    )
+    assert decision is not None
+    assert decision.dc_source == "contest:passive"
+    base_roll = resolve_check(
+        make_character(wisdom=10),
+        ability=decision.ability,
+        skill=decision.skill,
+        dc=decision.dc,
+        generator=FixedRollGenerator(d20=16),
+        kind=decision.kind,
+        difficulty=decision.difficulty,
+        dc_source=decision.dc_source,
+    )
+    generator = FixedRollGenerator()
+    resolved = resolve_contest(
+        decision=decision,
+        roll=base_roll,
+        generator=generator,
+        scene_state=scene,
+    )
+    assert generator.calls == 0
+    assert resolved["contest"]["resolution"] == "contest:passive"
+    assert resolved["contest"]["opponent_d20"] is None
+
+
+def test_decide_check_survives_fully_invalid_scene_state() -> None:
+    assert normalize_scene_state([1, 2, 3]) == default_scene_state()
+    decision = decide_check(
+        detect_turn_intent("Я прислушиваюсь к двери."),
+        "not-a-dict",
+        {},
+    )
+    assert decision is not None
+    assert decision.dc == 15
+    assert decision.dc_source == "difficulty_table:medium"
+
+
 @pytest.mark.parametrize(("skill", "ability"), sorted(SKILL_ABILITIES.items()))
 def test_resolve_check_covers_all_skills(skill: str, ability: str) -> None:
     character = make_character(data={"skill_proficiencies": list(SKILL_ABILITIES)})
@@ -375,6 +494,22 @@ def test_resolve_check_covers_all_saving_throws(ability: str) -> None:
     assert roll["kind"] == "saving_throw"
     assert roll["modifier"] == saving_throws[ability]
     assert roll["proficient"] is (ability in {"intelligence", "wisdom"})
+
+
+def test_saving_throw_without_stored_totals_is_unproficient() -> None:
+    character = make_character(dexterity=14, data={})
+    roll = resolve_check(
+        character,
+        ability="dexterity",
+        skill=None,
+        dc=10,
+        generator=FixedRollGenerator(d20=10),
+        kind="saving_throw",
+    )
+    assert roll["kind"] == "saving_throw"
+    assert roll["modifier"] == 2
+    assert roll["proficient"] is False
+    assert roll["total"] == 12
 
 
 def test_resolve_check_tool_proficiency() -> None:
@@ -746,6 +881,14 @@ def test_retrieval_queries_for_new_check_types() -> None:
                 "dc_source": "contest:passive",
             }
         ),
+        check_rules_query(
+            {
+                "kind": "skill",
+                "skill": "Stealth",
+                "ability": "dexterity",
+                "dc_source": "rule:hide",
+            }
+        ),
     ]
     assert all(query is not None for query in queries)
     assert all(query.isascii() for query in queries if query is not None)
@@ -754,6 +897,7 @@ def test_retrieval_queries_for_new_check_types() -> None:
     assert "Strength ability check" in queries[2]
     assert "Hide action" in queries[3]
     assert "passive Perception" in queries[4]
+    assert "Hide action" in queries[5]
 
 
 def test_mechanic_hint_covers_saves_tools_and_stealth() -> None:
@@ -1193,6 +1337,7 @@ async def test_deferred_combat_and_ambiguous_turns_do_not_roll(
     assert roll_generator.calls == 0
     system_prompt = fake_chat.answer_calls[-1][0].content
     assert "уточняющий вопрос" in system_prompt
+    assert "не уточнено" in system_prompt
 
     row = await get_scene_row(db_session, campaign_id)
     assert normalize_scene_state(row.state) == default_scene_state()

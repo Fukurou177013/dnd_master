@@ -142,12 +142,6 @@ def resolve_check(
             proficient = stored - ability_modifier(score) == proficiency_bonus(
                 character.level
             )
-        else:
-            passive_effects = data.get("passive_effects") or {}
-            class_saves = passive_effects.get("saving_throw_proficiencies") or []
-            proficient = ability_key in class_saves
-            if proficient:
-                modifier += proficiency_bonus(character.level)
     elif check_kind == "tool":
         if not tool or not tool.strip():
             raise CharacterRulesError("Для проверки инструмента не указан инструмент")
@@ -234,8 +228,7 @@ def resolve_contest(
         if hidden_total is None:
             return roll
         opposition = decision.opposition or state["opposition"]
-        active = bool(opposition and opposition.get("active"))
-        resolution = "contest:active" if active else "contest:passive"
+        resolution = "contest:passive"
         opponent = opposition["name"] if opposition else "Скрытая цель"
         if decision.dc_source in {"contest:active", "contest:passive"}:
             target = hidden_total

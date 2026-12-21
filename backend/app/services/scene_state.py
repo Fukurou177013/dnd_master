@@ -8,7 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import CampaignSceneState
-from app.rules.checks import CheckDecision, normalize_scene_state
+from app.rules.checks import (
+    CheckDecision,
+    clamp_hidden_total,
+    normalize_scene_state,
+)
 
 DEFAULT_SCENE_STATE: dict[str, Any] = {
     "dc_overrides": {},
@@ -56,8 +60,12 @@ def apply_turn_scene_effects(
         return normalized
     if decision.contest == "hide":
         normalized["hidden_total"] = (
-            roll["total"] if roll.get("success") else None
+            clamp_hidden_total(roll["total"]) if roll.get("success") else None
         )
-    elif decision.contest == "perceive" and roll.get("success"):
+    elif (
+        decision.contest == "perceive"
+        and decision.dc_source in {"contest:passive", "contest:active"}
+        and roll.get("success")
+    ):
         normalized["hidden_total"] = None
     return normalized

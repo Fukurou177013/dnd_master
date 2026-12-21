@@ -45,6 +45,7 @@ def check_rules_query(roll: dict[str, Any] | None) -> str | None:
     if (
         roll.get("contest") is not None
         or dc_source.startswith("contest:")
+        or dc_source == "rule:hide"
     ) and skill in {"Stealth", "Perception"}:
         if skill == "Stealth":
             return (

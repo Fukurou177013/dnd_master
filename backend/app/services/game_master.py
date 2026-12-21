@@ -291,16 +291,16 @@ def _format_intent(
     kind: str | None,
     ambiguous_reason: str | None = None,
 ) -> str:
-    del ambiguous_reason
     if kind == "check":
         return (
             "Сервер уже выполнил проверку по намерению игрока: "
             "используй результат ниже и не меняй механику."
         )
     if kind == "ambiguous":
+        reason = f" ({ambiguous_reason})" if ambiguous_reason else ""
         return (
-            "Намерение игрока неоднозначно: задай короткий уточняющий вопрос "
-            "и не выполняй проверку."
+            f"Намерение игрока неоднозначно{reason}: задай короткий "
+            "уточняющий вопрос и не выполняй проверку."
         )
     if kind == "mechanic_deferred":
         return (

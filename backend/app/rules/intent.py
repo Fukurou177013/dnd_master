@@ -70,10 +70,10 @@ class TurnIntent:
 
 _ABILITY_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("strength", re.compile(r"\bсил(?:а|ы|е|у|ой|ою)?\b")),
-    ("dexterity", re.compile(r"\bловкост\w*")),
-    ("constitution", re.compile(r"\bтелосложени\w*")),
+    ("dexterity", re.compile(r"\b(?:ловкост|рефлекс)\w*")),
+    ("constitution", re.compile(r"\b(?:телосложени|стойкост)\w*")),
     ("intelligence", re.compile(r"\bинтеллект\w*")),
-    ("wisdom", re.compile(r"\bмудрост\w*")),
+    ("wisdom", re.compile(r"\b(?:мудрост\w*|вол(?:и|я|е|ю|ей|ью))\b")),
     ("charisma", re.compile(r"\bхаризм\w*")),
 )
 
@@ -190,7 +190,7 @@ _SKILL_ACTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "Stealth": re.compile(
         r"\b(?:скрытн\w*|стелс\w*|"
         r"пряч\w*(?:ся|сь)|спрят\w*(?:ся|сь)|скрыва\w*(?:ся|сь)|"
-        r"крад\w*ся|подкрад\w*ся|незаметн\w*|"
+        r"крад\w*(?:ся|сь)|подкрад\w*(?:ся|сь)|незаметн\w*|"
         r"пробрат\w*ся\s+(?:тихо|незаметно)|"
         r"тихо\s+(?:подойт|пробрат|двигат)\w*)"
     ),
@@ -284,6 +284,12 @@ _SOCIAL_INFINITIVE_FORMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _EXPLICIT_SAVE = re.compile(r"\bспасброс\w*")
+
+_NEGATED_CHECK = re.compile(
+    r"\bне\s+(?:\w+\s+)?"
+    r"(?:броса\w*|кида\w*|дела\w*|проход\w*|провож\w*|хочу\s+брос\w*)"
+    r"\s+(?:спасброс\w*|проверк\w*|бросок\w*)"
+)
 
 _EXPLICIT_CHECK_CONTEXT = re.compile(
     r"(?:"
@@ -548,6 +554,8 @@ def detect_turn_intent(
     normalized = _normalize(text)
     if not normalized:
         return TurnIntent(kind="passive")
+    if _NEGATED_CHECK.search(normalized):
+        return TurnIntent(kind="passive")
 
     save_intent = _detect_save(normalized)
     if save_intent is not None:
@@ -600,7 +608,3 @@ def detect_turn_intent(
     if _PASSIVE.search(normalized):
         return TurnIntent(kind="passive")
     return TurnIntent(kind="passive")
-
-
-def detect_search_intent(text: str) -> TurnIntent:
-    return detect_turn_intent(text)

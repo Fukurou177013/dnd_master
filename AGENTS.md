@@ -67,7 +67,7 @@
 Backend (из `backend`):
 
 ```powershell
-uv run ruff check app
+uv run ruff check app tests
 uv run pytest -q
 uv run alembic upgrade head
 uv run uvicorn app.main:app --reload --port 8000 --loop app.core.loop:selector_loop_factory
@@ -150,7 +150,7 @@ pay-as-you-go, другого облачного провайдера или л�
 - `docs/archive/**` — не поддерживать и не цитировать как актуальное.
 - Карта документов и правила — `docs/README.md`.
 
-## Текущее состояние (2026-12-14)
+## Текущее состояние (2026-12-21)
 
 MVP работает end-to-end: у кампании есть вступительная сцена, а проверки, спасброски,
 инструменты, пассивные значения, режимы d20 и временный контест считает серверный Python

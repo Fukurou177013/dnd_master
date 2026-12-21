@@ -1,6 +1,6 @@
 import pytest
 
-from app.rules.intent import detect_search_intent, detect_turn_intent
+from app.rules.intent import detect_turn_intent
 
 
 @pytest.mark.parametrize(
@@ -106,7 +106,7 @@ def test_social_action_uses_server_check(text: str, skill: str) -> None:
     ],
 )
 def test_narrative_and_meta_text_does_not_start_a_check(text: str) -> None:
-    assert detect_search_intent(text).kind != "check"
+    assert detect_turn_intent(text).kind != "check"
 
 
 @pytest.mark.parametrize(
@@ -115,6 +115,9 @@ def test_narrative_and_meta_text_does_not_start_a_check(text: str) -> None:
         ("Я бросаю спасбросок ловкости.", "dexterity"),
         ("Хочу бросить спасбросок мудрости.", "wisdom"),
         ("Спасбросок на телосложение.", "constitution"),
+        ("Спасбросок воли.", "wisdom"),
+        ("Спасбросок рефлексов.", "dexterity"),
+        ("Спасбросок стойкости.", "constitution"),
     ],
 )
 def test_explicit_saving_throw(text: str, ability: str) -> None:
@@ -170,6 +173,33 @@ def test_hide_action_is_contest_stealth_check() -> None:
     assert intent.ability == "dexterity"
     assert intent.check_key == "action:hide"
     assert intent.contest is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Подкрадываюсь к стене.", "Крадусь вдоль стены."],
+)
+def test_first_person_stealth_forms_are_checks(text: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "check"
+    assert intent.skill == "Stealth"
+    assert intent.ability == "dexterity"
+    assert intent.contest is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Я не бросаю спасбросок.",
+        "Я не буду бросать спасбросок.",
+        "Я не буду делать проверку скрытности.",
+    ],
+)
+def test_negated_checks_do_not_roll(text: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "passive"
+    assert intent.skill is None
+    assert intent.ability is None
 
 
 def test_conflicting_explicit_checks_are_ambiguous() -> None:
