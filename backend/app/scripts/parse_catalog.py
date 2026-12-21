@@ -111,6 +111,10 @@ UPCAST_RE = re.compile(
     r"increases? by (\d+d\d+) for each spell slot level above (\d+)",
     re.IGNORECASE,
 )
+DESCRIPTION_HEAL_RE = re.compile(
+    r"regains? (?:a number of )?Hit Points equal to (\d+d\d+)",
+    re.IGNORECASE,
+)
 MATERIAL_COMPONENT_RE = re.compile(r"(?:^|[,;]\s*|\()\s*M\b")
 
 
@@ -470,6 +474,22 @@ def _spell_damage_structured(description: str) -> dict[str, Any] | None:
     return structured
 
 
+def _spell_healing_structured(description: str) -> dict[str, Any] | None:
+    match = DESCRIPTION_HEAL_RE.search(description)
+    if match is None:
+        return None
+    structured: dict[str, Any] = {
+        "dice": re.sub(r"\s+", "", match.group(1)),
+    }
+    upcast_match = UPCAST_RE.search(description)
+    if upcast_match is not None:
+        structured["upcast_dice_per_slot"] = {
+            "dice": upcast_match.group(1),
+            "above_level": int(upcast_match.group(2)),
+        }
+    return structured
+
+
 def _spell_descriptions_section(markdown: str) -> str:
     start = markdown.find("## Spell Descriptions")
     if start == -1:
@@ -578,34 +598,38 @@ def parse_spell_descriptions(
         ritual = bool(casting_time and "ritual" in casting_time.casefold())
         material = bool(components and MATERIAL_COMPONENT_RE.search(components))
         requires_attack_roll, attack_type = _spell_attack(description)
+        spell_properties: dict[str, Any] = {
+            "classes": sorted(classes),
+            "casting_time": casting_time,
+            "range": metadata.get("Range"),
+            "components": components,
+            "duration": duration,
+            "description": description or None,
+            "concentration": concentration,
+            "ritual": ritual,
+            "material": material,
+            "requires_attack_roll": requires_attack_roll,
+            "attack_type": attack_type,
+            "damage": _spell_damage(description),
+            "damage_structured": _spell_damage_structured(description),
+            "saving_throw": _spell_saving_throw(description),
+            "save_effect": _spell_save_effect(description),
+            "conditions_on_fail": _spell_conditions(
+                description, CONDITION_FAIL_RE
+            ),
+            "conditions_on_save": _spell_conditions(
+                description, CONDITION_SAVE_RE
+            ),
+        }
+        healing_structured = _spell_healing_structured(description)
+        if healing_structured is not None:
+            spell_properties["healing_structured"] = healing_structured
         spells[name] = _row(
             "spell",
             name,
             level=level,
             school=school,
-            properties={
-                "classes": sorted(classes),
-                "casting_time": casting_time,
-                "range": metadata.get("Range"),
-                "components": components,
-                "duration": duration,
-                "description": description or None,
-                "concentration": concentration,
-                "ritual": ritual,
-                "material": material,
-                "requires_attack_roll": requires_attack_roll,
-                "attack_type": attack_type,
-                "damage": _spell_damage(description),
-                "damage_structured": _spell_damage_structured(description),
-                "saving_throw": _spell_saving_throw(description),
-                "save_effect": _spell_save_effect(description),
-                "conditions_on_fail": _spell_conditions(
-                    description, CONDITION_FAIL_RE
-                ),
-                "conditions_on_save": _spell_conditions(
-                    description, CONDITION_SAVE_RE
-                ),
-            },
+            properties=spell_properties,
             license=license,
         )
 

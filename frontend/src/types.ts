@@ -538,6 +538,12 @@ export interface CombatEvent {
   hit_dice_remaining?: number;
   hit_dice_total?: number;
   temp_hp_removed?: number;
+  slot_level?: number;
+  slots_restored?: Record<string, number>;
+  hit_dice_restored?: number;
+  death_saves_reset?: boolean;
+  reason?: string;
+  level?: number;
 }
 
 export interface CombatPayload {

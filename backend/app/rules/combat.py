@@ -71,6 +71,73 @@ def roll_damage(
     )
 
 
+def scaled_cantrip_dice(
+    structured: dict[str, Any],
+    *,
+    character_level: int,
+) -> str:
+    """Кости заговора с учётом масштабирования по уровню персонажа.
+
+    Порог ``cantrip_scaling[].level``, не превышающий уровень персонажа,
+    заменяет базовые кости; без данных масштабирования — базовые кости.
+    """
+    base = str(structured.get("dice") or "")
+    scaling = structured.get("cantrip_scaling")
+    if not isinstance(scaling, list):
+        return base
+    best_dice: str | None = None
+    best_level = 0
+    for entry in scaling:
+        if not isinstance(entry, dict):
+            continue
+        level = entry.get("level")
+        dice = entry.get("dice")
+        if (
+            isinstance(level, int)
+            and not isinstance(level, bool)
+            and 0 < level <= character_level
+            and level > best_level
+            and isinstance(dice, str)
+            and dice
+        ):
+            best_level = level
+            best_dice = dice
+    return best_dice if best_dice is not None else base
+
+
+def upcast_bonus_expression(
+    structured: dict[str, Any],
+    *,
+    effective_level: int,
+) -> str | None:
+    """Выражение дополнительных костей upcast или None.
+
+    ``upcast_dice_per_slot`` — кости на каждый уровень ячейки выше
+    ``above_level``; некорректные данные игнорируются (fail-closed).
+    """
+    if effective_level is None or effective_level <= 0:
+        return None
+    upcast = structured.get("upcast_dice_per_slot")
+    if not isinstance(upcast, dict):
+        return None
+    above_level = upcast.get("above_level")
+    dice = upcast.get("dice")
+    if (
+        not isinstance(above_level, int)
+        or isinstance(above_level, bool)
+        or not isinstance(dice, str)
+    ):
+        return None
+    steps = effective_level - above_level
+    if steps <= 0:
+        return None
+    try:
+        count, sides, _flat = parse_dice_expression(dice)
+    except CharacterRulesError:
+        return None
+    return f"{count * steps}d{sides}"
+
+
 def attack_outcome(
     attack_bonus: int,
     d20: int,

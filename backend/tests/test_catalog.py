@@ -101,6 +101,32 @@ _Level 2 Enchantment (Bard, Cleric, Druid, Sorcerer, Warlock, Wizard)_
 
 One Large or Medium creature must succeed on a Wisdom saving throw or have the Paralyzed condition for the duration.
 
+### Cure Wounds
+
+_Level 1 Abjuration (Bard, Cleric, Druid, Paladin, Ranger)_
+
+- **Casting Time:** Action
+- **Range:** Touch
+- **Components:** V, S
+- **Duration:** Instantaneous
+
+A creature you touch regains a number of Hit Points equal to 2d8 plus your spellcasting ability modifier.
+
+_**Using a Higher-Level Spell Slot.**_ The healing increases by 2d8 for each spell slot level above 1.
+
+### Healing Word
+
+_Level 1 Abjuration (Bard, Cleric, Druid)_
+
+- **Casting Time:** Bonus Action
+- **Range:** 60 feet
+- **Components:** V
+- **Duration:** Instantaneous
+
+A creature of your choice that you can see within range regains Hit Points equal to 2d4 plus your spellcasting ability modifier.
+
+_**Using a Higher-Level Spell Slot.**_ The healing increases by 2d4 for each spell slot level above 1.
+
 ### Arcane Sword
 
 _Level 7 Evocation (Bard, Wizard)_
@@ -347,6 +373,60 @@ def test_parse_spell_descriptions_extracts_mechanics() -> None:
     assert hold_person.properties["damage_structured"] is None
 
 
+def test_parse_spell_descriptions_extracts_healing_structured() -> None:
+    descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD)
+
+    cure_wounds = descriptions["Cure Wounds"]
+    assert cure_wounds.level == 1
+    assert cure_wounds.properties["healing_structured"] == {
+        "dice": "2d8",
+        "upcast_dice_per_slot": {"dice": "2d8", "above_level": 1},
+    }
+    assert cure_wounds.properties["damage_structured"] is None
+
+    healing_word = descriptions["Healing Word"]
+    assert healing_word.properties["healing_structured"] == {
+        "dice": "2d4",
+        "upcast_dice_per_slot": {"dice": "2d4", "above_level": 1},
+    }
+
+    burning_hands = descriptions["Burning Hands"]
+    assert burning_hands.properties.get("healing_structured") is None
+
+
+def test_committed_catalog_healing_structured_is_stable() -> None:
+    catalog_dir = Path(__file__).resolve().parents[1] / "data" / "catalog"
+    spells = read_catalog(catalog_dir / "spells.jsonl")
+    equipment = read_catalog(catalog_dir / "equipment.jsonl")
+    assert len(spells) == 339
+    assert len(equipment) == 133
+    by_name = {row.name: row for row in spells}
+    assert by_name["Cure Wounds"].properties["healing_structured"] == {
+        "dice": "2d8",
+        "upcast_dice_per_slot": {"dice": "2d8", "above_level": 1},
+    }
+    assert by_name["Healing Word"].properties["healing_structured"] == {
+        "dice": "2d4",
+        "upcast_dice_per_slot": {"dice": "2d4", "above_level": 1},
+    }
+    healing_spells = sorted(
+        row.name
+        for row in spells
+        if row.properties.get("healing_structured") is not None
+    )
+    assert healing_spells == [
+        "Conjure Celestial",
+        "Cure Wounds",
+        "Find Steed",
+        "Healing Word",
+        "Mass Cure Wounds",
+        "Mass Healing Word",
+    ]
+    assert all(
+        "healing_structured" not in row.properties for row in equipment
+    )
+
+
 def test_parse_spell_descriptions_handles_wrapping_and_blockquotes() -> None:
     descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD)
 
@@ -399,10 +479,10 @@ You touch one object again.
 
 
 def test_parse_spell_descriptions_validates_expected_count() -> None:
-    descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD, expected=7)
-    assert len(descriptions) == 7
+    descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD, expected=9)
+    assert len(descriptions) == 9
     with pytest.raises(ValueError):
-        parse_spell_descriptions(SPELL_DESCRIPTIONS_MD, expected=6)
+        parse_spell_descriptions(SPELL_DESCRIPTIONS_MD, expected=8)
 
 
 def test_parse_catalog_enriches_spell_rows() -> None:

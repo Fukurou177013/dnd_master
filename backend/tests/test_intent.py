@@ -246,3 +246,77 @@ def test_death_save_and_rest_classification() -> None:
     intent = detect_turn_intent("Я отдыхаю.")
     assert intent.kind == "ambiguous"
     assert intent.ambiguous_reason is not None
+
+
+@pytest.mark.parametrize(
+    ("text", "slot_level"),
+    [
+        ("Кастую исцеление ран ячейкой 3 уровня.", 3),
+        ("Кастую исцеление ран ячейкой 2-го.", 2),
+        ("Кастую огненный шар ячейкой пятого уровня.", 5),
+        ("Накладываю заклинание ячейкой девятого.", 9),
+        ("Кастую лечение слотом 4 уровня.", 4),
+        ("Кастую огненный шар.", None),
+        ("Бонусным действием я кастую Hex.", None),
+    ],
+)
+def test_cast_declares_slot_level(text: str, slot_level: int | None) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "cast"
+    assert intent.slot_level == slot_level
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Кастую сон ячейкой 2, а исцеление ячейкой 3 уровня.",
+        "Кастую огненный шар ячейкой 10 уровня.",
+        "Кастую огненный шар ячейкой 0 уровня.",
+    ],
+)
+def test_conflicting_slot_levels_are_ambiguous(text: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "ambiguous"
+    assert intent.ambiguous_reason is not None
+
+
+@pytest.mark.parametrize(
+    ("text", "count"),
+    [
+        ("Короткий отдых, трачу 2 кости хитов.", 2),
+        ("Короткий отдых, потрачу 3 кости хитов.", 3),
+        ("Делаю короткий отдых, 2 кости.", 2),
+        ("Короткий отдых, трачу одну кость хитов.", 1),
+        ("Делаю короткий отдых.", None),
+        ("Короткий отдых, потрачу две кости.", 2),
+        ("Короткий отдых, 5 костей.", 5),
+    ],
+)
+def test_short_rest_declares_hit_dice_count(
+    text: str,
+    count: int | None,
+) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "rest"
+    assert intent.rest_kind == "short"
+    assert intent.hit_dice_count == count
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Короткий отдых, трачу 0 костей хитов.",
+        "Короткий отдых, трачу 1 кость и 2 кости.",
+    ],
+)
+def test_conflicting_hit_dice_counts_are_ambiguous(text: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "ambiguous"
+    assert intent.ambiguous_reason is not None
+
+
+def test_long_rest_does_not_declare_hit_dice() -> None:
+    intent = detect_turn_intent("Долгий отдых, трачу 2 кости хитов.")
+    assert intent.kind == "rest"
+    assert intent.rest_kind == "long"
+    assert intent.hit_dice_count is None

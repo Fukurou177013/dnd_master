@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import uuid4
 
@@ -26,7 +26,9 @@ from app.rules.combat import (
     resolve_concentration_save,
     resolve_death_save,
     roll_damage,
+    scaled_cantrip_dice,
     sort_initiative_order,
+    upcast_bonus_expression,
 )
 from app.rules.combat_events import (
     AttackEvent,
@@ -73,8 +75,8 @@ SPELL_ALIASES_RU: dict[str, tuple[str, ...]] = {
 }
 
 HEAL_SPELLS: dict[str, dict[str, Any]] = {
-    "Cure Wounds": {"dice": "1d8"},
-    "Healing Word": {"dice": "1d4"},
+    "Cure Wounds": {"dice": "2d8"},
+    "Healing Word": {"dice": "2d4"},
 }
 
 MAX_DISPLAY_NAME_LENGTH = 100
@@ -105,12 +107,12 @@ class _PreparedAttack:
 @dataclass(frozen=True)
 class _PreparedCast:
     catalog: Any
-    level: int
     effect: str
     properties: dict[str, Any]
     damage_structured: dict[str, Any] | None
     saving_throw: str | None
     target: _TargetRef | None
+    slot_level: int | None = None
 
 
 _DAMAGE_SPLIT_RE = re.compile(r"^\s*(\d+d\d+(?:\s*[+-]\s*\d+)?)\s*(.*)$")
@@ -792,7 +794,7 @@ async def resolve_combat_turn(
     if intent.kind == "rest":
         if state["combat"] is not None:
             return _deferred("нельзя отдыхать в активном бою", "rest")
-        return _resolve_rest(character, intent, generator=generator)
+        return await _resolve_rest(db, character, intent, generator=generator)
 
     if intent.kind == "death_save":
         return await _resolve_death_save_turn(
@@ -834,6 +836,7 @@ async def resolve_combat_turn(
             state=state,
             monsters=monsters,
             character=character,
+            slot_level=intent.slot_level,
         )
         prepared_attack = None
     if prepared_attack is None and prepared_cast is None:
@@ -1031,6 +1034,50 @@ def _prepare_attack(
     return _PreparedAttack(attack=attack, target=target), None
 
 
+def _resolve_effective_slot(
+    character: Any,
+    *,
+    spell_name: str,
+    level: int,
+    declared: int | None,
+) -> tuple[int | None, str | None]:
+    """Эффективный уровень ячейки или причина отказа (fail-closed).
+
+    Warlock кастует всегда на уровень pact-ячеек; full/half — объявленный
+    уровень (не ниже уровня заклинания) или уровень заклинания без объявления.
+    """
+    data = character.data if isinstance(character.data, dict) else {}
+    slots = data.get("spell_slots") or {}
+    progression = slots.get("progression")
+    if level == 0:
+        if declared is not None:
+            return None, "заговоры не требуют ячеек"
+        return None, None
+    if progression == "warlock":
+        remaining = slots.get("remaining")
+        if not isinstance(remaining, int) or remaining <= 0:
+            return None, f"нет свободных pact-ячеек для {spell_name}"
+        slot_level = slots.get("slot_level")
+        if not isinstance(slot_level, int) or isinstance(slot_level, bool):
+            return None, "нет данных об уровне pact-ячеек"
+        if level > slot_level:
+            return None, f"заклинание {spell_name} выше уровня pact-ячеек"
+        if declared is not None and declared != slot_level:
+            return None, f"pact-ячейки имеют уровень {slot_level}"
+        return slot_level, None
+    if progression in ("full", "half"):
+        if declared is not None and declared < level:
+            return None, (
+                f"ячейка {declared}-го уровня ниже уровня заклинания "
+                f"{spell_name}"
+            )
+        effective = declared if declared is not None else level
+        if not _peek_spell_slot(character, effective):
+            return None, f"нет свободных ячеек {effective}-го уровня для {spell_name}"
+        return effective, None
+    return None, f"нет свободных ячеек {level}-го уровня для {spell_name}"
+
+
 def _prepare_cast(
     normalized: str,
     *,
@@ -1038,6 +1085,7 @@ def _prepare_cast(
     state: dict[str, Any],
     monsters: list[MonsterStatblock],
     character: Any,
+    slot_level: int | None = None,
 ) -> tuple[_PreparedCast | None, str | None]:
     """Чистая валидация заклинания: без кубика и без изменения состояния."""
     matched = match_spell(normalized, spell_rows)
@@ -1050,8 +1098,14 @@ def _prepare_cast(
         catalog.properties if isinstance(catalog.properties, dict) else {}
     )
     level = int(getattr(catalog, "level", 0) or 0)
-    if level > 0 and not _peek_spell_slot(character, level):
-        return None, f"нет свободных ячеек {level}-го уровня для {spell_name}"
+    effective_slot, slot_reason = _resolve_effective_slot(
+        character,
+        spell_name=spell_name,
+        level=level,
+        declared=slot_level,
+    )
+    if slot_reason is not None:
+        return None, slot_reason
     damage_structured = properties.get("damage_structured")
     saving_throw = properties.get("saving_throw")
     effect: str | None = None
@@ -1091,7 +1145,6 @@ def _prepare_cast(
     return (
         _PreparedCast(
             catalog=catalog,
-            level=level,
             effect=effect,
             properties=properties,
             damage_structured=(
@@ -1099,6 +1152,7 @@ def _prepare_cast(
             ),
             saving_throw=str(saving_throw) if saving_throw else None,
             target=target,
+            slot_level=effective_slot,
         ),
         None,
     )
@@ -1174,6 +1228,7 @@ def _execute_cast(
     properties = prepared.properties
     ability, spell_mod = _spell_ability_modifier(character)
     proficiency = _proficiency(character)
+    character_level = int(getattr(character, "level", 1) or 1)
     if prepared.effect == "attack":
         _execute_cast_attack(
             character,
@@ -1184,6 +1239,8 @@ def _execute_cast(
             proficiency=proficiency,
             spell_mod=spell_mod,
             damage_structured=prepared.damage_structured or {},
+            character_level=character_level,
+            slot_level=prepared.slot_level,
             events=events,
         )
     elif prepared.effect == "save":
@@ -1204,6 +1261,8 @@ def _execute_cast(
             saving_throw=prepared.saving_throw or "",
             statblock_saves=statblock_saves,
             catalog_name=str(catalog.name),
+            character_level=character_level,
+            slot_level=prepared.slot_level,
             events=events,
         )
     else:
@@ -1212,11 +1271,13 @@ def _execute_cast(
             catalog_name=str(catalog.name),
             spell_mod=spell_mod,
             generator=generator,
+            healing_structured=properties.get("healing_structured"),
+            slot_level=prepared.slot_level,
             events=events,
         )
     del ability
-    if prepared.level > 0:
-        _spend_spell_slot(character, prepared.level)
+    if prepared.slot_level is not None:
+        _spend_spell_slot(character, prepared.slot_level)
     data = _character_data(character)
     if bool(properties.get("concentration")):
         previous = data.get("concentration")
@@ -1246,6 +1307,8 @@ def _execute_cast_attack(
     proficiency: int,
     spell_mod: int,
     damage_structured: dict[str, Any],
+    character_level: int,
+    slot_level: int | None,
     events: list[Any],
 ) -> None:
     if creature is None or creature_id is None:
@@ -1259,26 +1322,51 @@ def _execute_cast_attack(
         critical_on_nat20=True,
     )
     damage_rolls: tuple[DamageRoll, ...] = ()
-    damage_event = None
+    damage_events: list[Any] = []
     if outcome["hit"]:
-        dice_expr = str(damage_structured.get("dice") or "")
-        roll = roll_damage(
+        dice_expr = scaled_cantrip_dice(
+            damage_structured,
+            character_level=character_level,
+        )
+        base_roll = roll_damage(
             generator,
             dice_expr,
             critical=outcome["critical"],
         )
-        roll = DamageRoll(
-            dice=roll.dice,
-            amount=roll.amount,
-            damage_type=damage_structured.get("type"),
-            critical=roll.critical,
+        rolls = [
+            DamageRoll(
+                dice=base_roll.dice,
+                amount=base_roll.amount,
+                damage_type=damage_structured.get("type"),
+                critical=base_roll.critical,
+            )
+        ]
+        upcast_expr = upcast_bonus_expression(
+            damage_structured,
+            effective_level=slot_level,
         )
-        damage_rolls = (roll,)
-        creature, damage_event = apply_damage(
-            creature,
-            roll.amount,
-            damage_type=roll.damage_type,
-        )
+        if upcast_expr is not None:
+            upcast_roll = roll_damage(
+                generator,
+                upcast_expr,
+                critical=outcome["critical"],
+            )
+            rolls.append(
+                DamageRoll(
+                    dice=upcast_expr,
+                    amount=upcast_roll.amount,
+                    damage_type=damage_structured.get("type"),
+                    critical=upcast_roll.critical,
+                )
+            )
+        damage_rolls = tuple(rolls)
+        for roll in damage_rolls:
+            creature, damage_event = apply_damage(
+                creature,
+                roll.amount,
+                damage_type=roll.damage_type,
+            )
+            damage_events.append(damage_event)
         state["creatures"] = {**state["creatures"], creature_id: creature}
     events.append(
         AttackEvent(
@@ -1293,10 +1381,10 @@ def _execute_cast_attack(
             critical=bool(outcome["critical"]),
             attack_total=int(outcome["attack_total"]),
             damage=damage_rolls,
+            slot_level=slot_level,
         )
     )
-    if damage_event is not None:
-        events.append(damage_event)
+    events.extend(damage_events)
 
 
 def _execute_cast_save(
@@ -1313,6 +1401,8 @@ def _execute_cast_save(
     saving_throw: str,
     statblock_saves: dict[str, Any],
     catalog_name: str,
+    character_level: int,
+    slot_level: int | None,
     events: list[Any],
 ) -> None:
     del character
@@ -1322,31 +1412,61 @@ def _execute_cast_save(
     d20 = generator.roll_d20()
     modifier = int(statblock_saves.get(saving_throw, 0))
     success = d20 + modifier >= dc
+    save_effect = properties.get("save_effect")
     damage_rolls: tuple[DamageRoll, ...] = ()
-    if not success:
-        dice_expr = str(damage_structured.get("dice") or "")
-        roll = roll_damage(generator, dice_expr)
-        roll = DamageRoll(
-            dice=roll.dice,
-            amount=roll.amount,
-            damage_type=damage_structured.get("type"),
-            critical=False,
-        )
-        if properties.get("save_effect") == "half":
-            roll = DamageRoll(
-                dice=roll.dice,
-                amount=max(roll.amount // 2, 0),
-                damage_type=roll.damage_type,
+    dice_expr = scaled_cantrip_dice(
+        damage_structured,
+        character_level=character_level,
+    )
+    rolls: list[DamageRoll] = []
+    if dice_expr:
+        base_roll = roll_damage(generator, dice_expr)
+        rolls.append(
+            DamageRoll(
+                dice=base_roll.dice,
+                amount=base_roll.amount,
+                damage_type=damage_structured.get("type"),
                 critical=False,
             )
-        damage_rolls = (roll,)
-        creature, damage_event = apply_damage(
-            creature,
-            roll.amount,
-            damage_type=roll.damage_type,
         )
+        upcast_expr = upcast_bonus_expression(
+            damage_structured,
+            effective_level=slot_level,
+        )
+        if upcast_expr is not None:
+            upcast_roll = roll_damage(generator, upcast_expr)
+            rolls.append(
+                DamageRoll(
+                    dice=upcast_expr,
+                    amount=upcast_roll.amount,
+                    damage_type=damage_structured.get("type"),
+                    critical=False,
+                )
+            )
+    if success:
+        if save_effect == "half":
+            rolls = [
+                DamageRoll(
+                    dice=roll.dice,
+                    amount=max(roll.amount // 2, 0),
+                    damage_type=roll.damage_type,
+                    critical=False,
+                )
+                for roll in rolls
+            ]
+        else:
+            rolls = []
+    damage_rolls = tuple(rolls)
+    if damage_rolls:
+        for roll in damage_rolls:
+            creature, damage_event = apply_damage(
+                creature,
+                roll.amount,
+                damage_type=roll.damage_type,
+            )
+            events.append(damage_event)
         state["creatures"] = {**state["creatures"], creature_id: creature}
-        events.append(damage_event)
+    if not success:
         for condition_key in properties.get("conditions_on_fail") or []:
             creature_conditions, _ = upsert_condition(
                 creature.get("conditions") or {},
@@ -1374,7 +1494,8 @@ def _execute_cast_save(
         success=success,
         save_total=d20 + modifier,
         damage=damage_rolls,
-        save_effect=properties.get("save_effect"),
+        save_effect=save_effect,
+        slot_level=slot_level,
     )
     events.append(save_event)
 
@@ -1385,11 +1506,27 @@ def _execute_cast_heal(
     catalog_name: str,
     spell_mod: int,
     generator: RollGenerator,
+    healing_structured: dict[str, Any] | None,
+    slot_level: int | None,
     events: list[Any],
 ) -> None:
-    dice_expr = str(HEAL_SPELLS[catalog_name]["dice"])
+    healing = (
+        healing_structured if isinstance(healing_structured, dict) else None
+    )
+    dice_expr = str(
+        (healing or {}).get("dice")
+        or HEAL_SPELLS.get(catalog_name, {}).get("dice")
+        or ""
+    )
     roll = roll_damage(generator, dice_expr)
     amount = roll.amount + spell_mod
+    upcast_expr = upcast_bonus_expression(
+        healing or {},
+        effective_level=slot_level,
+    )
+    if upcast_expr is not None:
+        upcast_roll = roll_damage(generator, upcast_expr)
+        amount += upcast_roll.amount
     hp_before = int(character.current_hp)
     character_state = _character_state(character)
     updated, heal_event = apply_heal(character_state, amount)
@@ -1529,7 +1666,8 @@ async def _resolve_death_save_turn(
     )
 
 
-def _resolve_rest(
+async def _resolve_rest(
+    db: AsyncSession,
     character: Any,
     intent: TurnIntent,
     *,
@@ -1542,9 +1680,12 @@ def _resolve_rest(
     if not isinstance(die, int) or not isinstance(remaining, int):
         return _deferred("нет данных о костях хитов", "rest")
     if intent.rest_kind == "short":
-        if remaining < 1:
-            return _deferred("кости хитов на исходе", "rest")
-        dice_value = generator.roll_die(die)
+        dice_count = intent.hit_dice_count
+        if dice_count is None:
+            dice_count = 1
+        if dice_count > remaining:
+            return _deferred("недостаточно костей хитов", "rest")
+        dice_values = [generator.roll_die(die) for _ in range(dice_count)]
         try:
             result = resolve_short_rest(
                 hp=character.current_hp,
@@ -1554,7 +1695,7 @@ def _resolve_rest(
                 constitution_modifier=int(
                     (data.get("ability_modifiers") or {}).get("constitution", 0)
                 ),
-                dice=[dice_value],
+                dice=dice_values,
             )
         except CharacterRulesError as exc:
             return _deferred(str(exc), "rest")
@@ -1563,8 +1704,26 @@ def _resolve_rest(
         updated_hit_dice = dict(updated_data.get("hit_dice") or {})
         updated_hit_dice["remaining"] = result["hit_dice_remaining"]
         updated_data["hit_dice"] = updated_hit_dice
+        slots = updated_data.get("spell_slots") or {}
+        slots_restored: dict[str, int] | None = None
+        if slots.get("progression") == "warlock":
+            total = slots.get("total")
+            slots_remaining = slots.get("remaining")
+            if (
+                isinstance(total, int)
+                and not isinstance(total, bool)
+                and isinstance(slots_remaining, int)
+                and slots_remaining < total
+            ):
+                updated_data["spell_slots"] = {
+                    **slots,
+                    "remaining": total,
+                }
+                slots_restored = {"pact": total - slots_remaining}
         character.data = updated_data
         event = result["event"]
+        if slots_restored is not None:
+            event = replace(event, slots_restored=slots_restored)
         return CombatTurnResult(
             combat=CombatEvent(events=(event,)).to_payload(),
             deferred_reason=None,
@@ -1582,21 +1741,136 @@ def _resolve_rest(
             return _deferred(str(exc), "rest")
         character.current_hp = result["hp"]
         character.temp_hp = 0
-        event = result["event"]
+        updated_data = dict(data)
+        hit_dice_total = int(hit_dice.get("total", remaining))
+        updated_hit_dice = dict(updated_data.get("hit_dice") or {})
+        hit_dice_restored = max(hit_dice_total - remaining, 0)
+        updated_hit_dice["remaining"] = result["hit_dice_remaining"]
+        updated_data["hit_dice"] = updated_hit_dice
+        slots = updated_data.get("spell_slots") or {}
+        slots_restored: dict[str, int] | None = None
+        if slots.get("progression") == "warlock":
+            total = slots.get("total")
+            slots_remaining = slots.get("remaining")
+            if isinstance(total, int) and not isinstance(total, bool) and isinstance(
+                slots_remaining, int
+            ):
+                restored = max(total - slots_remaining, 0)
+                updated_data["spell_slots"] = {**slots, "remaining": total}
+                if restored > 0:
+                    slots_restored = {"pact": restored}
+        elif slots.get("progression") in ("full", "half"):
+            level_slots = slots.get("slots") or {}
+            restored_by_level: dict[str, int] = {}
+            updated_entries: dict[str, dict[str, int]] = {}
+            for slot_level_key, entry in level_slots.items():
+                total = (entry or {}).get("total")
+                slot_remaining = (entry or {}).get("remaining")
+                if not isinstance(total, int) or not isinstance(
+                    slot_remaining, int
+                ):
+                    updated_entries[str(slot_level_key)] = dict(entry or {})
+                    continue
+                updated_entries[str(slot_level_key)] = {
+                    **(entry or {}),
+                    "remaining": total,
+                }
+                if total - slot_remaining > 0:
+                    restored_by_level[str(slot_level_key)] = (
+                        total - slot_remaining
+                    )
+            updated_data["spell_slots"] = {**slots, "slots": updated_entries}
+            if restored_by_level:
+                slots_restored = restored_by_level
+        death_saves = updated_data.get("death_saves") or {}
+        death_saves_reset = False
+        if isinstance(death_saves, dict) and (
+            death_saves.get("successes")
+            or death_saves.get("failures")
+            or death_saves.get("stable")
+            or death_saves.get("dead")
+        ):
+            death_saves_reset = True
+        updated_data["death_saves"] = {
+            "successes": 0,
+            "failures": 0,
+            "stable": False,
+            "dead": False,
+        }
+        rest_events: list[Any] = []
+        concentration = updated_data.get("concentration")
+        if isinstance(concentration, dict) and concentration.get("name"):
+            rest_events.append(
+                ConcentrationBreakEvent(
+                    actor=character.name,
+                    spell=str(concentration["name"]),
+                )
+            )
+            updated_data["concentration"] = None
+        character.data = updated_data
+        exhaustion_row = await _find_exhaustion_row(db, character)
+        if exhaustion_row is not None:
+            current_level = exhaustion_row.level
+            if not isinstance(current_level, int) or isinstance(
+                current_level, bool
+            ):
+                current_level = 1
+            new_level = current_level - 1
+            if new_level <= 0:
+                await db.delete(exhaustion_row)
+                rest_events.append(
+                    ConditionEvent(
+                        target=character.name,
+                        condition="Exhaustion",
+                        source="долгий отдых",
+                        reason="removed",
+                    )
+                )
+            else:
+                exhaustion_row.level = new_level
+                rest_events.append(
+                    ConditionEvent(
+                        target=character.name,
+                        condition="Exhaustion",
+                        source="долгий отдых",
+                        level=new_level,
+                        reason="reduced",
+                    )
+                )
+        event = replace(
+            result["event"],
+            hit_dice_restored=hit_dice_restored or None,
+            slots_restored=slots_restored,
+            death_saves_reset=True if death_saves_reset else None,
+        )
         return CombatTurnResult(
-            combat=CombatEvent(events=(event,)).to_payload(),
+            combat=CombatEvent(events=(event, *rest_events)).to_payload(),
             deferred_reason=None,
             intent_kind="rest",
         )
     return _deferred("не уточнено, какой отдых", "rest")
 
 
+async def _find_exhaustion_row(
+    db: AsyncSession,
+    character: Any,
+) -> CharacterCondition | None:
+    rows = list(
+        await db.scalars(
+            select(CharacterCondition).where(
+                CharacterCondition.character_id == character.id
+            )
+        )
+    )
+    for row in rows:
+        if row.condition_key.casefold() == "exhaustion":
+            return row
+    return None
+
+
 def _peek_spell_slot(character: Any, level: int) -> bool:
     data = character.data if isinstance(character.data, dict) else {}
     slots = data.get("spell_slots") or {}
-    if slots.get("progression") == "warlock":
-        remaining = slots.get("remaining")
-        return isinstance(remaining, int) and remaining > 0
     entry = (slots.get("slots") or {}).get(str(level))
     if isinstance(entry, dict):
         remaining = entry.get("remaining")

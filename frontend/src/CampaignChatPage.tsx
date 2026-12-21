@@ -133,11 +133,31 @@ function damageRollText(roll: CombatEvent["damage"]): string {
     .join(" + ");
 }
 
+function slotLevelText(slotLevel: number | undefined): string {
+  return slotLevel !== undefined ? `, ячейкой ${slotLevel} уровня` : "";
+}
+
+function slotsRestoredText(
+  slots: Record<string, number> | undefined,
+): string {
+  if (!slots) {
+    return "";
+  }
+  if ("pact" in slots) {
+    return ` Восстановлены ячейки магии договора: ${slots.pact}`;
+  }
+  const perLevel = Object.entries(slots)
+    .map(([level, count]) => `уровень ${level} — ${count}`)
+    .join(", ");
+  return ` Восстановлены ячейки заклинаний: ${perLevel}`;
+}
+
 function combatEventLines(event: CombatEvent): string[] {
   switch (event.type) {
     case "attack":
     case "monster_attack": {
-      const label = event.action ?? "атака";
+      const label =
+        (event.action ?? "атака") + slotLevelText(event.slot_level);
       const hit = event.hit ? "попадание" : "промах";
       const crit = event.critical ? " (критический бросок)" : "";
       const ac =
@@ -153,9 +173,14 @@ function combatEventLines(event: CombatEvent): string[] {
     case "save": {
       const outcome = event.success ? "успех" : "провал";
       const damage = damageRollText(event.damage);
+      const half =
+        event.save_effect === "half" && event.success
+          ? " (половина урона)"
+          : "";
       return [
-        `Спасбросок ${event.actor} (${event.ability}): d20 ${event.d20} ${signed(event.modifier ?? 0)} = ${event.total} против DC ${event.dc} — ${outcome}` +
-          (damage ? `; урон ${damage}` : ""),
+        `Спасбросок ${event.actor} (${event.ability}${slotLevelText(event.slot_level)}): d20 ${event.d20} ${signed(event.modifier ?? 0)} = ${event.total} против DC ${event.dc} — ${outcome}` +
+          (damage ? `; урон ${damage}` : "") +
+          half,
       ];
     }
     case "damage": {
@@ -199,10 +224,21 @@ function combatEventLines(event: CombatEvent): string[] {
         `Провал спасброска от смерти без броска: +${event.failures_added} (${event.source}) — ${outcome}`,
       ];
     }
-    case "condition":
+    case "condition": {
+      if (event.reason === "removed") {
+        return [
+          `Состояние «${event.condition}» снято с ${event.target} (источник: ${event.source})`,
+        ];
+      }
+      if (event.reason === "reduced") {
+        return [
+          `Состояние «${event.condition}» у ${event.target} уменьшено до уровня ${event.level} (источник: ${event.source})`,
+        ];
+      }
       return [
         `Состояние «${event.condition}» на ${event.target} (источник: ${event.source})`,
       ];
+    }
     case "concentration_save":
       return [
         `Спасбросок концентрации: d20 ${event.d20} ${signed(event.modifier ?? 0)} = ${event.total} против DC ${event.dc} — ${event.success ? "удержана" : "прервана"}`,
@@ -211,12 +247,26 @@ function combatEventLines(event: CombatEvent): string[] {
       return [`Концентрация на «${event.spell}» прервана`];
     case "short_rest":
       return [
-        `Короткий отдых: хиты ${event.hp_before} → ${event.hp_after}, костей хитов потрачено ${event.hit_dice_spent}, осталось ${event.hit_dice_remaining}`,
+        `Короткий отдых: хиты ${event.hp_before} → ${event.hp_after}, костей хитов потрачено ${event.hit_dice_spent}, осталось ${event.hit_dice_remaining}` +
+          slotsRestoredText(event.slots_restored),
       ];
-    case "long_rest":
+    case "long_rest": {
+      const restored: string[] = [];
+      if (event.hit_dice_restored) {
+        restored.push(`восстановлено костей хитов ${event.hit_dice_restored}`);
+      }
+      const slots = slotsRestoredText(event.slots_restored).trim();
+      if (slots) {
+        restored.push(slots);
+      }
+      if (event.death_saves_reset) {
+        restored.push("спасброски от смерти сброшены");
+      }
       return [
-        `Долгий отдых: хиты ${event.hp_before} → ${event.hp_after}, кости хитов восстановлены, временные хиты сняты (${event.temp_hp_removed})`,
+        `Долгий отдых: хиты ${event.hp_before} → ${event.hp_after}, кости хитов восстановлены, временные хиты сняты (${event.temp_hp_removed})` +
+          (restored.length ? `; ${restored.join(", ")}` : ""),
       ];
+    }
     default:
       return [];
   }

@@ -19,7 +19,9 @@ from app.rules.combat import (
     resolve_concentration_save,
     resolve_death_save,
     roll_damage,
+    scaled_cantrip_dice,
     sort_initiative_order,
+    upcast_bonus_expression,
 )
 from app.rules.combat_events import (
     AttackEvent,
@@ -67,6 +69,74 @@ def test_roll_damage_and_critical() -> None:
     roll = roll_damage(generator, "2d6+1", critical=True)
     assert roll.amount == 15
     assert roll.critical is True
+
+
+def test_scaled_cantrip_dice_follows_character_level() -> None:
+    structured = {
+        "dice": "1d10",
+        "type": "Fire",
+        "cantrip_scaling": [
+            {"level": 5, "dice": "2d10"},
+            {"level": 11, "dice": "3d10"},
+            {"level": 17, "dice": "4d10"},
+        ],
+    }
+    assert scaled_cantrip_dice(structured, character_level=1) == "1d10"
+    assert scaled_cantrip_dice(structured, character_level=4) == "1d10"
+    assert scaled_cantrip_dice(structured, character_level=5) == "2d10"
+    assert scaled_cantrip_dice(structured, character_level=10) == "2d10"
+    assert scaled_cantrip_dice(structured, character_level=11) == "3d10"
+    assert scaled_cantrip_dice(structured, character_level=20) == "4d10"
+    assert scaled_cantrip_dice({"dice": "3d6"}, character_level=20) == "3d6"
+    assert scaled_cantrip_dice({}, character_level=20) == ""
+    assert scaled_cantrip_dice(
+        {"dice": "1d8", "cantrip_scaling": "broken"},
+        character_level=20,
+    ) == "1d8"
+
+
+def test_upcast_bonus_expression_counts_slot_steps() -> None:
+    structured = {
+        "dice": "3d6",
+        "upcast_dice_per_slot": {"dice": "1d6", "above_level": 1},
+    }
+    assert upcast_bonus_expression(structured, effective_level=1) is None
+    assert (
+        upcast_bonus_expression(structured, effective_level=0) is None
+    )
+    assert upcast_bonus_expression(structured, effective_level=2) == "1d6"
+    assert upcast_bonus_expression(structured, effective_level=3) == "2d6"
+    assert upcast_bonus_expression(structured, effective_level=9) == "8d6"
+    assert (
+        upcast_bonus_expression({"dice": "2d8"}, effective_level=9) is None
+    )
+    assert upcast_bonus_expression(
+        {
+            "upcast_dice_per_slot": {
+                "dice": "2d8",
+                "above_level": 1,
+            }
+        },
+        effective_level=3,
+    ) == "4d8"
+    assert upcast_bonus_expression(
+        {
+            "upcast_dice_per_slot": {
+                "dice": "сломано",
+                "above_level": 1,
+            }
+        },
+        effective_level=3,
+    ) is None
+    assert upcast_bonus_expression(
+        {
+            "upcast_dice_per_slot": {
+                "dice": "2d8",
+                "above_level": "много",
+            }
+        },
+        effective_level=3,
+    ) is None
 
 
 def test_attack_outcome_natural_rolls() -> None:

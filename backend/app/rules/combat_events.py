@@ -36,6 +36,7 @@ class AttackEvent:
     attack_total: int
     damage: tuple[DamageRoll, ...] = ()
     attack_name: str | None = None
+    slot_level: int | None = None
 
     @property
     def type(self) -> str:
@@ -58,6 +59,8 @@ class AttackEvent:
         }
         if self.attack_name is not None:
             payload["action"] = self.attack_name
+        if self.slot_level is not None:
+            payload["slot_level"] = self.slot_level
         return payload
 
 
@@ -72,13 +75,14 @@ class SaveEvent:
     save_total: int
     damage: tuple[DamageRoll, ...] = ()
     save_effect: str | None = None
+    slot_level: int | None = None
 
     @property
     def type(self) -> str:
         return "save"
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "type": self.type,
             "actor": self.actor,
             "ability": self.ability,
@@ -90,6 +94,9 @@ class SaveEvent:
             "damage": [roll.to_payload() for roll in self.damage],
             "save_effect": self.save_effect,
         }
+        if self.slot_level is not None:
+            payload["slot_level"] = self.slot_level
+        return payload
 
 
 @dataclass(frozen=True)
@@ -313,13 +320,14 @@ class ShortRestEvent:
     hp_after: int
     hit_dice_spent: int
     hit_dice_remaining: int
+    slots_restored: dict[str, int] | None = None
 
     @property
     def type(self) -> str:
         return "short_rest"
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "type": self.type,
             "actor": self.actor,
             "hp_before": self.hp_before,
@@ -327,6 +335,9 @@ class ShortRestEvent:
             "hit_dice_spent": self.hit_dice_spent,
             "hit_dice_remaining": self.hit_dice_remaining,
         }
+        if self.slots_restored is not None:
+            payload["slots_restored"] = dict(self.slots_restored)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -336,13 +347,16 @@ class LongRestEvent:
     hp_after: int
     hit_dice_total: int
     temp_hp_removed: int
+    hit_dice_restored: int | None = None
+    slots_restored: dict[str, int] | None = None
+    death_saves_reset: bool | None = None
 
     @property
     def type(self) -> str:
         return "long_rest"
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "type": self.type,
             "actor": self.actor,
             "hp_before": self.hp_before,
@@ -350,6 +364,13 @@ class LongRestEvent:
             "hit_dice_total": self.hit_dice_total,
             "temp_hp_removed": self.temp_hp_removed,
         }
+        if self.hit_dice_restored is not None:
+            payload["hit_dice_restored"] = self.hit_dice_restored
+        if self.slots_restored is not None:
+            payload["slots_restored"] = dict(self.slots_restored)
+        if self.death_saves_reset is not None:
+            payload["death_saves_reset"] = self.death_saves_reset
+        return payload
 
 
 @dataclass(frozen=True)

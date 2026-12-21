@@ -76,6 +76,8 @@ class TurnIntent:
     contest: bool = False
     ambiguous_reason: str | None = None
     rest_kind: str | None = None
+    slot_level: int | None = None
+    hit_dice_count: int | None = None
 
 
 _ABILITY_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -309,6 +311,41 @@ _REST_ACTION = re.compile(
 )
 _REST_SHORT = re.compile(r"\bкоротк\w*")
 _REST_LONG = re.compile(r"\b(?:долг\w*|продолжительн\w*)")
+
+_SLOT_LEVEL_WORDS: dict[str, int] = {
+    "первого": 1,
+    "второго": 2,
+    "третьего": 3,
+    "четвертого": 4,
+    "пятого": 5,
+    "шестого": 6,
+    "седьмого": 7,
+    "восьмого": 8,
+    "девятого": 9,
+}
+_SLOT_LEVEL_RE = re.compile(
+    r"\b(?:ячейк\w*|слот\w*)\s+(\d{1,2})(?:-?го)?(?:\s*уровн\w*)?"
+    r"|\b(?:ячейк\w*|слот\w*)\s+("
+    + "|".join(_SLOT_LEVEL_WORDS)
+    + r")(?:\s*уровн\w*)?"
+)
+_HIT_DICE_WORDS: dict[str, int] = {
+    "одну": 1,
+    "один": 1,
+    "две": 2,
+    "два": 2,
+    "три": 3,
+    "четыре": 4,
+    "пять": 5,
+    "шесть": 6,
+    "семь": 7,
+    "восемь": 8,
+    "девять": 9,
+    "десять": 10,
+}
+_HIT_DICE_COUNT_RE = re.compile(
+    r"(?:(?:по)?трат\w*\s+)?(\d{1,2}|одну|один|две|два|три|четыре|пять|шесть|семь|восемь|девять|десять)\s+кост(?:ь|и|ей)(?:\s+хитов)?\b"
+)
 
 _NEGATED_CHECK = re.compile(
     r"\bне\s+(?:\w+\s+)?"
@@ -572,6 +609,44 @@ def _unique_check_intents(intents: list[TurnIntent]) -> list[TurnIntent]:
     return list(unique.values())
 
 
+def _detect_slot_level(normalized: str) -> tuple[int | None, str | None]:
+    """Уровень объявленной ячейки и причина конфликта, если он есть."""
+    levels: list[int] = []
+    for match in _SLOT_LEVEL_RE.finditer(normalized):
+        digits = match.group(1)
+        if digits is not None:
+            levels.append(int(digits))
+        else:
+            levels.append(_SLOT_LEVEL_WORDS[match.group(2)])
+    unique = list(dict.fromkeys(levels))
+    if any(level < 1 or level > 9 for level in unique):
+        return None, "указан недопустимый уровень ячейки"
+    if len(unique) > 1:
+        return None, "указано несколько уровней ячеек"
+    if not unique:
+        return None, None
+    return unique[0], None
+
+
+def _detect_hit_dice_count(normalized: str) -> tuple[int | None, str | None]:
+    """Число костей хитов на короткий отдых и причина конфликта."""
+    counts: list[int] = []
+    for match in _HIT_DICE_COUNT_RE.finditer(normalized):
+        token = match.group(1)
+        if token.isdigit():
+            counts.append(int(token))
+        else:
+            counts.append(_HIT_DICE_WORDS[token])
+    unique = list(dict.fromkeys(counts))
+    if any(count < 1 for count in unique):
+        return None, "указано некорректное число костей хитов"
+    if len(unique) > 1:
+        return None, "указано несколько чисел костей хитов"
+    if not unique:
+        return None, None
+    return unique[0], None
+
+
 def detect_turn_intent(
     text: str,
     character_data: dict | None = None,
@@ -623,8 +698,18 @@ def detect_turn_intent(
         if _REST_LONG.search(normalized):
             return TurnIntent(kind="rest", category="combat", rest_kind="long")
         if _REST_SHORT.search(normalized):
+            dice_count, dice_conflict = _detect_hit_dice_count(normalized)
+            if dice_conflict is not None:
+                return TurnIntent(
+                    kind="ambiguous",
+                    category="combat",
+                    ambiguous_reason=dice_conflict,
+                )
             return TurnIntent(
-                kind="rest", category="combat", rest_kind="short"
+                kind="rest",
+                category="combat",
+                rest_kind="short",
+                hit_dice_count=dice_count,
             )
         return TurnIntent(
             kind="ambiguous",
@@ -638,9 +723,17 @@ def detect_turn_intent(
             ambiguous_reason=None,
         )
     if _MAGIC.search(normalized):
+        slot_level, slot_conflict = _detect_slot_level(normalized)
+        if slot_conflict is not None:
+            return TurnIntent(
+                kind="ambiguous",
+                category="magic",
+                ambiguous_reason=slot_conflict,
+            )
         return TurnIntent(
             kind="cast",
             category="magic",
+            slot_level=slot_level,
         )
     if _AMBIGUOUS.search(normalized):
         return TurnIntent(

@@ -237,6 +237,9 @@ def _format_combat_event(event: dict[str, Any]) -> str:
     event_type = event.get("type")
     if event_type in ("attack", "monster_attack"):
         label = event.get("action") or "атака"
+        slot_level = event.get("slot_level")
+        if isinstance(slot_level, int) and not isinstance(slot_level, bool):
+            label += f", ячейкой {slot_level} уровня"
         text = (
             f"Атака: {event.get('attacker')} → {event.get('target')} "
             f"({label}): d20={event.get('d20')}, "
@@ -256,9 +259,13 @@ def _format_combat_event(event: dict[str, Any]) -> str:
             text += f"; урон: {damage_text}"
         return text + "."
     if event_type == "save":
+        slot_text = ""
+        slot_level = event.get("slot_level")
+        if isinstance(slot_level, int) and not isinstance(slot_level, bool):
+            slot_text = f", ячейкой {slot_level} уровня"
         text = (
             f"Спасбросок {event.get('actor')} "
-            f"({event.get('ability')}): d20={event.get('d20')}, "
+            f"({event.get('ability')}{slot_text}): d20={event.get('d20')}, "
             f"модификатор={event.get('modifier', 0):+d}, "
             f"итог={event.get('total')} против DC={event.get('dc')}"
         )
@@ -332,6 +339,18 @@ def _format_combat_event(event: dict[str, Any]) -> str:
         text += ", персонаж погиб" if event.get("dead") else ""
         return text + "."
     if event_type == "condition":
+        reason = event.get("reason")
+        if reason == "removed":
+            return (
+                f"Состояние {event.get('condition')} снято "
+                f"с {event.get('target')} (источник: {event.get('source')})."
+            )
+        if reason == "reduced":
+            return (
+                f"Состояние {event.get('condition')} "
+                f"у {event.get('target')} уменьшено до уровня "
+                f"{event.get('level')} (источник: {event.get('source')})."
+            )
         return (
             f"Состояние {event.get('condition')} на {event.get('target')} "
             f"(источник: {event.get('source')})."
@@ -349,19 +368,45 @@ def _format_combat_event(event: dict[str, Any]) -> str:
             f"({event.get('actor')})."
         )
     if event_type == "short_rest":
-        return (
+        text = (
             f"Короткий отдых: восстановлено {event.get('hp_after') - event.get('hp_before')} "
             f"хитов ({event.get('hp_before')} → {event.get('hp_after')}), "
             f"потрачено костей хитов: {event.get('hit_dice_spent')}, "
             f"остаток: {event.get('hit_dice_remaining')}."
         )
+        slots_restored = event.get("slots_restored")
+        if isinstance(slots_restored, dict) and slots_restored.get("pact"):
+            text += (
+                f" Восстановлены ячейки магии договора: "
+                f"{slots_restored['pact']}."
+            )
+        return text
     if event_type == "long_rest":
-        return (
+        text = (
             "Долгий отдых: хиты полностью восстановлены "
             f"({event.get('hp_before')} → {event.get('hp_after')}), "
             f"костей хитов: {event.get('hit_dice_total')}, "
             f"временные хиты сняты: {event.get('temp_hp_removed')}."
         )
+        hit_dice_restored = event.get("hit_dice_restored")
+        if isinstance(hit_dice_restored, int) and hit_dice_restored > 0:
+            text += f" Восстановлено костей хитов: {hit_dice_restored}."
+        slots_restored = event.get("slots_restored")
+        if isinstance(slots_restored, dict) and slots_restored:
+            if "pact" in slots_restored:
+                text += (
+                    f" Восстановлены ячейки магии договора: "
+                    f"{slots_restored['pact']}."
+                )
+            else:
+                per_level = ", ".join(
+                    f"уровень {level} — {count}"
+                    for level, count in slots_restored.items()
+                )
+                text += f" Восстановлены ячейки заклинаний: {per_level}."
+        if event.get("death_saves_reset"):
+            text += " Спасброски от смерти сброшены."
+        return text
     return json.dumps(event, ensure_ascii=False)
 
 
@@ -934,6 +979,8 @@ async def _ensure_user_message(
                     "contest": intent.contest,
                     "ambiguous_reason": intent.ambiguous_reason,
                     "rest_kind": intent.rest_kind,
+                    "slot_level": intent.slot_level,
+                    "hit_dice_count": intent.hit_dice_count,
                 },
                 "roll": roll,
                 "combat": combat,
