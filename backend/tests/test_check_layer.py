@@ -1450,3 +1450,208 @@ async def test_character_data_includes_passive_skills(client) -> None:
     for skill, modifier in data["skill_modifiers"].items():
         assert passive_skills[skill] == 10 + modifier
     assert data["passive_perception"] == passive_skills["Perception"]
+
+
+def test_condition_disadvantage_and_cancellation() -> None:
+    intent = TurnIntent(
+        kind="check",
+        ability="strength",
+        skill="Athletics",
+        category="physical",
+        check_key="skill:Athletics",
+    )
+    poisoned = {"disadvantage_on": ["ability_checks", "attack_roll"]}
+    decision = decide_check(
+        intent,
+        default_scene_state(),
+        {},
+        condition_flags=poisoned,
+    )
+    assert decision is not None
+    assert decision.mode == "disadvantage"
+    assert decision.mode_source == "condition"
+
+    scene_advantage = {
+        "dc_overrides": {"skill:Athletics": {"mode": "advantage"}}
+    }
+    cancelled = decide_check(
+        intent,
+        scene_advantage,
+        {},
+        condition_flags=poisoned,
+    )
+    assert cancelled is not None
+    assert cancelled.mode == "normal"
+    assert cancelled.mode_source == "cancelled"
+
+    invisible = {"advantage_on": ["attack_roll"]}
+    untouched = decide_check(
+        intent,
+        default_scene_state(),
+        {},
+        condition_flags=invisible,
+    )
+    assert untouched is not None
+    assert untouched.mode == "normal"
+    assert untouched.mode_source is None
+
+
+def test_rage_advantage_only_for_strength() -> None:
+    strength_intent = TurnIntent(
+        kind="check",
+        ability="strength",
+        category="physical",
+        check_key="ability:strength",
+    )
+    decision = decide_check(
+        strength_intent,
+        default_scene_state(),
+        {},
+        raging=True,
+    )
+    assert decision is not None
+    assert decision.mode == "advantage"
+    assert decision.mode_source == "rage"
+
+    save_intent = TurnIntent(
+        kind="check",
+        ability="strength",
+        category="physical",
+        check_key="save:strength",
+    )
+    save_decision = decide_check(
+        save_intent,
+        default_scene_state(),
+        {},
+        raging=True,
+    )
+    assert save_decision is not None
+    assert save_decision.mode == "advantage"
+    assert save_decision.mode_source == "rage"
+
+    dexterity_intent = TurnIntent(
+        kind="check",
+        ability="dexterity",
+        category="physical",
+        check_key="ability:dexterity",
+    )
+    dex_decision = decide_check(
+        dexterity_intent,
+        default_scene_state(),
+        {},
+        raging=True,
+    )
+    assert dex_decision is not None
+    assert dex_decision.mode == "normal"
+    assert dex_decision.mode_source is None
+
+
+def test_decide_check_auto_fail_from_conditions() -> None:
+    save_intent = TurnIntent(
+        kind="check",
+        ability="strength",
+        category="physical",
+        check_key="save:strength",
+    )
+    paralyzed = {"auto_fail": ["str_saves", "dex_saves"]}
+    decision = decide_check(
+        save_intent,
+        default_scene_state(),
+        {},
+        condition_flags=paralyzed,
+    )
+    assert decision is not None
+    assert decision.auto_fail is True
+
+    perception_intent = TurnIntent(
+        kind="check",
+        ability="wisdom",
+        skill="Perception",
+        category="investigative",
+        check_key="skill:Perception",
+    )
+    blinded = {"auto_fail": ["sight_checks"]}
+    perception = decide_check(
+        perception_intent,
+        default_scene_state(),
+        {},
+        condition_flags=blinded,
+    )
+    assert perception is not None
+    assert perception.auto_fail is True
+
+    clean = decide_check(
+        perception_intent,
+        default_scene_state(),
+        {},
+    )
+    assert clean is not None
+    assert clean.auto_fail is False
+
+
+def test_resolve_check_exhaustion_penalty_and_auto_fail() -> None:
+    character = make_character(
+        strength=14,
+        data={"saving_throws": {"strength": 4}},
+    )
+    generator = FixedRollGenerator(d20_sequence=[10])
+    roll = resolve_check(
+        character,
+        ability="strength",
+        skill=None,
+        dc=12,
+        generator=generator,
+        kind="saving_throw",
+        exhaustion_penalty=4,
+    )
+    assert roll["d20"] == 10
+    assert roll["modifier"] == 4
+    assert roll["exhaustion_penalty"] == 4
+    assert roll["total"] == 10
+    assert roll["success"] is False
+
+    generator = FixedRollGenerator(d20_sequence=[20])
+    auto_failed = resolve_check(
+        character,
+        ability="strength",
+        skill=None,
+        dc=5,
+        generator=generator,
+        kind="saving_throw",
+        auto_fail=True,
+    )
+    assert auto_failed["auto_fail"] is True
+    assert auto_failed["success"] is False
+    assert auto_failed["d20"] == 20
+
+
+def test_scene_state_validates_creature_condition_durations() -> None:
+    scene = {
+        "creatures": {
+            "c-1": {
+                "id": "c-1",
+                "name": "Гоблин",
+                "hp": 10,
+                "max_hp": 10,
+                "ac": 15,
+                "conditions": {
+                    "Frightened": {
+                        "source": "изгнание нежити",
+                        "duration": {"kind": "rounds", "rounds": 10},
+                    },
+                    "Unknown": {"source": "источник"},
+                    "Blinded": {"source": "  "},
+                    "Stunned": {"source": "x", "duration": "nonsense"},
+                },
+            }
+        }
+    }
+    normalized = normalize_scene_state(scene)
+    conditions = normalized["creatures"]["c-1"]["conditions"]
+    assert set(conditions) == {"Frightened"}
+    assert conditions["Frightened"] == {
+        "source": "изгнание нежити",
+        "level": None,
+        "duration": {"kind": "rounds", "rounds": 10},
+        "applied_sequence": None,
+    }

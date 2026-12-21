@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.rules.conditions import CONDITION_KEYS
 from app.scripts._markdown import (
     dump_rows as _dump_rows,
 )
@@ -91,6 +92,27 @@ SAVE_FAILURE_RE = re.compile(
 )
 SAVE_HALF_RE = re.compile(r"Success:\s*Half damage")
 CONDITION_RE = re.compile(r"has the ([A-Za-z]+) condition")
+# Сложные эффекты провала, которые не сводятся к «цель получает состояние X».
+SAVE_COMPLEX_RE = re.compile(r"repeats the save|Hit Points or fewer")
+SAVE_COMPLEX_NAMES_RE = re.compile(
+    r"Dominate|Command|Suggestion|Geas|Sleep", re.IGNORECASE
+)
+RECHARGE_RE = re.compile(r"\s*\(Recharge (\d+)(?:\s*-\s*(\d+))?\)\s*$")
+USES_PER_DAY_RE = re.compile(r"\s*\((\d+)/Day\)\s*$")
+MULTIATTACK_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_MULTIATTACK_PREFIX_RE = re.compile(r"^[A-Za-z][\w' -]*?(?=\bmakes\s+)")
+MULTIATTACK_MANY_RE = re.compile(
+    r"^makes (two|three|four|five|\d+)\s+([A-Z][\w' -]*?)\s+attacks\.?$"
+)
+MULTIATTACK_ONE_RE = re.compile(
+    r"^makes one ([A-Z][\w' -]*?) attack and one ([A-Z][\w' -]*?) attack\.?$"
+)
+_MULTIATTACK_WORDS: dict[str, int] = {
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+}
 PARAGRAPH_NAME_RE = re.compile(r"^_\*\*(.+?)\.\*\*_\s*(.*)$", re.DOTALL)
 
 ALIASES_RU: dict[str, tuple[str, ...]] = {
@@ -560,9 +582,84 @@ def _damage_entries(text: str) -> list[dict[str, Any]]:
     return entries
 
 
+def _clean_action_name(name: str) -> tuple[str, dict[str, Any]]:
+    """Отделяет от имени действия «(Recharge 5-6)» и «(N/Day)»."""
+    extras: dict[str, Any] = {}
+    uses = USES_PER_DAY_RE.search(name)
+    if uses is not None:
+        extras["uses_per_day"] = int(uses.group(1))
+        name = USES_PER_DAY_RE.sub("", name).strip()
+    recharge = RECHARGE_RE.search(name)
+    if recharge is not None:
+        low = int(recharge.group(1))
+        high = int(recharge.group(2) or low)
+        extras["recharge"] = [low, high]
+        name = RECHARGE_RE.sub("", name).strip()
+    return name, extras
+
+
+def _multiattack_structure(name: str, cleaned: str) -> dict[str, Any] | None:
+    """Структурирует только простые формулировки Multiattack.
+
+    Разбирается «makes N <Attack> attacks» и «makes one <A> attack and
+    one <B> attack» — одним предложением, без замен и Spellcasting.
+    """
+    del name
+    sentences = MULTIATTACK_SENTENCE_SPLIT_RE.split(cleaned.strip())
+    if len(sentences) != 1:
+        return None
+    sentence = sentences[0].strip()
+    prefix = _MULTIATTACK_PREFIX_RE.match(sentence)
+    if prefix is None:
+        return None
+    remainder = sentence[prefix.end() :]
+    many = MULTIATTACK_MANY_RE.fullmatch(remainder)
+    if many is not None:
+        token = many.group(1)
+        count = int(token) if token.isdigit() else _MULTIATTACK_WORDS[token]
+        return {
+            "kind": "multiattack",
+            "attacks": [{"name": many.group(2).strip(), "count": count}],
+        }
+    one = MULTIATTACK_ONE_RE.fullmatch(remainder)
+    if one is not None:
+        return {
+            "kind": "multiattack",
+            "attacks": [
+                {"name": one.group(1).strip(), "count": 1},
+                {"name": one.group(2).strip(), "count": 1},
+            ],
+        }
+    return None
+
+
+def _save_failure_conditions(name: str, cleaned: str) -> list[str]:
+    """Простые состояния провала спасброска («цель получает состояние X»).
+
+    Доминирование, повторные спасброски и условные пороги хитов
+    не структурируются."""
+    if SAVE_COMPLEX_NAMES_RE.search(name) or SAVE_COMPLEX_RE.search(cleaned):
+        return []
+    failure_at = cleaned.find("Failure:")
+    if failure_at == -1:
+        return []
+    success_at = cleaned.find("Success:", failure_at)
+    clause = cleaned[failure_at : success_at if success_at != -1 else None]
+    conditions: list[str] = []
+    for match in CONDITION_RE.finditer(clause):
+        condition = match.group(1)
+        if condition not in CONDITION_KEYS:
+            continue
+        if condition not in conditions:
+            conditions.append(condition)
+    return conditions
+
+
 def _action(name: str, text: str) -> dict[str, Any]:
     cleaned = _clean(text)
+    name, extras = _clean_action_name(name)
     entry: dict[str, Any] = {"name": name, "text": cleaned}
+    entry.update(extras)
     save_match = SAVE_ACTION_RE.search(cleaned)
     if save_match is not None:
         entry["kind"] = "save"
@@ -578,6 +675,9 @@ def _action(name: str, text: str) -> dict[str, Any]:
             ]
         if SAVE_HALF_RE.search(cleaned):
             entry["save_effect"] = "half"
+        conditions = _save_failure_conditions(name, cleaned)
+        if conditions:
+            entry["conditions_on_fail"] = conditions
         return entry
     melee_match = MELEE_ATTACK_RE.search(cleaned)
     if melee_match is not None:
@@ -595,6 +695,10 @@ def _action(name: str, text: str) -> dict[str, Any]:
     else:
         ranged_match = RANGED_ATTACK_RE.search(cleaned)
         if ranged_match is None:
+            if name.casefold() == "multiattack":
+                structure = _multiattack_structure(name, cleaned)
+                if structure is not None:
+                    entry.update(structure)
             return entry
         entry["kind"] = "ranged"
         entry["attack_bonus"] = int(ranged_match.group(1))
@@ -609,6 +713,30 @@ def _action(name: str, text: str) -> dict[str, Any]:
     if condition is not None:
         entry["condition_on_hit"] = condition.group(1)
     return entry
+
+
+def _finalize_multiattacks(actions: list[dict[str, Any]]) -> None:
+    """Структурированный Multiattack валиден, только если все имена его
+    атак существуют среди атак того же статблока (fail-closed)."""
+    attack_names = {
+        str(action.get("name")).casefold()
+        for action in actions
+        if isinstance(action, dict)
+        and action.get("kind") in ("melee", "ranged", "melee_or_ranged")
+    }
+    for action in actions:
+        if not isinstance(action, dict) or action.get("kind") != "multiattack":
+            continue
+        entries = action.get("attacks") or []
+        valid = bool(entries) and all(
+            isinstance(item, dict)
+            and str(item.get("name", "")).casefold() in attack_names
+            for item in entries
+        )
+        if valid:
+            continue
+        action.pop("kind", None)
+        action.pop("attacks", None)
 
 
 def parse_monster(name: str, block: str) -> MonsterRow:
@@ -694,6 +822,7 @@ def parse_monster(name: str, block: str) -> MonsterRow:
             for action_name, action_text in _paragraphs(sections.get(section, []))
         ]
         if actions:
+            _finalize_multiattacks(actions)
             properties[key] = actions
 
     legendary_lines = sections.get("Legendary Actions", [])
@@ -707,6 +836,7 @@ def parse_monster(name: str, block: str) -> MonsterRow:
             for action_name, action_text in _paragraphs(legendary_lines)
         ]
         if legendary:
+            _finalize_multiattacks(legendary)
             properties["legendary_actions"] = legendary
 
     properties["attribution"] = SRD_ATTRIBUTION

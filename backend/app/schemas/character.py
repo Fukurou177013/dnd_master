@@ -203,6 +203,7 @@ class DerivedAttack(BaseModel):
         "charisma",
     ]
     kind: Literal["weapon", "spell"] = "weapon"
+    ranged: bool = False
     catalog_item_id: uuid.UUID | None = None
 
 

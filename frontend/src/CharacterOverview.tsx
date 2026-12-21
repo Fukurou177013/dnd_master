@@ -1,6 +1,11 @@
 import type { ReactNode } from "react";
 
-import type { AbilityKey, CharacterSummary } from "./types";
+import type {
+  AbilityKey,
+  CharacterSummary,
+  ClassResourceEntry,
+  ClassResourcesState,
+} from "./types";
 
 const ABILITIES: AbilityKey[] = [
   "strength",
@@ -10,6 +15,62 @@ const ABILITIES: AbilityKey[] = [
   "wisdom",
   "charisma",
 ];
+
+const RESOURCE_LABELS: Record<string, string> = {
+  rages: "Ярость",
+  bardic_inspiration: "Вдохновение барда",
+  channel_divinity: "Божественный канал",
+  second_wind: "Второе дыхание",
+  focus_points: "Очки фокуса",
+  lay_on_hands: "Наложение рук",
+  sorcery_points: "Очки чародейства",
+  magical_cunning: "Магическая хитрость",
+};
+
+const MARTIAL_ARTS_LABEL = "Боевые искусства";
+
+function resourceEntries(
+  resources: ClassResourcesState | undefined,
+): Array<{ key: string; label: string; text: string }> {
+  if (!resources) {
+    return [];
+  }
+  const entries: Array<{ key: string; label: string; text: string }> = [];
+  for (const [key, raw] of Object.entries(resources)) {
+    if (key === "martial_arts") {
+      const die = (raw as { die?: string } | null)?.die;
+      if (die) {
+        entries.push({
+          key,
+          label: MARTIAL_ARTS_LABEL,
+          text: die,
+        });
+      }
+      continue;
+    }
+    const entry = raw as ClassResourceEntry | null;
+    if (
+      !entry ||
+      typeof entry.total !== "number" ||
+      typeof entry.remaining !== "number"
+    ) {
+      continue;
+    }
+    let text = `${entry.remaining}/${entry.total}`;
+    if (typeof entry.damage_bonus === "number" && entry.damage_bonus > 0) {
+      text += ` · урон +${entry.damage_bonus}`;
+    }
+    if (typeof entry.die === "string" && entry.die) {
+      text += ` · ${entry.die}`;
+    }
+    entries.push({
+      key,
+      label: RESOURCE_LABELS[key] ?? key,
+      text,
+    });
+  }
+  return entries;
+}
 
 function signed(value: number): string {
   return value >= 0 ? `+${value}` : `${value}`;
@@ -49,6 +110,9 @@ export function CharacterOverview({
   const hitDice = character.data.hit_dice;
   const deathSaves = character.data.death_saves;
   const concentration = character.data.concentration;
+  const classResources = resourceEntries(character.data.class_resources);
+  const rage = character.data.rage;
+  const dodge = character.data.dodge;
   const deathSavesActive =
     deathSaves !== undefined &&
     (deathSaves.successes > 0 ||
@@ -69,6 +133,22 @@ export function CharacterOverview({
           </strong>
           <small className="muted">отслеживает сервер</small>
         </div>
+        {rage && (
+          <div className="stat">
+            <span className="stat-label">Ярость</span>
+            <strong>активна</strong>
+            <small className="muted">
+              урон +{rage.damage_bonus} · раундов {rage.rounds_left}
+            </small>
+          </div>
+        )}
+        {dodge && (
+          <div className="stat">
+            <span className="stat-label">Уклонение</span>
+            <strong>активно</strong>
+            <small className="muted">до начала следующего хода</small>
+          </div>
+        )}
         <div className="stat">
           <span className="stat-label">КБ</span>
           <strong>{character.armor_class}</strong>
@@ -99,7 +179,7 @@ export function CharacterOverview({
         </div>
       </div>
 
-      {(hitDice || slots || concentration?.name || deathSavesActive) && (
+      {(hitDice || slots || concentration?.name || deathSavesActive || classResources.length > 0) && (
         <div className="rule-summary">
           {hitDice && (
             <div>
@@ -117,6 +197,19 @@ export function CharacterOverview({
               <p className="stat-label">Ячейки заклинаний</p>
               <div className="tag-row">
                 <span className="tag">{slots}</span>
+              </div>
+            </div>
+          )}
+
+          {classResources.length > 0 && (
+            <div>
+              <p className="stat-label">Классовые ресурсы</p>
+              <div className="tag-row">
+                {classResources.map((resource) => (
+                  <span key={resource.key} className="tag">
+                    {resource.label} · {resource.text}
+                  </span>
+                ))}
               </div>
             </div>
           )}

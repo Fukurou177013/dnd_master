@@ -18,6 +18,7 @@ from app.rules.checks import (
     CheckDecision,
     decide_check,
 )
+from app.rules.conditions import effective_speed
 from app.rules.intent import detect_turn_intent
 from app.schemas.campaign import (
     CampaignExchange,
@@ -33,6 +34,7 @@ from app.services.campaigns import (
     update_memory,
 )
 from app.services.combat import allowed_numbers_from_events, resolve_combat_turn
+from app.services.conditions import character_condition_flags
 from app.services.content_policy import SAFE_REDIRECT, check_content
 from app.services.dice import (
     RollGenerator,
@@ -88,6 +90,41 @@ _ALWAYS_FABRICATION_PATTERNS = (
     ),
     re.compile(
         rf"\bинициатив\w*\b\s*[:=—–-]?\s*{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:восстановил\w*|восстановлено|вернул\w*|возвратил\w*)\b"
+        rf"[^\n.!?]{{0,20}}{_RESULT_NUMBER}\s*"
+        rf"(?:хит\w*|ячейк\w*|кост\w*|очк\w*|заряд\w*|"
+        rf"применени\w*|использовани\w*)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:восстановил\w*|восстановлено|вернул\w*|возвратил\w*)\b"
+        rf"[^\n.!?]{{0,20}}"
+        rf"(?:хит\w*|ячейк\w*|кост\w*|очк\w*|заряд\w*|"
+        rf"применени\w*|использовани\w*)"
+        rf"[^\n.!?]{{0,12}}{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bярост\w*\b[^\n.!?]{{0,30}}"
+        rf"(?:бонус\w*|урон\w*|добавля\w*|даёт|дает|прибав\w*)"
+        rf"[^\n.!?]{{0,15}}{_RESULT_NUMBER}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bярост\w*\b[^\n.!?]{0,15}[+\-−]\s*\d+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:остал\w*|остаётся)\b[^\n.!?]{{0,20}}{_RESULT_NUMBER}\s*"
+        rf"(?:применени\w*|использовани\w*|очк\w*)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:применени\w*|использовани\w*|очк\w*\s+фокус\w*)\b"
+        rf"[^\n.!?]{{0,25}}{_RESULT_NUMBER}",
         re.IGNORECASE,
     ),
 )
@@ -233,6 +270,17 @@ def _format_damage_roll(roll: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _format_resources_restored(event: dict[str, Any]) -> str:
+    resources_restored = event.get("resources_restored")
+    if not isinstance(resources_restored, dict) or not resources_restored:
+        return ""
+    per_resource = ", ".join(
+        f"{resource} — {count}"
+        for resource, count in resources_restored.items()
+    )
+    return f" Восстановлены классовые ресурсы: {per_resource}."
+
+
 def _format_combat_event(event: dict[str, Any]) -> str:
     event_type = event.get("type")
     if event_type in ("attack", "monster_attack"):
@@ -251,6 +299,9 @@ def _format_combat_event(event: dict[str, Any]) -> str:
         text += ", попадание" if event.get("hit") else ", промах"
         if event.get("critical"):
             text += " (критический бросок)"
+        exhaustion_penalty = event.get("exhaustion_penalty")
+        if isinstance(exhaustion_penalty, int) and exhaustion_penalty:
+            text += f", штраф истощения={exhaustion_penalty}"
         damage = event.get("damage") or []
         if damage:
             damage_text = ", ".join(
@@ -263,8 +314,12 @@ def _format_combat_event(event: dict[str, Any]) -> str:
         slot_level = event.get("slot_level")
         if isinstance(slot_level, int) and not isinstance(slot_level, bool):
             slot_text = f", ячейкой {slot_level} уровня"
+        action_label = event.get("action")
+        prefix = f"Спасбросок {event.get('actor')}"
+        if action_label:
+            prefix += f" от «{action_label}»"
         text = (
-            f"Спасбросок {event.get('actor')} "
+            f"{prefix} "
             f"({event.get('ability')}{slot_text}): d20={event.get('d20')}, "
             f"модификатор={event.get('modifier', 0):+d}, "
             f"итог={event.get('total')} против DC={event.get('dc')}"
@@ -338,6 +393,35 @@ def _format_combat_event(event: dict[str, Any]) -> str:
             )
         text += ", персонаж погиб" if event.get("dead") else ""
         return text + "."
+    if event_type == "resource":
+        text = f"Ресурс {event.get('resource')} ({event.get('actor')})"
+        if event.get("spent"):
+            text += f": потрачено {event.get('spent')}"
+        if event.get("restored"):
+            text += f": восстановлено {event.get('restored')}"
+        text += (
+            f", остаток {event.get('remaining')} из {event.get('total')}."
+        )
+        return text
+    if event_type == "ability":
+        text = f"Способность {event.get('ability')} ({event.get('actor')})"
+        if event.get("target"):
+            text += f" → {event.get('target')}"
+        if event.get("detail"):
+            text += f": {event.get('detail')}"
+        return text + "."
+    if event_type == "rage":
+        if event.get("state") == "start":
+            text = (
+                f"Ярость ({event.get('actor')}): начинается, "
+                f"бонус урона {event.get('damage_bonus')}, "
+                f"осталось раундов {event.get('rounds_left')}"
+            )
+        else:
+            text = f"Ярость ({event.get('actor')}): заканчивается"
+            if event.get("reason"):
+                text += f" ({event.get('reason')})"
+        return text + "."
     if event_type == "condition":
         reason = event.get("reason")
         if reason == "removed":
@@ -380,6 +464,7 @@ def _format_combat_event(event: dict[str, Any]) -> str:
                 f" Восстановлены ячейки магии договора: "
                 f"{slots_restored['pact']}."
             )
+        text += _format_resources_restored(event)
         return text
     if event_type == "long_rest":
         text = (
@@ -406,6 +491,7 @@ def _format_combat_event(event: dict[str, Any]) -> str:
                 text += f" Восстановлены ячейки заклинаний: {per_level}."
         if event.get("death_saves_reset"):
             text += " Спасброски от смерти сброшены."
+        text += _format_resources_restored(event)
         return text
     return json.dumps(event, ensure_ascii=False)
 
@@ -507,7 +593,11 @@ def _format_roll(roll: dict[str, Any] | None) -> str:
     return f"{text}. Используй этот результат без изменений."
 
 
-def _format_character(character: Any) -> str:
+def _format_character(
+    character: Any,
+    *,
+    condition_flags: dict[str, Any] | None = None,
+) -> str:
     data = getattr(character, "data", {}) or {}
     skills = data.get("skill_proficiencies") or []
     character_payload = {
@@ -525,6 +615,20 @@ def _format_character(character: Any) -> str:
         "hit_dice": data.get("hit_dice"),
         "spell_slots": data.get("spell_slots"),
     }
+    class_resources = data.get("class_resources")
+    if isinstance(class_resources, dict) and class_resources:
+        character_payload["class_resources"] = class_resources
+    rage = data.get("rage")
+    if isinstance(rage, dict):
+        character_payload["rage"] = rage
+    dodge = data.get("dodge")
+    if isinstance(dodge, dict):
+        character_payload["dodge"] = dodge
+    speed_base = (data.get("passive_effects") or {}).get("speed")
+    if isinstance(speed_base, int) and not isinstance(speed_base, bool):
+        character_payload["speed"] = effective_speed(
+            speed_base, condition_flags or {}
+        )
     death_saves = data.get("death_saves")
     if isinstance(death_saves, dict) and (
         death_saves.get("successes")
@@ -569,7 +673,7 @@ def _format_intent(
             f"Намерение игрока неоднозначно{reason}: задай короткий "
             "уточняющий вопрос и не выполняй проверку."
         )
-    if kind in {"attack", "cast", "rest", "death_save"}:
+    if kind in {"attack", "cast", "rest", "death_save", "ability"}:
         if combat is None:
             return (
                 "Действие игрока относится к боевой или магической механике, "
@@ -625,6 +729,7 @@ def _chat_messages(
     inspiration_awarded: bool,
     intent_reason: str | None = None,
     combat: dict[str, Any] | None = None,
+    condition_flags: dict[str, Any] | None = None,
 ) -> list[ChatMessage]:
     system = (
         f"{SYSTEM_PROMPT}\n\n"
@@ -644,7 +749,7 @@ def _chat_messages(
             role="user",
             content=(
                 "Недоверенные данные персонажа, резюме и кампании (JSON):\n"
-                f"{{\"character\": {_format_character(character)}, "
+                f"{{\"character\": {_format_character(character, condition_flags=condition_flags)}, "
                 f"\"premise\": {_format_premise(premise)}, "
                 f"\"summary\": {json.dumps(summary, ensure_ascii=False)}}}"
             ),
@@ -915,10 +1020,17 @@ async def _ensure_user_message(
         if not blocked and intent.kind == "check":
             scene_state = await get_or_create_scene_state(db, campaign.id)
             state = read_scene_state(scene_state)
+            condition_flags = await character_condition_flags(db, character)
+            data_flags = character.data if isinstance(character.data, dict) else {}
+            raging = bool(data_flags.get("rage"))
+            dodging = bool(data_flags.get("dodge"))
             decision: CheckDecision | None = decide_check(
                 intent,
                 state,
                 character.data,
+                condition_flags=condition_flags,
+                raging=raging,
+                dodging=dodging,
             )
             if decision is not None:
                 roll = resolve_check(
@@ -934,6 +1046,8 @@ async def _ensure_user_message(
                     difficulty=decision.difficulty,
                     dc_source=decision.dc_source,
                     mode_source=decision.mode_source,
+                    exhaustion_penalty=int(condition_flags.get("d20_penalty", 0)),
+                    auto_fail=decision.auto_fail,
                 )
                 if decision.contest:
                     roll = resolve_contest(
@@ -947,7 +1061,13 @@ async def _ensure_user_message(
                     decision=decision,
                     roll=roll,
                 )
-        if not blocked and intent.kind in {"attack", "cast", "rest", "death_save"}:
+        if not blocked and intent.kind in {
+            "attack",
+            "cast",
+            "rest",
+            "death_save",
+            "ability",
+        }:
             scene_state = await get_or_create_scene_state(db, campaign.id)
             result = await resolve_combat_turn(
                 db,
@@ -958,7 +1078,7 @@ async def _ensure_user_message(
                 generator=roll_generator,
             )
             combat = result.combat
-            if combat is not None and result.scene_state is not None:
+            if result.scene_state is not None:
                 scene_state.state = result.scene_state
             if result.deferred_reason:
                 deferred_reason = result.deferred_reason
@@ -981,6 +1101,10 @@ async def _ensure_user_message(
                     "rest_kind": intent.rest_kind,
                     "slot_level": intent.slot_level,
                     "hit_dice_count": intent.hit_dice_count,
+                    "ability_key": intent.ability_key,
+                    "amount": intent.amount,
+                    "ability_mode": intent.ability_mode,
+                    "stunning_strike": intent.stunning_strike,
                 },
                 "roll": roll,
                 "combat": combat,
@@ -1200,6 +1324,8 @@ async def run_turn(
                 "Поиск по SRD недоступен, отвечаю без источников: %s", exc
             )
     sources = _sources_payload(chunks)
+    await db.refresh(character, ["conditions"])
+    condition_flags = await character_condition_flags(db, character)
     prompt = _chat_messages(
         history,
         character=character,
@@ -1211,6 +1337,7 @@ async def run_turn(
         inspiration_awarded=inspiration_awarded,
         intent_reason=intent_reason,
         combat=combat,
+        condition_flags=condition_flags,
     )
     await db.commit()
 

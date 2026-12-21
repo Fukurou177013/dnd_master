@@ -74,6 +74,61 @@ _Large Aberration, Lawful Evil_
 _**Tentacle.**_ _Melee Attack Roll:_ +9, reach 15 ft. _Hit:_ 12 (2d6 + 5) Bludgeoning damage. If the target is a Large or smaller creature, it has the Grappled condition (escape DC 14).
 
 _**Consume Memories.**_ _Intelligence Saving Throw:_ DC 16, one creature within 30 feet. _Failure:_ 10 (3d6) Psychic damage. _Success:_ Half damage.
+
+### Multi Wyrm
+
+_Large Dragon, Unaligned_
+
+- **AC** 17
+- **Initiative** +3
+- **HP** 100 (10d10 + 45)
+- **Speed** 40 ft., Fly 80 ft.
+
+|                  |   Str. |   Dex. |   Con. |   Int. |   Wis. |   Cha. |
+|------------------|--------|--------|--------|--------|--------|--------|
+| **Score**        |     19 |     10 |     19 |     12 |     12 |     12 |
+| **Modifier**     |     +4 |     +0 |     +4 |     +1 |     +1 |     +1 |
+| **Saving Throw** |     +7 |     +0 |     +7 |     +1 |     +4 |     +4 |
+
+- **Senses** Darkvision 60 ft.; Passive Perception 11
+- **Languages** Common
+- **CR** 5 (XP 1,800; PB +3)
+
+#### Actions
+
+_**Multiattack.**_ The wyrm makes three Rend attacks.
+
+_**Rend.**_ _Melee Attack Roll:_ +7, reach 5 ft. _Hit:_ 9 (2d4 + 4) Slashing damage.
+
+_**Breath Weapon (Recharge 5-6).**_ _Dexterity Saving Throw:_ DC 15, each creature in a 15-foot Cone. _Failure:_ 10 (3d6) Fire damage, and the target has the Prone condition. _Success:_ Half damage.
+
+_**Frightful Presence (3/Day).**_ _Wisdom Saving Throw:_ DC 13, each creature in a 30-foot-radius Sphere. _Failure:_ The target has the Frightened condition until the end of its next turn, at which point it repeats the save.
+
+_**Dominate (1/Day).**_ _Wisdom Saving Throw:_ DC 15, one creature. _Failure:_ The target has the Charmed condition and is under the caster's control.
+
+### Twin Wyrm
+
+_Large Dragon, Unaligned_
+
+- **AC** 17
+- **HP** 100 (10d10 + 45)
+- **Speed** 40 ft., Fly 80 ft.
+
+|                  |   Str. |   Dex. |   Con. |   Int. |   Wis. |   Cha. |
+|------------------|--------|--------|--------|--------|--------|--------|
+| **Score**        |     19 |     10 |     19 |     12 |     12 |     12 |
+| **Modifier**     |     +4 |     +0 |     +4 |     +1 |     +1 |     +1 |
+| **Saving Throw** |     +7 |     +0 |     +7 |     +1 |     +4 |     +4 |
+
+- **Senses** Darkvision 60 ft.; Passive Perception 11
+- **Languages** Common
+- **CR** 5 (XP 1,800; PB +3)
+
+#### Actions
+
+_**Multiattack.**_ The wyrm makes two Rend attacks. It can replace one attack with a use of Spellcasting.
+
+_**Rend.**_ _Melee Attack Roll:_ +7, reach 5 ft. _Hit:_ 9 (2d4 + 4) Slashing damage.
 """
 
 
@@ -110,7 +165,12 @@ async def register_and_login(client: AsyncClient, email: str) -> None:
 def test_parse_monsters_extracts_statblocks() -> None:
     rows = parse_monsters(STATBLOCK_MD, validate_complete=False)
     by_key = {row.key: row for row in rows}
-    assert set(by_key) == {"Goblin Warrior", "Mind Eater"}
+    assert set(by_key) == {
+        "Goblin Warrior",
+        "Mind Eater",
+        "Multi Wyrm",
+        "Twin Wyrm",
+    }
 
     goblin = by_key["Goblin Warrior"]
     assert goblin.properties["size"] == "Small"
@@ -197,6 +257,37 @@ def test_committed_monsters_file_is_canonical() -> None:
     assert aboleth["actions"][1]["attack_bonus"] == 9
     assert aboleth["actions"][2]["dc"] == 16
 
+    animated = by_key["Animated Armor"].properties
+    multiattack = next(
+        action
+        for action in animated["actions"]
+        if action["name"] == "Multiattack"
+    )
+    assert multiattack["kind"] == "multiattack"
+    assert multiattack["attacks"] == [{"name": "Slam", "count": 2}]
+
+    black = by_key["Adult Black Dragon"].properties
+    breath = next(
+        action for action in black["actions"] if action["name"] == "Acid Breath"
+    )
+    assert breath["recharge"] == [5, 6]
+
+    bronze = by_key["Adult Bronze Dragon"].properties
+    repulsion = next(
+        action
+        for action in bronze["actions"]
+        if action["name"] == "Repulsion Breath"
+    )
+    assert repulsion["conditions_on_fail"] == ["Prone"]
+
+    archmage = by_key["Archmage"].properties
+    misty = next(
+        action
+        for action in archmage["bonus_actions"]
+        if action["name"] == "Misty Step"
+    )
+    assert misty["uses_per_day"] == 3
+
 
 def test_write_and_read_monsters_roundtrip(tmp_path: Path) -> None:
     rows = parse_monsters(STATBLOCK_MD, validate_complete=False)
@@ -205,10 +296,40 @@ def test_write_and_read_monsters_roundtrip(tmp_path: Path) -> None:
     assert [row.key for row in restored] == [
         "Goblin Warrior",
         "Mind Eater",
+        "Multi Wyrm",
+        "Twin Wyrm",
     ]
     assert restored[0].chunk_key == rows[0].chunk_key
     with pytest.raises(ValueError):
         load_monsters_file(tmp_path / "missing")
+
+
+def test_multiattack_recharge_and_save_conditions_parsing() -> None:
+    rows = parse_monsters(STATBLOCK_MD, validate_complete=False)
+    by_key = {row.key: row for row in rows}
+    multi = by_key["Multi Wyrm"].properties["actions"]
+    multiattack = multi[0]
+    assert multiattack["kind"] == "multiattack"
+    assert multiattack["attacks"] == [{"name": "Rend", "count": 3}]
+
+    breath = next(a for a in multi if a["name"] == "Breath Weapon")
+    assert breath["recharge"] == [5, 6]
+    assert breath["kind"] == "save"
+    assert breath["conditions_on_fail"] == ["Prone"]
+
+    presence = next(a for a in multi if a["name"] == "Frightful Presence")
+    assert presence["uses_per_day"] == 3
+    assert "conditions_on_fail" not in presence
+
+    dominate = next(a for a in multi if a["name"] == "Dominate")
+    assert dominate["uses_per_day"] == 1
+    assert "conditions_on_fail" not in dominate
+
+    twin_actions = by_key["Twin Wyrm"].properties["actions"]
+    twin_multiattack = twin_actions[0]
+    assert "kind" not in twin_multiattack
+    assert "attacks" not in twin_multiattack
+    assert "Spellcasting" in twin_multiattack["text"]
 
 
 async def _restore_canonical(db_session) -> None:

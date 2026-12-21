@@ -673,6 +673,7 @@ async def test_derived_attacks_use_dexterity_for_finesse(
             "damage": "1d4 Piercing",
             "ability": "dexterity",
             "kind": "weapon",
+            "ranged": False,
             "catalog_item_id": str(dagger.id),
         }
     ]
@@ -745,6 +746,7 @@ async def test_spell_catalog_link_returns_details_and_attack(
             "damage": "1d10 Fire",
             "ability": "intelligence",
             "kind": "spell",
+            "ranged": True,
             "catalog_item_id": str(spell.id),
         }
     ]

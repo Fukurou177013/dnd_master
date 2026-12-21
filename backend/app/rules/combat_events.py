@@ -37,6 +37,7 @@ class AttackEvent:
     damage: tuple[DamageRoll, ...] = ()
     attack_name: str | None = None
     slot_level: int | None = None
+    exhaustion_penalty: int | None = None
 
     @property
     def type(self) -> str:
@@ -61,6 +62,8 @@ class AttackEvent:
             payload["action"] = self.attack_name
         if self.slot_level is not None:
             payload["slot_level"] = self.slot_level
+        if self.exhaustion_penalty is not None:
+            payload["exhaustion_penalty"] = self.exhaustion_penalty
         return payload
 
 
@@ -76,6 +79,7 @@ class SaveEvent:
     damage: tuple[DamageRoll, ...] = ()
     save_effect: str | None = None
     slot_level: int | None = None
+    action: str | None = None
 
     @property
     def type(self) -> str:
@@ -96,6 +100,85 @@ class SaveEvent:
         }
         if self.slot_level is not None:
             payload["slot_level"] = self.slot_level
+        if self.action is not None:
+            payload["action"] = self.action
+        return payload
+
+
+@dataclass(frozen=True)
+class ResourceEvent:
+    actor: str
+    resource: str
+    spent: int = 0
+    restored: int = 0
+    remaining: int = 0
+    total: int = 0
+
+    @property
+    def type(self) -> str:
+        return "resource"
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": self.type,
+            "actor": self.actor,
+            "resource": self.resource,
+            "remaining": self.remaining,
+            "total": self.total,
+        }
+        if self.spent:
+            payload["spent"] = self.spent
+        if self.restored:
+            payload["restored"] = self.restored
+        return payload
+
+
+@dataclass(frozen=True)
+class AbilityEvent:
+    actor: str
+    ability: str
+    target: str | None = None
+    detail: str | None = None
+
+    @property
+    def type(self) -> str:
+        return "ability"
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": self.type,
+            "actor": self.actor,
+            "ability": self.ability,
+        }
+        if self.target is not None:
+            payload["target"] = self.target
+        if self.detail is not None:
+            payload["detail"] = self.detail
+        return payload
+
+
+@dataclass(frozen=True)
+class RageEvent:
+    actor: str
+    state: str
+    rounds_left: int = 0
+    damage_bonus: int = 0
+    reason: str | None = None
+
+    @property
+    def type(self) -> str:
+        return "rage"
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": self.type,
+            "actor": self.actor,
+            "state": self.state,
+            "rounds_left": self.rounds_left,
+            "damage_bonus": self.damage_bonus,
+        }
+        if self.reason is not None:
+            payload["reason"] = self.reason
         return payload
 
 
@@ -321,6 +404,7 @@ class ShortRestEvent:
     hit_dice_spent: int
     hit_dice_remaining: int
     slots_restored: dict[str, int] | None = None
+    resources_restored: dict[str, int] | None = None
 
     @property
     def type(self) -> str:
@@ -337,6 +421,8 @@ class ShortRestEvent:
         }
         if self.slots_restored is not None:
             payload["slots_restored"] = dict(self.slots_restored)
+        if self.resources_restored is not None:
+            payload["resources_restored"] = dict(self.resources_restored)
         return payload
 
 
@@ -349,6 +435,7 @@ class LongRestEvent:
     temp_hp_removed: int
     hit_dice_restored: int | None = None
     slots_restored: dict[str, int] | None = None
+    resources_restored: dict[str, int] | None = None
     death_saves_reset: bool | None = None
 
     @property
@@ -368,6 +455,8 @@ class LongRestEvent:
             payload["hit_dice_restored"] = self.hit_dice_restored
         if self.slots_restored is not None:
             payload["slots_restored"] = dict(self.slots_restored)
+        if self.resources_restored is not None:
+            payload["resources_restored"] = dict(self.resources_restored)
         if self.death_saves_reset is not None:
             payload["death_saves_reset"] = self.death_saves_reset
         return payload

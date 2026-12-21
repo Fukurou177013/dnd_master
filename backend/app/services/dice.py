@@ -111,6 +111,8 @@ def resolve_check(
     difficulty: str | None = None,
     dc_source: str | None = None,
     mode_source: str | None = None,
+    exhaustion_penalty: int = 0,
+    auto_fail: bool = False,
 ) -> dict[str, Any]:
     ability_key = _canonical_ability(ability)
     check_kind = kind or ("tool" if tool else "skill" if skill else "ability")
@@ -165,6 +167,14 @@ def resolve_check(
 
     d20, dice = _roll_check_dice(generator, mode)
     total = d20 + modifier
+    if exhaustion_penalty:
+        if (
+            not isinstance(exhaustion_penalty, int)
+            or isinstance(exhaustion_penalty, bool)
+            or exhaustion_penalty < 0
+        ):
+            raise CharacterRulesError("Некорректный штраф истощения")
+        total -= exhaustion_penalty
     result: dict[str, Any] = {
         "kind": check_kind,
         "ability": ability_key,
@@ -177,9 +187,13 @@ def resolve_check(
         "proficient": proficient,
         "dc": dc,
         "total": total,
-        "success": total >= dc,
+        "success": (not auto_fail) and total >= dc,
         "mode": mode,
     }
+    if auto_fail:
+        result["auto_fail"] = True
+    if exhaustion_penalty:
+        result["exhaustion_penalty"] = exhaustion_penalty
     if label is not None:
         result["label"] = label
     if difficulty is not None:

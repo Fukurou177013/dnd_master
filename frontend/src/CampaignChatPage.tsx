@@ -67,12 +67,16 @@ function rollDiceText(roll: Roll): string {
     ? `DC ${roll.dc} (${difficultyLabel})`
     : `DC ${roll.dc}`;
   const modeText = modeLabel ? ` · ${modeLabel}` : "";
-  return `${diceText} ${signed(roll.modifier)} = ${roll.total} против ${dcText}${modeText}`;
+  const penaltyText = roll.exhaustion_penalty
+    ? ` · штраф истощения ${roll.exhaustion_penalty}`
+    : "";
+  return `${diceText} ${signed(roll.modifier)} = ${roll.total} против ${dcText}${modeText}${penaltyText}`;
 }
 
 function rollOutcomeText(roll: Roll): string {
   const contestText = roll.contest ? " · контест" : "";
-  return `${roll.success ? "Успех" : "Провал"}${roll.proficient ? " · владение" : ""}${contestText}`;
+  const autoFailText = roll.auto_fail ? " · авто-провал" : "";
+  return `${roll.success ? "Успех" : "Провал"}${roll.proficient ? " · владение" : ""}${contestText}${autoFailText}`;
 }
 
 function rollContestText(roll: Roll): string | null {
@@ -152,6 +156,43 @@ function slotsRestoredText(
   return ` Восстановлены ячейки заклинаний: ${perLevel}`;
 }
 
+const RESOURCE_LABELS: Record<string, string> = {
+  rages: "ярость",
+  bardic_inspiration: "вдохновение барда",
+  channel_divinity: "божественный канал",
+  second_wind: "второе дыхание",
+  focus_points: "очки фокуса",
+  lay_on_hands: "наложение рук",
+  sorcery_points: "очки чародейства",
+  magical_cunning: "магическая хитрость",
+};
+
+const ABILITY_LABELS: Record<string, string> = {
+  rage: "ярость",
+  rage_end: "завершение ярости",
+  dodge: "уклонение",
+  second_wind: "второе дыхание",
+  lay_on_hands: "наложение рук",
+  turn_undead: "изгнание нежити",
+  magical_cunning: "магическая хитрость",
+};
+
+function resourceLabel(resource: string | undefined): string {
+  return RESOURCE_LABELS[resource ?? ""] ?? resource ?? "ресурс";
+}
+
+function resourcesRestoredText(
+  restored: Record<string, number> | undefined,
+): string {
+  if (!restored || Object.keys(restored).length === 0) {
+    return "";
+  }
+  const perResource = Object.entries(restored)
+    .map(([resource, count]) => `${resourceLabel(resource)} — ${count}`)
+    .join(", ");
+  return `; классовые ресурсы: ${perResource}`;
+}
+
 function combatEventLines(event: CombatEvent): string[] {
   switch (event.type) {
     case "attack":
@@ -164,9 +205,12 @@ function combatEventLines(event: CombatEvent): string[] {
         event.target_ac !== null && event.target_ac !== undefined
           ? ` против AC ${event.target_ac}`
           : "";
+      const penalty = event.exhaustion_penalty
+        ? ` (штраф истощения ${event.exhaustion_penalty})`
+        : "";
       const damage = damageRollText(event.damage);
       return [
-        `${label}: ${event.attacker} → ${event.target}: d20 ${event.d20} ${signed(event.attack_bonus ?? 0)} = ${event.attack_total}${ac} — ${hit}${crit}` +
+        `${label}: ${event.attacker} → ${event.target}: d20 ${event.d20} ${signed(event.attack_bonus ?? 0)} = ${event.attack_total}${penalty}${ac} — ${hit}${crit}` +
           (damage ? `; урон ${damage}` : ""),
       ];
     }
@@ -177,8 +221,9 @@ function combatEventLines(event: CombatEvent): string[] {
         event.save_effect === "half" && event.success
           ? " (половина урона)"
           : "";
+      const actionLabel = event.action ? ` от «${event.action}»` : "";
       return [
-        `Спасбросок ${event.actor} (${event.ability}${slotLevelText(event.slot_level)}): d20 ${event.d20} ${signed(event.modifier ?? 0)} = ${event.total} против DC ${event.dc} — ${outcome}` +
+        `Спасбросок${actionLabel} ${event.actor} (${event.ability}${slotLevelText(event.slot_level)}): d20 ${event.d20} ${signed(event.modifier ?? 0)} = ${event.total} против DC ${event.dc} — ${outcome}` +
           (damage ? `; урон ${damage}` : "") +
           half,
       ];
@@ -248,7 +293,8 @@ function combatEventLines(event: CombatEvent): string[] {
     case "short_rest":
       return [
         `Короткий отдых: хиты ${event.hp_before} → ${event.hp_after}, костей хитов потрачено ${event.hit_dice_spent}, осталось ${event.hit_dice_remaining}` +
-          slotsRestoredText(event.slots_restored),
+          slotsRestoredText(event.slots_restored) +
+          resourcesRestoredText(event.resources_restored),
       ];
     case "long_rest": {
       const restored: string[] = [];
@@ -262,10 +308,43 @@ function combatEventLines(event: CombatEvent): string[] {
       if (event.death_saves_reset) {
         restored.push("спасброски от смерти сброшены");
       }
+      const resources = resourcesRestoredText(event.resources_restored).trim();
+      if (resources) {
+        restored.push(resources);
+      }
       return [
         `Долгий отдых: хиты ${event.hp_before} → ${event.hp_after}, кости хитов восстановлены, временные хиты сняты (${event.temp_hp_removed})` +
           (restored.length ? `; ${restored.join(", ")}` : ""),
       ];
+    }
+    case "resource": {
+      const label = resourceLabel(event.resource);
+      const parts: string[] = [];
+      if (event.spent) {
+        parts.push(`потрачено ${event.spent}`);
+      }
+      if (event.restored) {
+        parts.push(`восстановлено ${event.restored}`);
+      }
+      const change = parts.length ? `: ${parts.join(", ")}` : "";
+      return [
+        `${label} (${event.actor})${change} — осталось ${event.remaining} из ${event.total}`,
+      ];
+    }
+    case "ability": {
+      const label = ABILITY_LABELS[event.ability ?? ""] ?? event.ability ?? "способность";
+      const target = event.target ? ` → ${event.target}` : "";
+      const detail = event.detail ? `: ${event.detail}` : "";
+      return [`${label} (${event.actor})${target}${detail}`];
+    }
+    case "rage": {
+      if (event.state === "start") {
+        return [
+          `Ярость (${event.actor}): началась — бонус урона ${event.damage_bonus}, осталось раундов ${event.rounds_left}`,
+        ];
+      }
+      const reason = event.reason ? ` (${event.reason})` : "";
+      return [`Ярость (${event.actor}): закончилась${reason}`];
     }
     default:
       return [];

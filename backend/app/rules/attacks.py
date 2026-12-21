@@ -82,12 +82,15 @@ def derive_attacks(
             continue
         if properties.get("ranged"):
             ability: AbilityName = "dexterity"
+            ranged = True
         elif properties.get("finesse"):
             strength = _ability_modifier(character, "strength")
             dexterity = _ability_modifier(character, "dexterity")
             ability = "dexterity" if dexterity >= strength else "strength"
+            ranged = False
         else:
             ability = "strength"
+            ranged = False
         attacks.append(
             {
                 "name": item.name,
@@ -95,6 +98,7 @@ def derive_attacks(
                 "damage": damage,
                 "ability": ability,
                 "kind": "weapon",
+                "ranged": ranged,
                 "catalog_item_id": catalog.id,
             }
         )
@@ -124,6 +128,7 @@ def derive_attacks(
                 ),
                 "ability": spell_ability,
                 "kind": "spell",
+                "ranged": bool(properties.get("attack_type") == "ranged"),
                 "catalog_item_id": catalog.id,
             }
         )

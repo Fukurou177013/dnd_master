@@ -90,6 +90,77 @@ GENERIC_RULES_QUERY = (
 )
 _RULES_TERM_STOPWORDS = {"srd", "dnd", "npc", "gm", "dc", "ac", "hp"}
 
+ABILITY_RULES_QUERIES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\bярост\w*"),
+        (
+            "Rage barbarian feature, Strength checks and saving throws, "
+            "bonus damage, resistance to bludgeoning piercing slashing"
+        ),
+    ),
+    (
+        re.compile(r"\bвтор\w*\s+дыхани\w*"),
+        "Second Wind fighter feature, bonus action, regain hit points",
+    ),
+    (
+        re.compile(
+            r"\b(?:накладыва\w*|налаг\w*|налож\w*)\s+рук\w*"
+            r"|\bналожени\w*\s+рук\w*"
+        ),
+        "Lay on Hands paladin feature, healing pool of hit points",
+    ),
+    (
+        re.compile(
+            r"\b(?:божественн\w*\s+искр\w*|божественн\w*\s+канал\w*"
+            r"|изгнани\w*\s+нежити|изгоня\w*\s+нежит\w*)"
+        ),
+        (
+            "Channel Divinity cleric feature, Divine Spark, Turn Undead, "
+            "Undead, Wisdom saving throw, Frightened condition, "
+            "Incapacitated condition"
+        ),
+    ),
+    (
+        re.compile(
+            r"\b(?:шквал\w*\s+удар\w*|вихр\w*\s+удар\w*|оглуша\w*"
+            r"|оглуши\w*|оглушающ\w*|шаг\w*\s+ветр\w*"
+            r"|терпелив\w*\s+защит\w*|уклон\w*|очк\w*\s+фокус\w*)"
+        ),
+        (
+            "Focus Points monk feature, Flurry of Blows, Patient Defense, "
+            "Step of the Wind, Stunning Strike, Constitution saving throw, "
+            "Stunned condition"
+        ),
+    ),
+    (
+        re.compile(
+            r"\b(?:бардовск\w*\s+вдохновени\w*|вдохновля\w*)"
+        ),
+        "Bardic Inspiration bard feature, Bardic Die, bonus action",
+    ),
+    (
+        re.compile(r"\bмагическ\w*\s+хитрост\w*"),
+        "Magical Cunning warlock feature, Pact Magic spell slots",
+    ),
+    (
+        re.compile(r"\bячейк\w*\b.*\bочк\w*\b|\bочк\w*\b.*\bячейк\w*\b"),
+        (
+            "Sorcery Points sorcerer feature, Creating Spell Slots, "
+            "Converting a Spell Slot to Sorcery Points"
+        ),
+    ),
+)
+
+
+def ability_rules_query(text: str) -> str | None:
+    """Структурированный английский запрос по тексту активации способности."""
+    normalized = text.casefold().replace("ё", "е")
+    for pattern, query in ABILITY_RULES_QUERIES:
+        if pattern.search(normalized):
+            return query
+    return None
+
+
 _MECHANIC_HINT = re.compile(
     r"(?:"
     r"\b(?:касту|каста|касти|накладыва|заклинани|спелл)\w*"
@@ -106,6 +177,21 @@ _MECHANIC_HINT = re.compile(
     r"телосложени\w*|интеллект\w*|мудрост\w*|харизм\w*|навык\w*))"
     r"|\b(?:урон|урона|урону|уроном|уроне)\b"
     r"|\b(?:как\s+работает|по\s+правилам|что\s+говорит\s+srd)\b"
+    r"|\bярост\w*"
+    r"|\bвтор\w*\s+дыхани\w*"
+    r"|\bбожественн\w*"
+    r"|\b(?:изгнани\w*\s+нежити|изгоня\w*\s+нежит\w*)"
+    r"|\bочк\w*\s+фокус\w*"
+    r"|\b(?:шквал\w*|вихр\w*)\s+удар\w*"
+    r"|\bшаг\w*\s+ветр\w*"
+    r"|\b(?:бардовск\w*\s+вдохновени\w*|вдохновля\w*)"
+    r"|\bмагическ\w*\s+хитрост\w*"
+    r"|\b(?:оглуша\w*|оглуши\w*|оглушающ\w*)"
+    r"|\bтерпелив\w*\s+защит\w*"
+    r"|\bуклон\w*"
+    r"|\b(?:наложени\w*\s+рук\w*|накладыва\w*\s+рук\w*)"
+    r"|\b(?:созда\w*|конверт\w*|превращ\w*|обмен\w*|трачу|потрач\w*)"
+    r"\s+ячейк\w*"
     r")"
 )
 
@@ -120,6 +206,9 @@ def turn_rules_query(text: str, roll: dict[str, Any] | None) -> str | None:
     normalized = text.casefold().replace("ё", "е")
     if _MECHANIC_HINT.search(normalized) is None:
         return None
+    ability_query = ability_rules_query(text)
+    if ability_query is not None:
+        return ability_query
     terms: list[str] = []
     seen: set[str] = set()
     for match in _LATIN_TERMS.findall(text):

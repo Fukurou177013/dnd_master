@@ -387,6 +387,142 @@ def monster_best_attack(properties: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def monster_save_action(properties: dict[str, Any]) -> dict[str, Any] | None:
+    """Save-действие с уроном или простыми состояниями провала.
+
+    Приоритет: первое по порядку статблока действие с уроном, иначе первое
+    с conditions_on_fail."""
+    with_damage: dict[str, Any] | None = None
+    with_conditions: dict[str, Any] | None = None
+    for action in properties.get("actions") or []:
+        if not isinstance(action, dict) or action.get("kind") != "save":
+            continue
+        if with_damage is None and _damage_potential(
+            action.get("damage") or []
+        ) > 0:
+            with_damage = action
+        if (
+            with_conditions is None
+            and not (action.get("damage") or [])
+            and action.get("conditions_on_fail")
+        ):
+            with_conditions = action
+        if with_damage is not None and with_conditions is not None:
+            break
+    if with_damage is not None:
+        return with_damage
+    return with_conditions
+
+
+def _is_limited_action(action: dict[str, Any]) -> bool:
+    """Действие с ограничением: recharge-кубик или лимит (N/Day)."""
+    recharge = action.get("recharge")
+    if isinstance(recharge, list) and len(recharge) == 2:
+        return True
+    uses = action.get("uses_per_day")
+    return isinstance(uses, int) and not isinstance(uses, bool)
+
+
+def monster_action_candidates(
+    properties: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Кандидаты хода монстра в порядке политики.
+
+    1. Ограниченные save-действия (recharge/(N/Day)) — пробуются первыми:
+       бросок d6 и счётчик использования решают, доступно ли действие;
+       недоступно — fallback к атаке.
+    2. Структурированный Multiattack → последовательность атак (каждая
+       атака обязана существовать среди действий статблока).
+    3. Лучшая одиночная атака.
+    4. Save-действие без ограничений с уроном или простым
+       conditions_on_fail.
+    """
+    actions = [
+        action
+        for action in (properties.get("actions") or [])
+        if isinstance(action, dict)
+    ]
+    candidates: list[dict[str, Any]] = []
+    for action in actions:
+        if action.get("kind") == "save" and _is_limited_action(action):
+            candidates.append({"plan": "save", "action": action})
+    multiattack = next(
+        (
+            action
+            for action in actions
+            if action.get("kind") == "multiattack"
+        ),
+        None,
+    )
+    if multiattack is not None:
+        by_name = {
+            str(action.get("name", "")).casefold(): action for action in actions
+        }
+        sequence: list[dict[str, Any]] = []
+        resolved = True
+        for entry in multiattack.get("attacks") or []:
+            if not isinstance(entry, dict):
+                resolved = False
+                break
+            attack = by_name.get(str(entry.get("name", "")).casefold())
+            count = int(entry.get("count") or 1)
+            if attack is None or count < 1:
+                resolved = False
+                break
+            sequence.extend([attack] * count)
+        if resolved and sequence:
+            candidates.append({"plan": "attacks", "actions": sequence})
+    best = monster_best_attack(properties)
+    if best is not None:
+        candidates.append({"plan": "attack", "action": best})
+    save_action = monster_save_action(properties)
+    if save_action is not None and not _is_limited_action(save_action):
+        candidates.append({"plan": "save", "action": save_action})
+    return candidates
+
+
+def action_available(
+    action: dict[str, Any],
+    *,
+    recharge_value: int | None = None,
+    uses_left: int | None = None,
+) -> bool:
+    """Доступность действия: recharge-кубик и счётчик использований."""
+    recharge = action.get("recharge")
+    if isinstance(recharge, list) and len(recharge) == 2:
+        low = int(recharge[0])
+        high = int(recharge[1])
+        if recharge_value is None:
+            return False
+        if not low <= int(recharge_value) <= high:
+            return False
+    uses = action.get("uses_per_day")
+    if isinstance(uses, int) and not isinstance(uses, bool):
+        return uses_left is not None and int(uses_left) > 0
+    return True
+
+
+def creature_uses_from_statblock(
+    statblock: dict[str, Any],
+) -> dict[str, int]:
+    """Счётчики использований действий с (N/Day) на текущий бой."""
+    uses: dict[str, int] = {}
+    for action in statblock.get("actions") or []:
+        if not isinstance(action, dict):
+            continue
+        name = action.get("name")
+        per_day = action.get("uses_per_day")
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and isinstance(per_day, int)
+            and not isinstance(per_day, bool)
+            and per_day > 0
+        ):
+            uses[name.strip()] = per_day
+    return uses
+
+
 def creature_state_from_statblock(
     statblock: dict[str, Any],
     *,
@@ -405,6 +541,7 @@ def creature_state_from_statblock(
         "temp_hp": 0,
         "initiative_bonus": int(statblock.get("initiative", 0)),
         "conditions": {},
+        "uses_left": creature_uses_from_statblock(statblock),
     }
 
 
