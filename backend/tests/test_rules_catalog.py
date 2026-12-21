@@ -207,7 +207,8 @@ async def test_character_options_exposes_rules_catalog(
     assert "Wood Elf" in [item["key"] for item in options["subspecies"]]
     assert "Evoker" in [item["key"] for item in options["subclasses"]]
     assert "Alert" in [item["key"] for item in options["feats"]]
-    assert "Common" in options["languages"]
+    assert "languages" not in options
+    assert "Common" in options["language_rules"]["fixed"]
     assert options["language_rules"]["standard_choices"] == 2
     assert "Abyssal" not in options["language_rules"]["standard"]
     assert "Abyssal" in options["language_rules"]["rare"]

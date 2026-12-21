@@ -180,7 +180,6 @@ export interface CharacterOptions {
   subspecies: SubspeciesOption[];
   subclasses: SubclassOption[];
   feats: FeatOption[];
-  languages: string[];
   language_rules: LanguageRules;
   starting_equipment: StartingEquipmentOptions;
   skills: SkillOption[];

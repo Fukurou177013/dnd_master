@@ -181,39 +181,58 @@ function speciesOptionLabel(item: SpeciesOption): string {
   return `${item.name} (скорость ${item.speed} фт${darkvision})`;
 }
 
-function isFeatSelectable(
-  feat: FeatOption,
+interface FeatSelectionContext {
+  level: number;
+  bonusOriginFeat: boolean;
+  backgroundOriginFeat: string | null;
+  fightingStyleLevel: number | null;
+}
+
+function featSelectionContext(
   options: CharacterOptions,
   level: number,
   species: string,
   characterClass: string,
   background: string,
+): FeatSelectionContext {
+  const speciesOption = options.species.find((item) => item.name === species);
+  const backgroundOption = options.backgrounds.find(
+    (item) => item.name === background,
+  );
+  const classOption = options.classes.find(
+    (item) => item.name === characterClass,
+  );
+  return {
+    level,
+    bonusOriginFeat: Boolean(speciesOption?.bonus_origin_feat),
+    backgroundOriginFeat: backgroundOption?.origin_feat ?? null,
+    fightingStyleLevel: classOption?.fighting_style_level ?? null,
+  };
+}
+
+function isFeatSelectable(
+  feat: FeatOption,
+  context: FeatSelectionContext,
 ): boolean {
-  if (feat.level_requirement > level) {
+  if (feat.level_requirement > context.level) {
     return false;
   }
   if (feat.category === "Origin") {
-    const speciesOption = options.species.find((item) => item.name === species);
-    if (!speciesOption?.bonus_origin_feat) {
+    if (!context.bonusOriginFeat) {
       return false;
     }
-    const backgroundOption = options.backgrounds.find(
-      (item) => item.name === background,
-    );
-    if (backgroundOption?.origin_feat === feat.key && !feat.repeatable) {
+    if (
+      context.backgroundOriginFeat === feat.key &&
+      !feat.repeatable
+    ) {
       return false;
     }
     return true;
   }
   if (feat.category === "Fighting Style") {
-    const classOption = options.classes.find(
-      (item) => item.name === characterClass,
-    );
-    const styleLevel = classOption?.fighting_style_level;
     return (
-      styleLevel !== null &&
-      styleLevel !== undefined &&
-      level >= styleLevel
+      context.fightingStyleLevel !== null &&
+      context.level >= context.fightingStyleLevel
     );
   }
   return true;
@@ -399,15 +418,18 @@ export function CharacterForm({
   const subclassMinLevel = classSubclassLevels.length
     ? Math.min(...classSubclassLevels)
     : null;
+  const featContext = featSelectionContext(
+    options,
+    level,
+    species,
+    characterClass,
+    background,
+  );
+  const featByKey = new Map(
+    options.feats.map((item) => [item.key, item]),
+  );
   const featOptions = options.feats.filter((item) =>
-    isFeatSelectable(
-      item,
-      options,
-      level,
-      species,
-      characterClass,
-      background,
-    ),
+    isFeatSelectable(item, featContext),
   );
 
   const standardPickedCount = ABILITIES.filter(
@@ -535,20 +557,17 @@ export function CharacterForm({
     nextClass: string,
     nextBackground: string,
   ) {
+    const nextContext = featSelectionContext(
+      options,
+      nextLevel,
+      nextSpecies,
+      nextClass,
+      nextBackground,
+    );
     setFeats((previous) =>
       previous.filter((key) => {
-        const feat = options.feats.find((item) => item.key === key);
-        return (
-          !feat ||
-          isFeatSelectable(
-            feat,
-            options,
-            nextLevel,
-            nextSpecies,
-            nextClass,
-            nextBackground,
-          )
-        );
+        const feat = featByKey.get(key);
+        return !feat || isFeatSelectable(feat, nextContext);
       }),
     );
   }

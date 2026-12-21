@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any
 from app.rules.rules_catalog import (
     LANGUAGE_KEYS,
     RARE_LANGUAGE_KEYS,
-    STANDARD_LANGUAGE_KEYS,
     STANDARD_LANGUAGES,
 )
 
@@ -283,7 +282,6 @@ def character_options(rules: RulesIndex) -> dict[str, Any]:
             }
             for row in rules.list("feat")
         ],
-        "languages": list(STANDARD_LANGUAGES),
         "language_rules": {
             "fixed": ["Common"],
             "standard": [
@@ -605,11 +603,6 @@ def _validate_languages(
         for language in chosen
         if language.casefold() in RARE_LANGUAGE_KEYS
     ]
-    standard = [
-        language
-        for language in chosen
-        if language.casefold() in STANDARD_LANGUAGE_KEYS
-    ]
     max_choices = STANDARD_LANGUAGE_CHOICES + extra_choices
     if len(chosen) > max_choices:
         raise CharacterRulesError(
@@ -619,11 +612,6 @@ def _validate_languages(
         raise CharacterRulesError(
             "Редкие языки недоступны без соответствующей классовой "
             "особенности"
-        )
-    if len(standard) > STANDARD_LANGUAGE_CHOICES + extra_choices:
-        raise CharacterRulesError(
-            f"Можно выбрать не более {STANDARD_LANGUAGE_CHOICES} "
-            "стандартных языков"
         )
     return [*fixed, *chosen]
 
