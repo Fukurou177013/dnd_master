@@ -16,6 +16,7 @@ from app.models import (  # noqa: F401
     Campaign,
     CampaignMemory,
     CampaignMessage,
+    CampaignSceneState,
     CatalogItem,
     Character,
     RuleOption,

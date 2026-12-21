@@ -7,9 +7,16 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Campaign, CampaignMemory, CampaignMessage, Character
+from app.models import (
+    Campaign,
+    CampaignMemory,
+    CampaignMessage,
+    CampaignSceneState,
+    Character,
+)
 from app.models.campaign import EMPTY_SUMMARY
 from app.schemas.campaign import CampaignCreate
+from app.services.scene_state import default_scene_state
 
 
 class CharacterNotOwnedError(Exception):
@@ -64,6 +71,12 @@ async def create_campaign(
     try:
         db.add(campaign)
         await db.flush()
+        db.add(
+            CampaignSceneState(
+                campaign_id=campaign.id,
+                state=default_scene_state(),
+            )
+        )
         db.add(
             CampaignMessage(
                 campaign_id=campaign.id,

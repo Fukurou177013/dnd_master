@@ -13,6 +13,7 @@ from app.models import (  # noqa: F401
     Campaign,
     CampaignMemory,
     CampaignMessage,
+    CampaignSceneState,
     Character,
     RuleOption,
     SrdChunk,

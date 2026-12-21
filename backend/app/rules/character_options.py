@@ -792,11 +792,16 @@ def build_character_values(
         "feats": feat_keys,
     }
 
+    passive_skills = {
+        skill: 10 + modifier for skill, modifier in skill_modifiers.items()
+    }
+
     data.pop("skills", None)
     data.pop("rule_selections", None)
     data.pop("rule_options", None)
     data.pop("currency", None)
     data.pop("passive_effects", None)
+    data.pop("passive_skills", None)
     data["rule_options"] = {
         "species": species,
         "subspecies": subspecies_key,
@@ -813,7 +818,8 @@ def build_character_values(
             "ability_modifiers": modifiers,
             "proficiency_bonus": proficiency,
             "initiative": modifiers["dexterity"],
-            "passive_perception": 10 + skill_modifiers["Perception"],
+            "passive_perception": passive_skills["Perception"],
+            "passive_skills": passive_skills,
             "skill_proficiencies": skill_proficiencies,
             "skill_modifiers": skill_modifiers,
             "saving_throws": saving_throws,

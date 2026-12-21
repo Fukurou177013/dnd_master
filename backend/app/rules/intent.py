@@ -6,36 +6,309 @@ from typing import Literal
 
 from app.rules.character_options import SKILL_ABILITIES
 
-SEARCH_DC = 15
+IntentKind = Literal["check", "passive", "ambiguous", "mechanic_deferred"]
 
-IntentKind = Literal["passive", "check", "ambiguous"]
+SKILL_CATEGORIES: dict[str, str] = {
+    "Acrobatics": "physical",
+    "Animal Handling": "social",
+    "Arcana": "investigative",
+    "Athletics": "physical",
+    "Deception": "social",
+    "History": "investigative",
+    "Insight": "investigative",
+    "Intimidation": "social",
+    "Investigation": "investigative",
+    "Medicine": "investigative",
+    "Nature": "investigative",
+    "Perception": "investigative",
+    "Performance": "social",
+    "Persuasion": "social",
+    "Religion": "investigative",
+    "Sleight of Hand": "physical",
+    "Stealth": "physical",
+    "Survival": "investigative",
+}
+
+ABILITY_CATEGORIES: dict[str, str] = {
+    "strength": "physical",
+    "dexterity": "physical",
+    "constitution": "physical",
+    "intelligence": "investigative",
+    "wisdom": "investigative",
+    "charisma": "social",
+}
+
+TOOL_ABILITIES: dict[str, str] = {
+    "Thieves' Tools": "dexterity",
+    "Herbalism Kit": "wisdom",
+    "Calligrapher's Supplies": "dexterity",
+}
+
+TOOL_SKILLS: dict[str, str] = {
+    "Thieves' Tools": "Sleight of Hand",
+    "Herbalism Kit": "Medicine",
+}
+
+TOOL_CATEGORIES: dict[str, str] = {
+    "Thieves' Tools": "physical",
+    "Herbalism Kit": "investigative",
+    "Calligrapher's Supplies": "investigative",
+}
 
 
 @dataclass(frozen=True)
-class SearchIntent:
+class TurnIntent:
     kind: IntentKind
     ability: str | None = None
     skill: str | None = None
-    dc: int = SEARCH_DC
+    tool: str | None = None
+    category: str | None = None
+    check_key: str | None = None
+    contest: bool = False
+    ambiguous_reason: str | None = None
 
 
-_INVESTIGATION = re.compile(
+_ABILITY_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("strength", re.compile(r"\bсил(?:а|ы|е|у|ой|ою)?\b")),
+    ("dexterity", re.compile(r"\bловкост\w*")),
+    ("constitution", re.compile(r"\bтелосложени\w*")),
+    ("intelligence", re.compile(r"\bинтеллект\w*")),
+    ("wisdom", re.compile(r"\bмудрост\w*")),
+    ("charisma", re.compile(r"\bхаризм\w*")),
+)
+
+_SKILL_NAME_PATTERNS: dict[str, re.Pattern[str]] = {
+    "Acrobatics": re.compile(r"\bакробатик\w*"),
+    "Animal Handling": re.compile(
+        r"\b(?:обращени\w*\s+с\s+животн\w*|уход\w*\s+за\s+животн\w*)"
+    ),
+    "Arcana": re.compile(r"\b(?:аркан\w*|магическ\w*\s+знани\w*)"),
+    "Athletics": re.compile(r"\bатлетик\w*"),
+    "Deception": re.compile(r"\bобман\w*"),
+    "History": re.compile(r"\bистори\w*"),
+    "Insight": re.compile(r"\bпроницательност\w*"),
+    "Intimidation": re.compile(r"\bзапугивани\w*"),
+    "Investigation": re.compile(r"\b(?:расследовани\w*|исследовани\w*)"),
+    "Medicine": re.compile(r"\bмедицин\w*"),
+    "Nature": re.compile(r"\bприрод\w*"),
+    "Perception": re.compile(r"\bвосприяти\w*"),
+    "Performance": re.compile(r"\bвыступлени\w*"),
+    "Persuasion": re.compile(r"\bубеждени\w*"),
+    "Religion": re.compile(r"\bрелиги\w*"),
+    "Sleight of Hand": re.compile(r"\bловкост\w*\s+рук"),
+    "Stealth": re.compile(r"\bскрытност\w*"),
+    "Survival": re.compile(r"\bвыживани\w*"),
+}
+
+_SKILL_ACTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "Acrobatics": re.compile(
+        r"\b(?:акробат\w*|кувыр\w*|сальто|балансир\w*|"
+        r"удерж\w*\s+равновеси\w*)"
+    ),
+    "Animal Handling": re.compile(
+        r"\b(?:обраща\w*\s+с\s+животн\w*|"
+        r"успоко\w*\s+(?:животн|лошад|собак|звер)\w*|"
+        r"прируч\w*|объезжа\w*|"
+        r"управля\w*\s+(?:лошад|повозк|животн)\w*|наезднич\w*)"
+    ),
+    "Arcana": re.compile(
+        r"\b(?:аркан\w*|магическ\w*\s+(?:знани|свойств|природ)\w*|"
+        r"опозна\w*\s+(?:заклин|артефакт|магическ)\w*|"
+        r"маги\w*\s+знани\w*)"
+    ),
+    "Athletics": re.compile(
+        r"\b(?:атлет\w*|взбира\w*|залез\w*|вскарабк\w*|карабк\w*|"
+        r"перепрыг\w*|прыга\w*|прыж\w*|плыв\w*|плава\w*|подтяг\w*|"
+        r"толка\w*|затаскива\w*|"
+        r"поднима\w*\s+(?:тяжел|груз|сундук|валун|бревн)\w*)"
+    ),
+    "History": re.compile(
+        r"\b(?:вспомина\w*|припомина\w*)\s+(?:истор|событ|легенд)\w*"
+        r"|\bзнани\w*\s+(?:по\s+)?истори\w*"
+    ),
+    "Insight": re.compile(
+        r"\b(?:проницательност\w*|интуици\w*|"
+        r"чувств\w*\s+намерен\w*|"
+        r"понят\w*\s+(?:его|ее|их)?\s*намерен\w*|"
+        r"раскуси\w*|правду\s+ли\s+говорит)"
+    ),
+    "Investigation": re.compile(
+        r"(?:"
+        r"\b(?:ищ|поищ|поиск)\w*\s+"
+        r"(?:след|улик|тайник|потай|скрыт|ловушк|секрет|ход)\w*"
+        r"|\b(?:обыскива|обшарива|прочесыва)\w*"
+        r"|\bосматрива\w*\s+"
+        r"(?:труп|тело|останк|вещ|карман|сундук|ящик)\w*"
+        r"|\b(?:изуча|проверя)\w*\s+(?:след|улик)\w*"
+        r"|\bисслед\w*\s+(?:место|комнат|сундук|тело|зону|помещен)\w*"
+        r"|\bпроверк\w*\s+(?:след|улик)\w*"
+        r"|\bроюсь\b"
+        r")"
+    ),
+    "Medicine": re.compile(
+        r"\b(?:медицин\w*|перевяз\w*|перевяза\w*|стабилизир\w*|"
+        r"диагност\w*|"
+        r"леч\w*\s+(?:ран|больн|союзник)\w*|"
+        r"определ\w*\s+причин\w*\s+смерт\w*|"
+        r"осматрива\w*\s+ран\w*)"
+    ),
+    "Nature": re.compile(
+        r"\b(?:определ\w*\s+(?:растен|животн|погод)\w*|"
+        r"знани\w*\s+о\s+природ\w*|"
+        r"распозна\w*\s+(?:растен|животн)\w*|травовед\w*)"
+    ),
+    "Perception": re.compile(
+        r"(?:"
+        r"\bприслушива\w*|\bвслушива\w*|\bпринюхива\w*"
+        r"|\bвысматрива\w*|\bвглядыва\w*"
+        r"|\bищ\w*\s+(?:взгляд|глазами|кого|что-то|что то)\w*"
+        r"|\bвосприят\w*"
+        r")"
+    ),
+    "Performance": re.compile(
+        r"\b(?:выступа\w*|выступлен\w*|"
+        r"игра\w*\s+на\s+(?:лютн|арф|флейт|скрипк|инструмент|музык)\w*|"
+        r"пою\b|танц\w*|представлен\w*|"
+        r"разыгрыва\w*\s+сцен\w*|"
+        r"исполня\w*\s+(?:песн|танец|музык|баллад)\w*|"
+        r"спо\w*\s+(?:песн|баллад)\w*)"
+    ),
+    "Religion": re.compile(
+        r"\b(?:молитв\w*|обряд\w*|"
+        r"знани\w*\s+о\s+(?:бог|божеств|религи)\w*|"
+        r"распозна\w*\s+(?:символ|обряд)\w*\s+веры|"
+        r"символ\w*\s+веры\b)"
+    ),
+    "Sleight of Hand": re.compile(
+        r"\b(?:ловкост\w*\s+рук|обкрад\w*|"
+        r"среза\w*\s+(?:кошел|мешок)\w*|"
+        r"вытащ\w*\s+(?:кошел|мешок|предмет)\w*|"
+        r"подмен\w*\s+предмет\w*|"
+        r"фокус\w*\s+(?:с\s+)?(?:карт|монет|предмет)\w*|"
+        r"спрят\w*\s+предмет\s+в\s+руке)"
+    ),
+    "Stealth": re.compile(
+        r"\b(?:скрытн\w*|стелс\w*|"
+        r"пряч\w*(?:ся|сь)|спрят\w*(?:ся|сь)|скрыва\w*(?:ся|сь)|"
+        r"крад\w*ся|подкрад\w*ся|незаметн\w*|"
+        r"пробрат\w*ся\s+(?:тихо|незаметно)|"
+        r"тихо\s+(?:подойт|пробрат|двигат)\w*)"
+    ),
+    "Survival": re.compile(
+        r"\b(?:выживан\w*|выслеж\w*|отследи\w*|следопыт\w*|"
+        r"ориентир\w*|разби\w*\s+лагер\w*|развести\s+огон\w*|"
+        r"собира\w*\s+(?:ягод|гриб|пищ|трав)\w*|охот\w*|"
+        r"найти\s+дорог\w*|выбрать\s+маршрут\w*)"
+    ),
+}
+
+_HIDE_ACTION = re.compile(
+    r"\b(?:пряч\w*(?:ся|сь)|спрят\w*(?:ся|сь)|скрыва\w*(?:ся|сь)|"
+    r"действи\w*\s+скрыт\w*|скрыт\w*\s+действи\w*)\b"
+)
+
+_TOOL_ALIASES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Thieves' Tools",
+        re.compile(
+            r"\b(?:отмычк\w*|воровск\w*\s+инструмент\w*|"
+            r"взлом\w*\s+замк\w*|вскры\w*\s+замк\w*|взламыва\w*)"
+        ),
+    ),
+    (
+        "Herbalism Kit",
+        re.compile(
+            r"\b(?:набор\w*\s+травник\w*|травнич\w*|зельевар\w*)"
+        ),
+    ),
+    (
+        "Calligrapher's Supplies",
+        re.compile(
+            r"\b(?:каллиграф\w*|писч\w*\s+принадлежност\w*|"
+            r"письменн\w*\s+принадлежност\w*)"
+        ),
+    ),
+)
+
+_SOCIAL_ATTEMPT = re.compile(
+    r"\b(?:хочу|хочется|пытаюсь|попробую|попытаюсь|собираюсь|решаю|"
+    r"начинаю|попытка|попытаться|попробовать|буду)\b"
+)
+
+_SOCIAL_ACTIVE_FORMS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Intimidation",
+        re.compile(
+            r"\b(?:запугиваю|угрожаю|грожу|пугаю|напугаю|"
+            r"припугиваю|устрашаю)\b"
+        ),
+    ),
+    (
+        "Persuasion",
+        re.compile(
+            r"\b(?:убеждаю|уговариваю|склоняю|увещеваю|"
+            r"дипломатничаю|торгуюсь)\b"
+        ),
+    ),
+    (
+        "Deception",
+        re.compile(
+            r"\b(?:обманываю|притворяюсь|лгу|вру|блефую|"
+            r"ввожу\s+в\s+заблуждение)\b"
+        ),
+    ),
+)
+
+_SOCIAL_INFINITIVE_FORMS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Intimidation",
+        re.compile(
+            r"\b(?:запугать|запугивать|припугнуть|напугать|угрожать|"
+            r"пригрозить|пугать|грозить|устрашить|устрашать)\b"
+        ),
+    ),
+    (
+        "Persuasion",
+        re.compile(
+            r"\b(?:убедить|убеждать|уговорить|уговаривать|склонить|"
+            r"склонять|увещевать|подкупить)\b"
+        ),
+    ),
+    (
+        "Deception",
+        re.compile(
+            r"\b(?:обмануть|обманывать|соврать|солгать|притвориться|"
+            r"притворяться|сблефовать)\b"
+        ),
+    ),
+)
+
+_EXPLICIT_SAVE = re.compile(r"\bспасброс\w*")
+
+_EXPLICIT_CHECK_CONTEXT = re.compile(
     r"(?:"
-    r"\b(?:ищ|поищ|поиск)\w*\s+"
-    r"(?:след|улик|тайник|потай|скрыт|ловушк|секрет|ход)\w*"
-    r"|\b(?:обыскива|обшарива|прочесыва)\w*"
-    r"|\bосматрива\w*\s+(?:труп|тело|останк|вещ|карман|сундук|ящик)\w*"
-    r"|\b(?:изуча|проверя)\w*\s+(?:след|улик)\w*"
-    r"|\bроюсь\b"
+    r"\b(?:броса\w*|кида\w*|дела\w*|выполня\w*|прохожу|проходить|провожу)"
+    r"\s+(?:проверк\w*|бросок\w*)"
+    r"|\bпроверк\w*\s+(?:навык\w*|характеристик\w*|на\s+\w+|[а-я][а-я-]*)"
     r")"
 )
 
-_PERCEPTION = re.compile(
+_AMBIGUOUS = re.compile(
     r"(?:"
-    r"\bприслушива\w*|\bвслушива\w*|\bпринюхива\w*"
-    r"|\bвысматрива\w*|\bвглядыва\w*"
-    r"|\bищ\w*\s+(?:взгляд|глазами|кого|что-то|что то)\w*"
+    r"\b(?:ищу|ищ|поищу)\s*[.!?…]*$"
+    r"|\bосматриваю\s*(?:$|[.,!?])"
     r")"
+)
+
+_COMBAT = re.compile(
+    r"\b(?:атак\w*|бью|ударя\w*|удар\w*|напада\w*|стреля\w*|"
+    r"выстрел\w*|замахива\w*|рублю|режу|колю|прокалыва\w*|"
+    r"убива\w*|добива\w*|инициатив\w*|бросков?\s+атаки)\b"
+)
+
+_MAGIC = re.compile(
+    r"\b(?:касту\w*|кастую|накладыва\w*|заклинани\w*|спелл\w*|"
+    r"чаро\w*|колдую|призыва\w*|бонусн\w*\s+действи\w*|реакци\w*)\b"
 )
 
 _PASSIVE = re.compile(
@@ -51,68 +324,108 @@ _PASSIVE = re.compile(
     r")"
 )
 
-_AMBIGUOUS = re.compile(
-    r"(?:"
-    r"\b(?:ищу|ищ|поищу)\s*[.!?…]*$"
-    r"|\bосматриваю\s*(?:$|[.,!?])"
-    r")"
-)
-
-_SOCIAL_ATTEMPT = re.compile(
-    r"\b(?:хочу|хочется|пытаюсь|попробую|попытаюсь|собираюсь|решаю|"
-    r"начинаю|попытка|попытаться|попробовать)\b"
-)
-
-_SOCIAL_ACTIVE_FORMS = (
-    (
-        "Intimidation",
-        re.compile(r"\b(?:запугиваю|угрожаю|грожу|пугаю|напугаю)\b"),
-    ),
-    (
-        "Persuasion",
-        re.compile(r"\b(?:убеждаю|уговариваю|склоняю|увещеваю)\b"),
-    ),
-    (
-        "Deception",
-        re.compile(r"\b(?:обманываю|притворяюсь|лгу|вру)\b"),
-    ),
-)
-
-_SOCIAL_INFINITIVE_FORMS = (
-    (
-        "Intimidation",
-        re.compile(
-            r"\b(?:запугать|запугивать|припугнуть|напугать|угрожать|"
-            r"пригрозить|пугать|грозить)\b"
-        ),
-    ),
-    (
-        "Persuasion",
-        re.compile(
-            r"\b(?:убедить|убеждать|уговорить|уговаривать|склонить|"
-            r"склонять|увещевать)\b"
-        ),
-    ),
-    (
-        "Deception",
-        re.compile(
-            r"\b(?:обмануть|обманывать|соврать|солгать|притвориться|"
-            r"притворяться)\b"
-        ),
-    ),
-)
-
 
 def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.casefold().replace("ё", "е")).strip()
 
 
-def _skill_check(skill: str) -> SearchIntent:
-    return SearchIntent(
+def _check_intent(
+    *,
+    ability: str | None = None,
+    skill: str | None = None,
+    tool: str | None = None,
+    category: str | None = None,
+    check_key: str | None = None,
+    contest: bool = False,
+) -> TurnIntent:
+    if skill is not None:
+        ability = SKILL_ABILITIES[skill]
+        category = category or SKILL_CATEGORIES.get(skill)
+        check_key = check_key or f"skill:{skill}"
+    elif tool is not None:
+        ability = ability or TOOL_ABILITIES.get(tool, "dexterity")
+        category = category or TOOL_CATEGORIES.get(tool, "physical")
+        check_key = check_key or f"tool:{tool}"
+    elif ability is not None:
+        category = category or ABILITY_CATEGORIES.get(ability)
+        check_key = check_key or f"ability:{ability}"
+    return TurnIntent(
         kind="check",
-        ability=SKILL_ABILITIES[skill],
+        ability=ability,
         skill=skill,
+        tool=tool,
+        category=category,
+        check_key=check_key,
+        contest=contest,
     )
+
+
+def _detect_save(normalized: str) -> TurnIntent | None:
+    if _EXPLICIT_SAVE.search(normalized) is None:
+        return None
+    abilities = [
+        ability
+        for ability, pattern in _ABILITY_WORDS
+        if pattern.search(normalized)
+    ]
+    unique = list(dict.fromkeys(abilities))
+    if len(unique) == 1:
+        ability = unique[0]
+        return _check_intent(
+            ability=ability,
+            check_key=f"save:{ability}",
+            category=ABILITY_CATEGORIES.get(ability),
+        )
+    if not unique:
+        return TurnIntent(
+            kind="ambiguous",
+            ambiguous_reason="не указано, какой спасбросок требуется",
+        )
+    return TurnIntent(
+        kind="ambiguous",
+        ambiguous_reason="указано несколько спасбросков",
+    )
+
+
+def _detect_tools(
+    normalized: str,
+    character_data: dict | None,
+) -> list[str]:
+    tools: list[str] = []
+    for tool, pattern in _TOOL_ALIASES:
+        if pattern.search(normalized) and tool not in tools:
+            tools.append(tool)
+    if isinstance(character_data, dict):
+        passive_effects = character_data.get("passive_effects") or {}
+        for raw_tool in passive_effects.get("tool_proficiencies") or []:
+            if not isinstance(raw_tool, str):
+                continue
+            tool = raw_tool.strip()
+            if (
+                not tool
+                or tool.casefold() == "none"
+                or tool.casefold().startswith("choose")
+            ):
+                continue
+            if tool not in tools and tool.casefold() in normalized:
+                tools.append(tool)
+    return tools
+
+
+def _detect_skills_from_names(normalized: str) -> list[str]:
+    return [
+        skill
+        for skill, pattern in _SKILL_NAME_PATTERNS.items()
+        if pattern.search(normalized)
+    ]
+
+
+def _detect_abilities(normalized: str) -> list[str]:
+    return [
+        ability
+        for ability, pattern in _ABILITY_WORDS
+        if pattern.search(normalized)
+    ]
 
 
 def _detect_social(normalized: str) -> str | None:
@@ -127,17 +440,167 @@ def _detect_social(normalized: str) -> str | None:
     return None
 
 
-def detect_search_intent(text: str) -> SearchIntent:
+def _detect_explicit_check(
+    normalized: str,
+    character_data: dict | None,
+) -> TurnIntent | None:
+    if _EXPLICIT_CHECK_CONTEXT.search(normalized) is None:
+        return None
+    skills = list(dict.fromkeys(_detect_skills_from_names(normalized)))
+    tools = list(dict.fromkeys(_detect_tools(normalized, character_data)))
+    abilities = list(dict.fromkeys(_detect_abilities(normalized)))
+
+    if len(skills) == 1:
+        ability = SKILL_ABILITIES[skills[0]]
+        abilities = [item for item in abilities if item != ability]
+        if tools:
+            return TurnIntent(
+                kind="ambiguous",
+                ambiguous_reason="несколько возможных проверок",
+            )
+        if abilities:
+            return TurnIntent(
+                kind="ambiguous",
+                ambiguous_reason="несколько возможных проверок",
+            )
+        return _check_intent(skill=skills[0])
+    if len(skills) > 1:
+        return TurnIntent(
+            kind="ambiguous",
+            ambiguous_reason="несколько возможных проверок",
+        )
+    if tools:
+        if len(tools) > 1 or abilities:
+            return TurnIntent(
+                kind="ambiguous",
+                ambiguous_reason="несколько возможных проверок",
+            )
+        tool = tools[0]
+        return _check_intent(
+            tool=tool,
+            ability=TOOL_ABILITIES.get(tool, "dexterity"),
+        )
+    if len(abilities) == 1:
+        ability = abilities[0]
+        return _check_intent(
+            ability=ability,
+            check_key=f"ability:{ability}",
+            category=ABILITY_CATEGORIES.get(ability),
+        )
+    if len(abilities) > 1:
+        return TurnIntent(
+            kind="ambiguous",
+            ambiguous_reason="несколько возможных проверок",
+        )
+    return None
+
+
+def _detect_action_checks(
+    normalized: str,
+    character_data: dict | None,
+) -> tuple[list[TurnIntent], bool]:
+    intents: list[TurnIntent] = []
+    hide_matches = _HIDE_ACTION.search(normalized) is not None
+    for skill, pattern in _SKILL_ACTION_PATTERNS.items():
+        if pattern.search(normalized) is None:
+            continue
+        if skill == "Stealth" and hide_matches:
+            continue
+        if skill in {"Investigation", "Perception"}:
+            key = "action:search_hidden"
+        else:
+            key = f"skill:{skill}"
+        intents.append(_check_intent(skill=skill, check_key=key))
+    if hide_matches:
+        intents.append(
+            _check_intent(
+                skill="Stealth",
+                check_key="action:hide",
+                contest=True,
+            )
+        )
+    social = _detect_social(normalized)
+    if social is not None:
+        intents.append(_check_intent(skill=social))
+    tools = list(dict.fromkeys(_detect_tools(normalized, character_data)))
+    for tool in tools:
+        intents.append(_check_intent(tool=tool))
+    return intents, hide_matches
+
+
+def _unique_check_intents(intents: list[TurnIntent]) -> list[TurnIntent]:
+    unique: dict[tuple, TurnIntent] = {}
+    for intent in intents:
+        key = (
+            intent.check_key,
+            intent.skill,
+            intent.tool,
+            intent.ability,
+        )
+        unique.setdefault(key, intent)
+    return list(unique.values())
+
+
+def detect_turn_intent(
+    text: str,
+    character_data: dict | None = None,
+) -> TurnIntent:
     normalized = _normalize(text)
-    if _INVESTIGATION.search(normalized):
-        return _skill_check("Investigation")
-    if _PERCEPTION.search(normalized):
-        return _skill_check("Perception")
-    social_skill = _detect_social(normalized)
-    if social_skill is not None:
-        return _skill_check(social_skill)
-    if _PASSIVE.search(normalized):
-        return SearchIntent(kind="passive")
+    if not normalized:
+        return TurnIntent(kind="passive")
+
+    save_intent = _detect_save(normalized)
+    if save_intent is not None:
+        return save_intent
+
+    explicit = _detect_explicit_check(normalized, character_data)
+    if explicit is not None:
+        return explicit
+
+    action_intents, _ = _detect_action_checks(
+        normalized,
+        character_data,
+    )
+    action_intents = _unique_check_intents(action_intents)
+    if len(action_intents) > 1:
+        skills = {intent.skill for intent in action_intents if intent.skill}
+        tools = {intent.tool for intent in action_intents if intent.tool}
+        if len(skills) == 1 and len(tools) == 1:
+            skill = next(iter(skills))
+            tool = next(iter(tools))
+            if TOOL_SKILLS.get(tool) == skill:
+                tool_intent = next(
+                    intent for intent in action_intents if intent.tool
+                )
+                return tool_intent
+        return TurnIntent(
+            kind="ambiguous",
+            ambiguous_reason="несколько возможных проверок",
+        )
+    if len(action_intents) == 1:
+        return action_intents[0]
+
+    if _COMBAT.search(normalized):
+        return TurnIntent(
+            kind="mechanic_deferred",
+            category="combat",
+            ambiguous_reason="боевая механика пока не реализована",
+        )
+    if _MAGIC.search(normalized):
+        return TurnIntent(
+            kind="mechanic_deferred",
+            category="magic",
+            ambiguous_reason="магическая механика пока не реализована",
+        )
     if _AMBIGUOUS.search(normalized):
-        return SearchIntent(kind="ambiguous")
-    return SearchIntent(kind="passive")
+        return TurnIntent(
+            kind="ambiguous",
+            ambiguous_reason="не уточнено, что именно искать",
+        )
+    if _PASSIVE.search(normalized):
+        return TurnIntent(kind="passive")
+    return TurnIntent(kind="passive")
+
+
+def detect_search_intent(text: str) -> TurnIntent:
+    return detect_turn_intent(text)

@@ -31,16 +31,61 @@ function signed(value: number): string {
 
 const LOG_EXPORT_LIMIT = 500;
 
+const DIFFICULTY_LABELS: Record<string, string> = {
+  very_easy: "очень лёгкая",
+  easy: "лёгкая",
+  medium: "средняя",
+  hard: "сложная",
+  very_hard: "очень сложная",
+};
+
+const MODE_LABELS: Record<string, string> = {
+  advantage: "преимущество",
+  disadvantage: "помеха",
+};
+
 function rollTitle(roll: Roll): string {
+  if (roll.label) {
+    return roll.label;
+  }
   return `${roll.ability_label}${roll.skill ? ` · ${roll.skill}` : ""}`;
 }
 
 function rollDiceText(roll: Roll): string {
-  return `d20 ${roll.d20} ${signed(roll.modifier)} = ${roll.total} против DC ${roll.dc}`;
+  const modeLabel =
+    roll.mode && roll.mode !== "normal" ? MODE_LABELS[roll.mode] : undefined;
+  const diceText =
+    roll.dice && roll.dice.length > 1
+      ? `2d20 [${roll.dice.join(", ")}] → ${roll.d20}`
+      : `d20 ${roll.d20}`;
+  const difficultyLabel = roll.difficulty
+    ? DIFFICULTY_LABELS[roll.difficulty]
+    : undefined;
+  const dcText = difficultyLabel
+    ? `DC ${roll.dc} (${difficultyLabel})`
+    : `DC ${roll.dc}`;
+  const modeText = modeLabel ? ` · ${modeLabel}` : "";
+  return `${diceText} ${signed(roll.modifier)} = ${roll.total} против ${dcText}${modeText}`;
 }
 
 function rollOutcomeText(roll: Roll): string {
-  return `${roll.success ? "Успех" : "Провал"}${roll.proficient ? " · владение" : ""}`;
+  const contestText = roll.contest ? " · контест" : "";
+  return `${roll.success ? "Успех" : "Провал"}${roll.proficient ? " · владение" : ""}${contestText}`;
+}
+
+function rollContestText(roll: Roll): string | null {
+  const contest = roll.contest;
+  if (!contest) {
+    return null;
+  }
+  const active = contest.resolution === "contest:active";
+  const resolution = active ? "активный" : "пассивный";
+  if (contest.opponent_d20 !== null) {
+    const modifier =
+      contest.opponent_modifier !== null ? signed(contest.opponent_modifier) : "";
+    return `Контест (${contest.opponent}, ${resolution}): d20 ${contest.opponent_d20} ${modifier} = ${contest.opponent_total}; цель ${contest.target}`;
+  }
+  return `Контест (${contest.opponent}, ${resolution}): значение ${contest.opponent_total}; цель ${contest.target}`;
 }
 
 function mergeMessages(
@@ -105,6 +150,10 @@ function buildLogText(
         rollDiceText(message.roll),
         rollOutcomeText(message.roll),
       );
+      const contestText = rollContestText(message.roll);
+      if (contestText) {
+        lines.push(contestText);
+      }
     }
     if (message.sources.length > 0) {
       lines.push("", `Источники SRD (${message.sources.length})`);
@@ -460,7 +509,8 @@ export function CampaignChatPage() {
 
             <div className="composer-controls">
               <span className="muted small">
-                Проверки мастер назначает сам по намерению персонажа.
+                Проверки, сложность и режим броска сервер определяет по
+                намерению персонажа.
               </span>
               <button
                 className="button primary"
@@ -519,6 +569,7 @@ export function CampaignChatPage() {
 }
 
 function RollCard({ roll }: { roll: Roll }) {
+  const contestText = rollContestText(roll);
   return (
     <div
       className={`roll-card ${roll.success ? "success" : "failure"}`}
@@ -527,6 +578,7 @@ function RollCard({ roll }: { roll: Roll }) {
       <strong>{rollTitle(roll)}</strong>
       <span>{rollDiceText(roll)}</span>
       <span className="roll-outcome">{rollOutcomeText(roll)}</span>
+      {contestText && <span className="roll-contest">{contestText}</span>}
     </div>
   );
 }

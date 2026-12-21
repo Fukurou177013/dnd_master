@@ -348,17 +348,37 @@ export interface Campaign {
   updated_at: string;
 }
 
+export type RollMode = "normal" | "advantage" | "disadvantage";
+
+export interface RollContest {
+  opponent: string;
+  resolution: string;
+  target: number;
+  opponent_d20: number | null;
+  opponent_modifier: number | null;
+  opponent_total: number;
+  success: boolean;
+}
+
 export interface Roll {
-  kind: "ability" | "skill";
+  kind: "ability" | "skill" | "saving_throw" | "tool";
   ability: AbilityKey;
   ability_label: string;
   skill: string | null;
+  tool?: string | null;
+  label?: string;
+  difficulty?: string | null;
+  dc_source?: string | null;
+  mode?: RollMode | null;
+  mode_source?: string | null;
+  dice?: number[];
   d20: number;
   modifier: number;
   proficient: boolean;
   dc: number;
   total: number;
   success: boolean;
+  contest?: RollContest | null;
 }
 
 export interface Source {

@@ -1,6 +1,6 @@
 import pytest
 
-from app.rules.intent import SEARCH_DC, detect_search_intent
+from app.rules.intent import detect_search_intent, detect_turn_intent
 
 
 @pytest.mark.parametrize(
@@ -18,11 +18,11 @@ from app.rules.intent import SEARCH_DC, detect_search_intent
     ],
 )
 def test_passive_observation_needs_no_check(text: str) -> None:
-    intent = detect_search_intent(text)
+    intent = detect_turn_intent(text)
     assert intent.kind == "passive"
     assert intent.ability is None
     assert intent.skill is None
-    assert intent.dc == SEARCH_DC
+    assert not hasattr(intent, "dc")
 
 
 @pytest.mark.parametrize(
@@ -43,11 +43,11 @@ def test_active_search_uses_server_check(
     ability: str,
     skill: str,
 ) -> None:
-    intent = detect_search_intent(text)
+    intent = detect_turn_intent(text)
     assert intent.kind == "check"
     assert intent.ability == ability
     assert intent.skill == skill
-    assert intent.dc == SEARCH_DC
+    assert intent.category in {"physical", "investigative", "social"}
 
 
 @pytest.mark.parametrize(
@@ -59,7 +59,7 @@ def test_active_search_uses_server_check(
     ],
 )
 def test_ambiguous_search_asks_for_clarification(text: str) -> None:
-    intent = detect_search_intent(text)
+    intent = detect_turn_intent(text)
     assert intent.kind == "ambiguous"
     assert intent.ability is None
     assert intent.skill is None
@@ -67,7 +67,7 @@ def test_ambiguous_search_asks_for_clarification(text: str) -> None:
 
 @pytest.mark.parametrize("text", ["Я ищу выход.", "Я ищу ключ.", "Я ищу свидетелей."])
 def test_search_with_object_is_not_ambiguous(text: str) -> None:
-    intent = detect_search_intent(text)
+    intent = detect_turn_intent(text)
     assert intent.kind == "passive"
 
 
@@ -86,11 +86,11 @@ def test_search_with_object_is_not_ambiguous(text: str) -> None:
     ],
 )
 def test_social_action_uses_server_check(text: str, skill: str) -> None:
-    intent = detect_search_intent(text)
+    intent = detect_turn_intent(text)
     assert intent.kind == "check"
     assert intent.ability == "charisma"
     assert intent.skill == skill
-    assert intent.dc == SEARCH_DC
+    assert intent.category == "social"
 
 
 @pytest.mark.parametrize(
@@ -107,3 +107,95 @@ def test_social_action_uses_server_check(text: str, skill: str) -> None:
 )
 def test_narrative_and_meta_text_does_not_start_a_check(text: str) -> None:
     assert detect_search_intent(text).kind != "check"
+
+
+@pytest.mark.parametrize(
+    ("text", "ability"),
+    [
+        ("Я бросаю спасбросок ловкости.", "dexterity"),
+        ("Хочу бросить спасбросок мудрости.", "wisdom"),
+        ("Спасбросок на телосложение.", "constitution"),
+    ],
+)
+def test_explicit_saving_throw(text: str, ability: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "check"
+    assert intent.ability == ability
+    assert intent.skill is None
+    assert intent.check_key == f"save:{ability}"
+
+
+def test_explicit_saving_throw_without_ability_is_ambiguous() -> None:
+    intent = detect_turn_intent("Я бросаю спасбросок.")
+    assert intent.kind == "ambiguous"
+    assert intent.ambiguous_reason is not None
+
+
+@pytest.mark.parametrize(
+    ("text", "ability", "key"),
+    [
+        ("Бросаю проверку силы.", "strength", "ability:strength"),
+        ("Проверка ловкости.", "dexterity", "ability:dexterity"),
+    ],
+)
+def test_explicit_ability_check(text: str, ability: str, key: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "check"
+    assert intent.ability == ability
+    assert intent.skill is None
+    assert intent.check_key == key
+
+
+def test_explicit_skill_check() -> None:
+    intent = detect_turn_intent("Проверка скрытности.")
+    assert intent.kind == "check"
+    assert intent.ability == "dexterity"
+    assert intent.skill == "Stealth"
+    assert intent.check_key == "skill:Stealth"
+
+
+def test_tool_check_from_text() -> None:
+    intent = detect_turn_intent("Взламываю замок отмычками.")
+    assert intent.kind == "check"
+    assert intent.skill is None
+    assert intent.tool == "Thieves' Tools"
+    assert intent.ability == "dexterity"
+    assert intent.category == "physical"
+
+
+def test_hide_action_is_contest_stealth_check() -> None:
+    intent = detect_turn_intent("Я прячусь за колонной.")
+    assert intent.kind == "check"
+    assert intent.skill == "Stealth"
+    assert intent.ability == "dexterity"
+    assert intent.check_key == "action:hide"
+    assert intent.contest is True
+
+
+def test_conflicting_explicit_checks_are_ambiguous() -> None:
+    intent = detect_turn_intent("Бросаю проверку скрытности и убеждения.")
+    assert intent.kind == "ambiguous"
+    assert intent.ambiguous_reason is not None
+
+
+def test_conflicting_action_checks_are_ambiguous() -> None:
+    intent = detect_turn_intent("Я ищу следы и прислушиваюсь.")
+    assert intent.kind == "ambiguous"
+
+
+@pytest.mark.parametrize(
+    ("text", "category"),
+    [
+        ("Я атакую ближайшего грузчика.", "combat"),
+        ("Бонусным действием я кастую Hex.", "magic"),
+    ],
+)
+def test_combat_and_magic_actions_are_deferred(
+    text: str,
+    category: str,
+) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "mechanic_deferred"
+    assert intent.category == category
+    assert intent.ability is None
+    assert intent.skill is None

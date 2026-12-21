@@ -1,0 +1,462 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from app.rules.character_options import (
+    ABILITIES,
+    ABILITY_LABELS,
+    SKILL_ABILITIES,
+)
+from app.rules.intent import (
+    ABILITY_CATEGORIES,
+    SKILL_CATEGORIES,
+    TOOL_ABILITIES,
+    TOOL_CATEGORIES,
+    TOOL_SKILLS,
+    TurnIntent,
+)
+
+DIFFICULTY_CLASSES: dict[str, int] = {
+    "very_easy": 5,
+    "easy": 10,
+    "medium": 15,
+    "hard": 20,
+    "very_hard": 25,
+}
+
+DIFFICULTY_LABELS_RU: dict[str, str] = {
+    "very_easy": "очень лёгкая",
+    "easy": "лёгкая",
+    "medium": "средняя",
+    "hard": "сложная",
+    "very_hard": "очень сложная",
+}
+
+CHECK_MODES = ("normal", "advantage", "disadvantage")
+
+SKILL_LABELS_RU: dict[str, str] = {
+    "Acrobatics": "Акробатика",
+    "Animal Handling": "Уход за животными",
+    "Arcana": "Магия",
+    "Athletics": "Атлетика",
+    "Deception": "Обман",
+    "History": "История",
+    "Insight": "Проницательность",
+    "Intimidation": "Запугивание",
+    "Investigation": "Расследование",
+    "Medicine": "Медицина",
+    "Nature": "Природа",
+    "Perception": "Восприятие",
+    "Performance": "Выступление",
+    "Persuasion": "Убеждение",
+    "Religion": "Религия",
+    "Sleight of Hand": "Ловкость рук",
+    "Stealth": "Скрытность",
+    "Survival": "Выживание",
+}
+
+TOOL_LABELS_RU: dict[str, str] = {
+    "Thieves' Tools": "Воровские инструменты",
+    "Herbalism Kit": "Набор травника",
+    "Calligrapher's Supplies": "Писчие принадлежности",
+}
+
+DIFFICULTY_BY_CATEGORY: dict[str, str] = {
+    "physical": "medium",
+    "investigative": "medium",
+    "social": "medium",
+}
+
+DIFFICULTY_BY_CHECK_KIND: dict[str, str] = {
+    "saving_throw": "medium",
+    "tool": "medium",
+}
+
+ACTION_CATEGORIES = ("physical", "investigative", "social", "combat", "magic")
+HIDE_DIFFICULTY = "medium"
+
+
+@dataclass(frozen=True)
+class CheckDecision:
+    kind: str
+    ability: str
+    skill: str | None
+    tool: str | None
+    category: str | None
+    check_key: str
+    difficulty: str | None
+    dc: int
+    dc_source: str
+    mode: str
+    mode_source: str | None
+    opposition: dict[str, Any] | None
+    label: str
+    contest: str | None = None
+
+
+def _valid_dc(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 5 <= value <= 30
+    )
+
+
+def _valid_int(value: Any, minimum: int, maximum: int) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and minimum <= value <= maximum
+    )
+
+
+def _validate_override(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or not value:
+        return None
+    if not set(value) <= {"dc", "difficulty", "mode"}:
+        return None
+    cleaned: dict[str, Any] = {}
+    if "dc" in value:
+        if not _valid_dc(value["dc"]):
+            return None
+        cleaned["dc"] = value["dc"]
+    if "difficulty" in value:
+        if value["difficulty"] not in DIFFICULTY_CLASSES:
+            return None
+        cleaned["difficulty"] = value["difficulty"]
+    if "mode" in value:
+        if value["mode"] not in CHECK_MODES:
+            return None
+        cleaned["mode"] = value["mode"]
+    return cleaned
+
+
+def _validate_opposition(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    name = value.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name) > 100:
+        return None
+    passive = value.get("passive_perception")
+    if not _valid_int(passive, -10, 60):
+        return None
+    modifier = value.get("perception_modifier")
+    if not _valid_int(modifier, -20, 30):
+        return None
+    active = value.get("active", False)
+    if not isinstance(active, bool):
+        return None
+    return {
+        "name": name.strip(),
+        "passive_perception": passive,
+        "perception_modifier": modifier,
+        "active": active,
+    }
+
+
+def normalize_scene_state(raw: Any) -> dict[str, Any]:
+    normalized: dict[str, Any] = {
+        "dc_overrides": {},
+        "opposition": None,
+        "hidden_total": None,
+    }
+    if not isinstance(raw, dict):
+        return normalized
+    overrides = raw.get("dc_overrides")
+    if isinstance(overrides, dict):
+        for key, value in overrides.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            cleaned = _validate_override(value)
+            if cleaned is not None:
+                normalized["dc_overrides"][key] = cleaned
+    normalized["opposition"] = _validate_opposition(raw.get("opposition"))
+    hidden_total = raw.get("hidden_total")
+    if hidden_total is not None and _valid_int(hidden_total, -10, 60):
+        normalized["hidden_total"] = hidden_total
+    return normalized
+
+
+def passive_value(modifier: int, mode: str = "normal") -> int:
+    if mode == "advantage":
+        return 10 + modifier + 5
+    if mode == "disadvantage":
+        return 10 + modifier - 5
+    return 10 + modifier
+
+
+def _canonical_ability(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip().casefold()
+    if normalized in ABILITIES:
+        return normalized
+    return None
+
+
+def _canonical_skill(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip().casefold()
+    for skill in SKILL_ABILITIES:
+        if skill.casefold() == normalized:
+            return skill
+    return None
+
+
+def _resolve_check_spec(
+    intent: TurnIntent,
+) -> tuple[str, str, str | None, str | None, str, str | None] | None:
+    key = (intent.check_key or "").strip()
+    skill = _canonical_skill(intent.skill)
+    ability = _canonical_ability(intent.ability)
+    tool = intent.tool.strip() if isinstance(intent.tool, str) else None
+
+    if key.startswith("save:"):
+        ability_key = _canonical_ability(key[5:]) or ability
+        if ability_key is None:
+            return None
+        return (
+            "saving_throw",
+            ability_key,
+            None,
+            None,
+            f"save:{ability_key}",
+            None,
+        )
+    if key == "action:hide" or (intent.contest and skill == "Stealth"):
+        return (
+            "skill",
+            "dexterity",
+            "Stealth",
+            None,
+            "action:hide",
+            "hide",
+        )
+    if key.startswith("tool:") or tool:
+        tool_name = key[5:].strip() if key.startswith("tool:") else tool
+        if not tool_name:
+            return None
+        ability_key = _canonical_ability(ability) or TOOL_ABILITIES.get(tool_name)
+        if ability_key is None:
+            return None
+        return (
+            "tool",
+            ability_key,
+            None,
+            tool_name,
+            f"tool:{tool_name}",
+            None,
+        )
+    if key.startswith("action:") and skill is not None:
+        return (
+            "skill",
+            SKILL_ABILITIES[skill],
+            skill,
+            None,
+            key,
+            None,
+        )
+    if key.startswith("skill:") or skill is not None:
+        skill_name = skill or _canonical_skill(key[6:])
+        if skill_name is None:
+            return None
+        return (
+            "skill",
+            SKILL_ABILITIES[skill_name],
+            skill_name,
+            None,
+            f"skill:{skill_name}",
+            None,
+        )
+    if key.startswith("ability:") or ability is not None:
+        ability_key = ability or _canonical_ability(key[8:])
+        if ability_key is None:
+            return None
+        return (
+            "ability",
+            ability_key,
+            None,
+            None,
+            f"ability:{ability_key}",
+            None,
+        )
+    return None
+
+
+def _check_label(
+    kind: str,
+    ability: str,
+    skill: str | None,
+    tool: str | None,
+) -> str:
+    ability_label = ABILITY_LABELS[ability]
+    if kind == "skill" and skill:
+        return f"{ability_label} · {SKILL_LABELS_RU[skill]}"
+    if kind == "saving_throw":
+        return f"Спасбросок: {ability_label}"
+    if kind == "tool" and tool:
+        return f"Инструмент: {TOOL_LABELS_RU.get(tool, tool)}"
+    return f"Проверка: {ability_label}"
+
+
+def _resolve_category(
+    intent: TurnIntent,
+    kind: str,
+    ability: str,
+    skill: str | None,
+    tool: str | None,
+) -> str | None:
+    category = intent.category if intent.category in ACTION_CATEGORIES else None
+    if category is not None:
+        return category
+    if kind == "skill" and skill:
+        return SKILL_CATEGORIES.get(skill)
+    if kind == "tool" and tool:
+        return TOOL_CATEGORIES.get(tool, "physical")
+    return ABILITY_CATEGORIES.get(ability)
+
+
+def decide_check(
+    intent: TurnIntent,
+    scene_state: dict[str, Any] | None,
+    character_data: dict[str, Any] | None,
+) -> CheckDecision | None:
+    if intent.kind != "check":
+        return None
+    spec = _resolve_check_spec(intent)
+    if spec is None:
+        return None
+    kind, ability, skill, tool, check_key, contest = spec
+    category = _resolve_category(intent, kind, ability, skill, tool)
+    if category is None or category in {"combat", "magic"}:
+        return None
+
+    state = normalize_scene_state(scene_state)
+    opposition = state["opposition"]
+    hidden_total = state["hidden_total"]
+    if (
+        contest is None
+        and kind == "skill"
+        and skill == "Perception"
+        and hidden_total is not None
+    ):
+        contest = "perceive"
+
+    candidate_keys: list[str] = []
+    if intent.check_key:
+        candidate_keys.append(intent.check_key)
+    if kind == "skill" and skill:
+        specific_key = f"skill:{skill}"
+    elif kind == "saving_throw":
+        specific_key = f"save:{ability}"
+    elif kind == "tool" and tool:
+        specific_key = f"tool:{tool}"
+    else:
+        specific_key = f"ability:{ability}"
+    for key in (specific_key, f"action:{category}"):
+        if key not in candidate_keys:
+            candidate_keys.append(key)
+
+    override: dict[str, Any] | None = None
+    for key in candidate_keys:
+        candidate = state["dc_overrides"].get(key)
+        if candidate is not None:
+            override = candidate
+            break
+
+    dc: int | None = None
+    difficulty: str | None = None
+    dc_source: str | None = None
+    override_mode: str | None = None
+
+    if override is not None:
+        if "dc" in override:
+            dc = override["dc"]
+            difficulty = override.get("difficulty")
+            dc_source = "scene"
+        elif "difficulty" in override:
+            difficulty = override["difficulty"]
+            dc = DIFFICULTY_CLASSES[difficulty]
+            dc_source = "scene"
+        if "mode" in override and override["mode"] != "normal":
+            override_mode = override["mode"]
+
+    if dc is None:
+        if contest == "perceive" and hidden_total is not None:
+            dc = hidden_total
+            difficulty = None
+            active = bool(opposition and opposition.get("active"))
+            dc_source = "contest:active" if active else "contest:passive"
+        elif check_key == "action:hide":
+            difficulty = HIDE_DIFFICULTY
+            dc = DIFFICULTY_CLASSES[difficulty]
+            dc_source = "rule:hide"
+        else:
+            tier = DIFFICULTY_BY_CATEGORY.get(category)
+            if tier is None:
+                tier = DIFFICULTY_BY_CHECK_KIND.get(kind)
+            if tier is None:
+                return None
+            difficulty = tier
+            dc = DIFFICULTY_CLASSES[tier]
+            dc_source = f"difficulty_table:{tier}"
+
+    mode = "normal"
+    mode_source: str | None = None
+    if override_mode is not None:
+        mode = override_mode
+        mode_source = "scene"
+
+    data = character_data if isinstance(character_data, dict) else {}
+    tool_mode: str | None = None
+    if kind == "tool" and tool:
+        passive_effects = data.get("passive_effects") or {}
+        tool_proficiencies = passive_effects.get("tool_proficiencies") or []
+        tool_proficient = any(
+            isinstance(item, str) and item.casefold() == tool.casefold()
+            for item in tool_proficiencies
+        )
+        linked_skill = TOOL_SKILLS.get(tool)
+        skill_proficiencies = data.get("skill_proficiencies") or []
+        linked_skill_proficient = bool(
+            linked_skill
+            and any(
+                isinstance(item, str) and item.casefold() == linked_skill.casefold()
+                for item in skill_proficiencies
+            )
+        )
+        if tool_proficient and linked_skill_proficient:
+            tool_mode = "advantage"
+
+    if tool_mode == "advantage":
+        if override_mode == "disadvantage":
+            mode = "normal"
+            mode_source = "cancelled"
+        elif override_mode is None:
+            mode = "advantage"
+            mode_source = "tool_and_skill"
+        elif override_mode == "advantage":
+            mode = "advantage"
+            mode_source = "scene"
+    elif override_mode is None:
+        mode = "normal"
+        mode_source = None
+
+    return CheckDecision(
+        kind=kind,
+        ability=ability,
+        skill=skill,
+        tool=tool,
+        category=category,
+        check_key=check_key,
+        difficulty=difficulty,
+        dc=dc,
+        dc_source=dc_source or "difficulty_table:medium",
+        mode=mode,
+        mode_source=mode_source,
+        opposition=opposition if contest else None,
+        label=_check_label(kind, ability, skill, tool),
+        contest=contest,
+    )

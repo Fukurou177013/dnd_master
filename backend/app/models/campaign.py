@@ -92,6 +92,23 @@ class CampaignMemory(Base):
     campaign: Mapped[Campaign] = relationship(back_populates="memory")
 
 
+class CampaignSceneState(Base):
+    __tablename__ = "campaign_scene_states"
+
+    campaign_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("campaigns.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    state: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        server_default=text("'{}'::jsonb"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class CampaignMessage(Base):
     __tablename__ = "campaign_messages"
     __table_args__ = (

@@ -37,7 +37,42 @@ CHECK_RULES_QUERIES: dict[str, str] = {
 def check_rules_query(roll: dict[str, Any] | None) -> str | None:
     if roll is None:
         return None
+    kind = roll.get("kind")
     skill = roll.get("skill")
+    ability = roll.get("ability") or "ability"
+    tool = roll.get("tool")
+    dc_source = str(roll.get("dc_source") or "")
+    if (
+        roll.get("contest") is not None
+        or dc_source.startswith("contest:")
+    ) and skill in {"Stealth", "Perception"}:
+        if skill == "Stealth":
+            return (
+                "Hide action, Dexterity (Stealth) check, Invisible condition, "
+                "Wisdom (Perception) check, passive Perception"
+            )
+        return (
+            "Wisdom (Perception) check, searching for hidden creature, "
+            "Hide action, passive Perception, difficulty class"
+        )
+    if kind == "saving_throw":
+        return (
+            f"{str(ability).title()} saving throw, ability checks, "
+            "saving throws, difficulty class, d20 roll"
+        )
+    if kind == "tool" or tool:
+        name = str(tool or skill or "Tool")
+        if not name.isascii():
+            name = "Tool"
+        return (
+            f"{name} tool check, tool proficiency, ability check, "
+            "difficulty class"
+        )
+    if kind == "ability" or (skill is None and ability):
+        return (
+            f"Ability checks, {str(ability).title()} ability check, "
+            "difficulty class, d20 roll"
+        )
     if skill:
         return CHECK_RULES_QUERIES.get(
             skill, f"{skill} skill, ability checks, difficulty class"
@@ -63,6 +98,11 @@ _MECHANIC_HINT = re.compile(
     r"|\bбросок\s+атаки"
     r"|\bспасброс\w*"
     r"|\bсложност\w*"
+    r"|\b(?:скрытн\w*|пряч\w*(?:ся|сь)|спрят\w*(?:ся|сь)|"
+    r"крад\w*ся|подкрад\w*ся)"
+    r"|\b(?:отмычк\w*|инструмент\w*|воровск\w*\s+инструмент\w*)"
+    r"|\b(?:брос\w*\s+проверк\w*|проверк\w*\s+(?:сил\w*|ловкост\w*|"
+    r"телосложени\w*|интеллект\w*|мудрост\w*|харизм\w*|навык\w*))"
     r"|\b(?:урон|урона|урону|уроном|уроне)\b"
     r"|\b(?:как\s+работает|по\s+правилам|что\s+говорит\s+srd)\b"
     r")"

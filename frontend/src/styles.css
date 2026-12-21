@@ -843,6 +843,11 @@ select:disabled {
   font-weight: 700;
 }
 
+.roll-contest {
+  flex-basis: 100%;
+  color: var(--muted);
+}
+
 .roll-card.success .roll-outcome {
   color: var(--success);
 }
