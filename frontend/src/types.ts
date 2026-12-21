@@ -172,6 +172,18 @@ export interface AbilityGeneration {
   methods: AbilityGenerationMethod[];
 }
 
+export interface ConditionOption {
+  key: string;
+  name: string;
+  name_ru: string | null;
+  effects: Record<string, unknown>;
+}
+
+export interface SpellSlotTable {
+  columns: string[];
+  rows: string[][];
+}
+
 export interface CharacterOptions {
   abilities: AbilityOption[];
   species: SpeciesOption[];
@@ -180,6 +192,8 @@ export interface CharacterOptions {
   subspecies: SubspeciesOption[];
   subclasses: SubclassOption[];
   feats: FeatOption[];
+  conditions: ConditionOption[];
+  spell_slot_tables: Record<string, SpellSlotTable>;
   language_rules: LanguageRules;
   starting_equipment: StartingEquipmentOptions;
   skills: SkillOption[];
@@ -187,6 +201,43 @@ export interface CharacterOptions {
   background_ability_bonus: BackgroundAbilityBonus;
   ability_generation: AbilityGeneration;
   limits: { max_message_length: number };
+}
+
+export interface HitDiceState {
+  die: number;
+  total: number;
+  remaining: number;
+}
+
+export interface SpellSlotEntry {
+  total: number;
+  remaining: number;
+}
+
+export interface FullCasterSlots {
+  progression: "full" | "half";
+  slots: Record<string, SpellSlotEntry>;
+}
+
+export interface WarlockSlots {
+  progression: "warlock";
+  total: number;
+  remaining: number;
+  slot_level: number;
+}
+
+export type SpellSlotsState = FullCasterSlots | WarlockSlots | null;
+
+export interface DeathSavesState {
+  successes: number;
+  failures: number;
+  stable: boolean;
+  dead: boolean;
+}
+
+export interface ConcentrationState {
+  catalog_item_id: string;
+  name: string;
 }
 
 export interface CharacterData {
@@ -204,6 +255,10 @@ export interface CharacterData {
   rule_options?: RuleOptions;
   currency?: Currency;
   passive_effects?: PassiveEffects;
+  hit_dice?: HitDiceState;
+  spell_slots?: SpellSlotsState;
+  death_saves?: DeathSavesState;
+  concentration?: ConcentrationState | null;
   [key: string]: unknown;
 }
 
@@ -335,6 +390,7 @@ export interface Character {
   charisma: number;
   max_hp: number;
   current_hp: number;
+  temp_hp: number;
   armor_class: number;
   speed: number;
   notes: string | null;
@@ -413,12 +469,89 @@ export interface Source {
   excerpt: string;
 }
 
+export interface CombatInitiativeEntry {
+  combatant: string;
+  bonus: number;
+  d20: number;
+  total: number;
+}
+
+export interface CombatDamageRoll {
+  dice: string;
+  amount: number;
+  type: string | null;
+  critical: boolean;
+}
+
+export interface CombatEvent {
+  type:
+    | "attack"
+    | "monster_attack"
+    | "save"
+    | "damage"
+    | "heal"
+    | "temp_hp"
+    | "death_save"
+    | "condition"
+    | "concentration_save"
+    | "concentration_break"
+    | "short_rest"
+    | "long_rest";
+  attacker?: string;
+  actor?: string;
+  target?: string;
+  action?: string;
+  attack_bonus?: number;
+  d20?: number;
+  dice?: number[];
+  mode?: string;
+  target_ac?: number | null;
+  hit?: boolean;
+  critical?: boolean;
+  attack_total?: number;
+  damage?: CombatDamageRoll[];
+  ability?: string;
+  dc?: number;
+  modifier?: number;
+  total?: number;
+  success?: boolean;
+  save_effect?: string | null;
+  amount?: number;
+  hp_before?: number;
+  hp_after?: number;
+  temp_hp_before?: number;
+  temp_hp_after?: number;
+  damage_type?: string | null;
+  knocked_out?: boolean;
+  dead?: boolean;
+  outcome?: string;
+  successes?: number;
+  failures?: number;
+  stable?: boolean;
+  hp_regained?: number;
+  condition?: string;
+  source?: string;
+  spell?: string;
+  hit_dice_spent?: number;
+  hit_dice_remaining?: number;
+  hit_dice_total?: number;
+  temp_hp_removed?: number;
+}
+
+export interface CombatPayload {
+  version: number;
+  kind: "combat";
+  initiative: CombatInitiativeEntry[];
+  events: CombatEvent[];
+}
+
 export interface CampaignMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
   sequence: number;
   roll: Roll | null;
+  combat: CombatPayload | null;
   sources: Source[];
   created_at: string;
 }
@@ -472,7 +605,6 @@ export interface CharacterUpdatePayload {
   intelligence?: number;
   wisdom?: number;
   charisma?: number;
-  current_hp?: number;
   notes?: string | null;
   data?: { skill_proficiencies?: string[]; rule_selections?: RuleSelections };
 }

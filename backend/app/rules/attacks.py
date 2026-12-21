@@ -57,10 +57,20 @@ def _spell_ability(character: Any) -> AbilityName:
     return max(candidates, key=lambda ability: _ability_modifier(character, ability))
 
 
-def derive_attacks(character: Any) -> list[dict[str, Any]]:
+def derive_attacks(
+    character: Any,
+    *,
+    items: list[Any] | None = None,
+    spells: list[Any] | None = None,
+) -> list[dict[str, Any]]:
     proficiency = _proficiency_bonus(character)
     attacks: list[dict[str, Any]] = []
-    for item in getattr(character, "items", None) or []:
+    item_rows = (
+        items
+        if items is not None
+        else (getattr(character, "items", None) or [])
+    )
+    for item in item_rows:
         if getattr(item, "quantity", 0) <= 0:
             continue
         catalog = getattr(item, "catalog_item", None)
@@ -89,7 +99,12 @@ def derive_attacks(character: Any) -> list[dict[str, Any]]:
             }
         )
     spell_ability = _spell_ability(character)
-    for spell in getattr(character, "spells", None) or []:
+    spell_rows = (
+        spells
+        if spells is not None
+        else (getattr(character, "spells", None) or [])
+    )
+    for spell in spell_rows:
         catalog = getattr(spell, "catalog_item", None)
         if catalog is None or catalog.category != "spell":
             continue

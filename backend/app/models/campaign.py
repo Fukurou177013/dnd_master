@@ -155,6 +155,11 @@ class CampaignMessage(Base):
         return roll if isinstance(roll, dict) else None
 
     @property
+    def combat(self) -> dict[str, Any] | None:
+        combat = self.message_metadata.get("combat")
+        return combat if isinstance(combat, dict) else None
+
+    @property
     def sources(self) -> list[dict[str, Any]]:
         sources = self.message_metadata.get("sources")
         return sources if isinstance(sources, list) else []

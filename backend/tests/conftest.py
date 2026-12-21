@@ -19,13 +19,17 @@ from app.models import (  # noqa: F401
     CampaignSceneState,
     CatalogItem,
     Character,
+    CharacterCondition,
+    MonsterStatblock,
     RuleOption,
     SrdChunk,
     User,
     UserSession,
 )
 from app.rules.rules_catalog import RULES_FILE
+from app.scripts.import_monsters import load_monsters
 from app.scripts.import_rules import load_rules
+from app.scripts.parse_monsters import MONSTERS_FILE, load_monsters_file
 from app.scripts.parse_rules import load_rules_file
 from app.services.dice import get_roll_generator
 from app.services.llm import (
@@ -94,6 +98,9 @@ async def _seed_rules() -> None:
     rows = load_rules_file(RULES_FILE)
     async with TestSessionLocal() as session:
         await load_rules(session, rows)
+    monsters = load_monsters_file(MONSTERS_FILE)
+    async with TestSessionLocal() as session:
+        await load_monsters(session, monsters)
 
 
 def pytest_sessionstart(session) -> None:

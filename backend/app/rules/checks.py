@@ -156,11 +156,58 @@ def _validate_opposition(value: Any) -> dict[str, Any] | None:
     }
 
 
+def _valid_creature(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    creature_id = value.get("id")
+    if not isinstance(creature_id, str) or not creature_id.strip():
+        return None
+    name = value.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name) > 100:
+        return None
+    hp = value.get("hp")
+    max_hp = value.get("max_hp")
+    ac = value.get("ac")
+    if not (
+        _valid_int(hp, 0, 10000)
+        and _valid_int(max_hp, 1, 10000)
+        and _valid_int(ac, 0, 40)
+    ):
+        return None
+    temp_hp = value.get("temp_hp", 0)
+    if not _valid_int(temp_hp, 0, 10000):
+        temp_hp = 0
+    initiative_bonus = value.get("initiative_bonus", 0)
+    if not _valid_int(initiative_bonus, -10, 30):
+        initiative_bonus = 0
+    initiative = value.get("initiative")
+    if not isinstance(initiative, dict):
+        initiative = None
+    conditions = value.get("conditions")
+    if not isinstance(conditions, dict):
+        conditions = {}
+    return {
+        "id": creature_id,
+        "key": value.get("key") if isinstance(value.get("key"), str) else None,
+        "name": name.strip(),
+        "is_monster": bool(value.get("is_monster", True)),
+        "ac": ac,
+        "hp": hp,
+        "max_hp": max_hp,
+        "temp_hp": temp_hp,
+        "initiative_bonus": initiative_bonus,
+        "initiative": initiative,
+        "conditions": conditions,
+        "dead": bool(value.get("dead", False)),
+    }
+
+
 def normalize_scene_state(raw: Any) -> dict[str, Any]:
     normalized: dict[str, Any] = {
         "dc_overrides": {},
         "opposition": None,
         "hidden_total": None,
+        "creatures": {},
     }
     if not isinstance(raw, dict):
         return normalized
@@ -176,6 +223,14 @@ def normalize_scene_state(raw: Any) -> dict[str, Any]:
     clamped_hidden_total = clamp_hidden_total(raw.get("hidden_total"))
     if clamped_hidden_total is not None:
         normalized["hidden_total"] = clamped_hidden_total
+    creatures = raw.get("creatures")
+    if isinstance(creatures, dict):
+        for key, value in creatures.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            cleaned = _valid_creature(value)
+            if cleaned is not None:
+                normalized["creatures"][key] = cleaned
     return normalized
 
 

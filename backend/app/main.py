@@ -10,7 +10,9 @@ from app.api.v1.router import router as api_router
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.rules.rules_catalog import RULES_FILE
+from app.scripts.import_monsters import load_monsters
 from app.scripts.import_rules import load_rules
+from app.scripts.parse_monsters import MONSTERS_FILE, load_monsters_file
 from app.scripts.parse_rules import load_rules_file
 from app.services.llm import create_http_client, set_http_client
 
@@ -53,14 +55,27 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         rows = load_rules_file(RULES_FILE)
         if not rows:
             raise RuntimeError("Каталог правил персонажа пуст")
+        monsters = load_monsters_file(MONSTERS_FILE)
+        if not monsters:
+            raise RuntimeError("Каталог монстров пуст")
         async with SessionLocal() as db:
             created, updated, deleted = await load_rules(db, rows, prune=True)
-        logger.info(
-            "Каталог правил загружен: создано %s, обновлено %s, удалено %s",
-            created,
-            updated,
-            deleted,
-        )
+            logger.info(
+                "Каталог правил загружен: создано %s, обновлено %s, удалено %s",
+                created,
+                updated,
+                deleted,
+            )
+            created, updated, deleted = await load_monsters(
+                db, monsters, prune=True
+            )
+            logger.info(
+                "Каталог монстров загружен: создано %s, обновлено %s, "
+                "удалено %s",
+                created,
+                updated,
+                deleted,
+            )
         yield
     finally:
         set_http_client(None)

@@ -5,16 +5,13 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from app.rules.catalog import CATALOG_CATEGORIES, CATEGORY_ORDER
 from app.scripts._markdown import (
     dump_rows as _dump_rows,
-)
-from app.scripts._markdown import (
-    find_table as _find_table,
 )
 from app.scripts._markdown import (
     section as _section,
@@ -43,33 +40,78 @@ DEFAULT_CORPUS = (
 )
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[2] / "data" / "catalog"
 
-EXPECTED_COUNTS = {"weapon": 38, "armor": 13, "gear": 82, "spell": 342}
-EXPECTED_SPELL_LISTS = 70
-EXPECTED_SPELL_DESCRIPTIONS = 339
-SPELL_FLAG_TOKENS = {"C", "R", "M"}
+EXPECTED_COUNTS = {"weapon": 38, "armor": 13, "gear": 82, "spell": 339}
 
-SPELL_CANTRIP_RE = re.compile(r"^### Cantrips \(Level 0 ([A-Za-z]+) Spells\)$")
-SPELL_LEVEL_RE = re.compile(r"^### Level (\d+) ([A-Za-z]+) Spells$")
-SPELL_BOLD_RE = re.compile(r"^\*\*Level (\d+) ([A-Za-z]+) Spells\*\*$")
-
-
-META_LINE_RE = re.compile(
-    r"^(?:\*\*)?(Casting Time|Range|Components?|Duration):"
+DAMAGE_TYPES = (
+    "Acid",
+    "Bludgeoning",
+    "Cold",
+    "Fire",
+    "Force",
+    "Lightning",
+    "Necrotic",
+    "Piercing",
+    "Poison",
+    "Psychic",
+    "Radiant",
+    "Slashing",
+    "Thunder",
 )
-META_PAIR_RE = re.compile(
-    r"(?:\*\*)?(Casting Time|Range|Components?|Duration):(?:\*\*)?\s*"
+SPELL_ABILITIES = (
+    "strength",
+    "dexterity",
+    "constitution",
+    "intelligence",
+    "wisdom",
+    "charisma",
 )
-DESCRIPTION_LEVEL_RE = re.compile(r"^Level (\d+) ([A-Za-z]+) \((.+)\)$")
-DESCRIPTION_CANTRIP_RE = re.compile(r"^([A-Za-z]+) Cantrip \((.+)\)$")
+
 DESCRIPTION_BLOCK_RE = re.compile(
     r"^(?:### |(?:> )?# )(.+?)\s*$", re.MULTILINE
 )
+SPELL_HEADER_LEVEL_RE = re.compile(r"^Level (\d+) ([A-Za-z]+) \((.+)\)$")
+SPELL_HEADER_CANTRIP_RE = re.compile(r"^([A-Za-z]+) Cantrip \((.+)\)$")
+META_BULLET_RE = re.compile(
+    r"^(?:>\s*)?(?:-\s+)?\*{0,2}(Casting Time|Range|Components|Duration)"
+    r"\*{0,2}:\*{0,2}\s*(.*)$"
+)
 DESCRIPTION_DAMAGE_RE = re.compile(
     r"(\d+d\d+(?:\s*[+-]\s*\d+)?)"
-    r"(?:\s+(Acid|Bludgeoning|Cold|Fire|Force|Lightning|Necrotic|"
-    r"Piercing|Poison|Psychic|Radiant|Slashing|Thunder))?\s+damage\b",
+    r"(?:\s+(" + "|".join(DAMAGE_TYPES) + r"))?\s+damage\b",
     re.IGNORECASE,
 )
+SAVE_THROW_RE = re.compile(
+    r"(" + "|".join(SPELL_ABILITIES) + r") [Ss]aving [Tt]hrow",
+    re.IGNORECASE,
+)
+SAVE_EFFECT_HALF_RE = re.compile(
+    r"(?:half as much damage|half damage|\bSuccess:\s*Half damage)",
+    re.IGNORECASE,
+)
+SAVE_EFFECT_NONE_RE = re.compile(
+    r"(?:saving throw or (?:take|h(?:as|ave)|be|become|gain|suffer)|"
+    r"takes? no [A-Za-z]+ damage|\bSuccess:\s*(?:the target )?is unaffected)",
+    re.IGNORECASE,
+)
+CONDITION_FAIL_RE = re.compile(
+    r"(?:(?:[Oo]n a failed save|[Ff]ailure:)[^.;]{0,160}?"
+    r"h(?:as|ave) the ([A-Za-z]+) condition"
+    r"|[Ss]aving [Tt]hrow or h(?:as|ave) the ([A-Za-z]+) condition)"
+)
+CONDITION_SAVE_RE = re.compile(
+    r"(?:[Oo]n a successful save|[Ss]uccess:)[^.;]{0,160}?"
+    r"h(?:as|ave) the ([A-Za-z]+) condition"
+)
+CANTRIP_UPGRADE_RE = re.compile(
+    r"Cantrip Upgrade\. (?:[^.]|\.\d)*?levels? ((?:\d+ \(\d+d\d+\)"
+    r"(?:,? and |, )?)+)"
+)
+UPCAST_RE = re.compile(
+    r"Using a Higher-Level Spell Slot\.[^.]*?"
+    r"increases? by (\d+d\d+) for each spell slot level above (\d+)",
+    re.IGNORECASE,
+)
+MATERIAL_COMPONENT_RE = re.compile(r"(?:^|[,;]\s*|\()\s*M\b")
 
 
 @dataclass(frozen=True)
@@ -107,7 +149,12 @@ class CatalogRow:
 
 def _is_italic_marker(cell: str) -> bool:
     value = cell.strip()
-    return len(value) > 2 and value.startswith("*") and value.endswith("*") and not value.startswith("**")
+    return (
+        len(value) > 2
+        and value.startswith("*")
+        and value.endswith("*")
+        and not value.startswith("**")
+    )
 
 
 def _is_bold_marker(cell: str) -> bool:
@@ -140,10 +187,6 @@ def _split_traits(cell: str) -> list[str]:
     return traits
 
 
-def _trait_name(trait: str) -> str:
-    return trait.split("(", 1)[0].strip().casefold()
-
-
 def _row(
     category: str,
     name: str,
@@ -165,24 +208,43 @@ def _row(
 
 def parse_weapons(text: str, *, license: str = CATALOG_LICENSE) -> list[CatalogRow]:
     lines = text.splitlines()
-    header_index = _find_table(
-        lines,
-        lambda cells: (
-            "**Name**" in cells
-            and "**Damage**" in cells
-            and "**Properties**" in cells
-            and "**Mastery**" in cells
-        ),
-    )
-    rows = _table_rows(lines, header_index)
     result: list[CatalogRow] = []
-    category_name = ""
-    for cells in rows:
+    for index, line in enumerate(lines):
+        cells = _split_row(line)
+        if len(cells) < 6:
+            continue
+        header = [_strip_emphasis(cell) for cell in cells]
+        if (
+            header[0].endswith("Weapons")
+            and header[1] == "Damage"
+            and header[2] == "Properties"
+            and header[3] == "Mastery"
+        ):
+            category_name = header[0].removesuffix(" Weapons").strip()
+            result.extend(
+                _weapon_rows(lines, index, category_name, license=license)
+            )
+    if not result:
+        raise ValueError("Таблица оружия SRD не дала ни одной записи")
+    return result
+
+
+def _weapon_rows(
+    lines: list[str],
+    header_index: int,
+    category_name: str,
+    *,
+    license: str,
+) -> list[CatalogRow]:
+    result: list[CatalogRow] = []
+    for cells in _table_rows(lines, header_index):
         if len(cells) < 6:
             raise ValueError(f"Неожиданная строка таблицы оружия: {cells}")
         first = cells[0]
         if _is_italic_marker(first):
-            category_name = _strip_emphasis(first).removesuffix(" Weapons").strip()
+            category_name = (
+                _strip_emphasis(first).removesuffix(" Weapons").strip()
+            )
             continue
         name = _strip_emphasis(first)
         if not name:
@@ -201,33 +263,72 @@ def parse_weapons(text: str, *, license: str = CATALOG_LICENSE) -> list[CatalogR
                     "weight": cells[4].strip() or None,
                     "cost": cells[5].strip() or None,
                     "finesse": any(
-                        _trait_name(trait) == "finesse" for trait in traits
+                        trait.split("(", 1)[0].strip().casefold() == "finesse"
+                        for trait in traits
                     ),
                     "requires_attunement": False,
                 },
                 license=license,
             )
         )
-    if not result:
-        raise ValueError("Таблица оружия SRD не дала ни одной записи")
     return result
 
 
 def parse_armor(text: str, *, license: str = CATALOG_LICENSE) -> list[CatalogRow]:
     lines = text.splitlines()
-    header_index = _find_table(
-        lines,
-        lambda cells: (
-            "**Armor**" in cells
-            and "**Armor Class (AC)**" in cells
-            and "**Strength**" in cells
-            and "**Stealth**" in cells
-        ),
-    )
-    rows = _table_rows(lines, header_index)
     result: list[CatalogRow] = []
-    category_name = ""
-    for cells in rows:
+    for index, line in enumerate(lines):
+        cells = _split_row(line)
+        if len(cells) < 4:
+            continue
+        header = [_strip_emphasis(cell) for cell in cells]
+        if header[1] != "Armor Class (AC)":
+            continue
+        if len(cells) >= 6:
+            category_name = header[0].split("(", 1)[0].strip()
+            result.extend(
+                _armor_rows(lines, index, category_name, license=license)
+            )
+        else:
+            category_name = header[0].split("(", 1)[0].strip()
+            for row_cells in _table_rows(lines, index):
+                if len(row_cells) < 4:
+                    raise ValueError(
+                        f"Неожиданная строка таблицы щита: {row_cells}"
+                    )
+                name = _strip_emphasis(row_cells[0])
+                if not name:
+                    continue
+                result.append(
+                    _row(
+                        "armor",
+                        name,
+                        properties={
+                            "armor_category": category_name,
+                            "armor_class": row_cells[1].strip() or None,
+                            "strength": None,
+                            "stealth_disadvantage": False,
+                            "weight": row_cells[2].strip() or None,
+                            "cost": row_cells[3].strip() or None,
+                            "requires_attunement": False,
+                        },
+                        license=license,
+                    )
+                )
+    if not result:
+        raise ValueError("Таблица доспехов SRD не дала ни одной записи")
+    return result
+
+
+def _armor_rows(
+    lines: list[str],
+    header_index: int,
+    category_name: str,
+    *,
+    license: str,
+) -> list[CatalogRow]:
+    result: list[CatalogRow] = []
+    for cells in _table_rows(lines, header_index):
         if len(cells) < 6:
             raise ValueError(f"Неожиданная строка таблицы доспехов: {cells}")
         first = cells[0]
@@ -254,180 +355,45 @@ def parse_armor(text: str, *, license: str = CATALOG_LICENSE) -> list[CatalogRow
                 license=license,
             )
         )
-    if not result:
-        raise ValueError("Таблица доспехов SRD не дала ни одной записи")
     return result
 
 
 def parse_gear(text: str, *, license: str = CATALOG_LICENSE) -> list[CatalogRow]:
     lines = text.splitlines()
-    header_index = _find_table(
-        lines,
-        lambda cells: (
-            cells[0] == "**Item**"
-            and "**Weight**" in cells
-            and "**Cost**" in cells
-        ),
-    )
-    rows = _table_rows(lines, header_index)
     result: list[CatalogRow] = []
-    for cells in rows:
+    for index, line in enumerate(lines):
+        cells = _split_row(line)
         if len(cells) < 3:
-            raise ValueError(f"Неожиданная строка таблицы снаряжения: {cells}")
-        name = _strip_emphasis(cells[0])
-        if not name:
             continue
-        result.append(
-            _row(
-                "gear",
-                name,
-                properties={
-                    "weight": cells[1].strip() or None,
-                    "cost": cells[2].strip() or None,
-                    "requires_attunement": False,
-                },
-                license=license,
+        header = [_strip_emphasis(cell) for cell in cells]
+        if header[0] != "Item" or "Weight" not in header or "Cost" not in header:
+            continue
+        for row_cells in _table_rows(lines, index):
+            if len(row_cells) < 3:
+                raise ValueError(f"Неожиданная строка таблицы снаряжения: {row_cells}")
+            name = _strip_emphasis(row_cells[0])
+            if not name:
+                continue
+            result.append(
+                _row(
+                    "gear",
+                    name,
+                    properties={
+                        "weight": row_cells[1].strip() or None,
+                        "cost": row_cells[2].strip() or None,
+                        "requires_attunement": False,
+                    },
+                    license=license,
+                )
             )
-        )
+        break
     if not result:
         raise ValueError("Таблица снаряжения SRD не дала ни одной записи")
     return result
 
 
-def _is_spell_header(cells: list[str]) -> bool:
-    return [
-        _strip_emphasis(cell) for cell in cells[:3]
-    ] == ["Spell", "School", "Special"]
-
-
-def _spell_flags(cell: str) -> dict[str, bool]:
-    tokens = {
-        token.strip().upper()
-        for token in cell.split(",")
-        if token.strip() not in {"", "-"}
-    }
-    unknown = tokens - SPELL_FLAG_TOKENS
-    if unknown:
-        raise ValueError(
-            f"Неизвестные обозначения в колонке Special: {sorted(unknown)}"
-        )
-    return {
-        "concentration": "C" in tokens,
-        "ritual": "R" in tokens,
-        "material": "M" in tokens,
-    }
-
-
-def parse_spells(
-    text: str,
-    *,
-    license: str = CATALOG_LICENSE,
-    expected_sections: int | None = None,
-) -> list[CatalogRow]:
-    lines = text.splitlines()
-    spells: dict[tuple[str, int], dict[str, Any]] = {}
-    sections = 0
-    for index, line in enumerate(lines):
-        match = SPELL_CANTRIP_RE.match(line)
-        if match is not None:
-            level = 0
-            spell_class = match.group(1)
-        else:
-            match = SPELL_LEVEL_RE.match(line) or SPELL_BOLD_RE.match(line)
-            if match is None:
-                continue
-            level = int(match.group(1))
-            spell_class = match.group(2)
-        sections += 1
-        table_index = index + 1
-        while table_index < len(lines) and not lines[table_index].strip():
-            table_index += 1
-        if table_index >= len(lines):
-            raise ValueError(
-                f"Для раздела {line.strip()} не найдена таблица заклинаний"
-            )
-        header = _split_row(lines[table_index])
-        if not _is_spell_header(header):
-            raise ValueError(
-                f"Для раздела {line.strip()} не найдена таблица заклинаний"
-            )
-        for cells in _table_rows(lines, table_index):
-            if len(cells) < 2:
-                raise ValueError(f"Неожиданная строка таблицы заклинаний: {cells}")
-            name = _strip_emphasis(cells[0])
-            if not name:
-                continue
-            school = cells[1].strip() or None
-            flags = _spell_flags(cells[2] if len(cells) > 2 else "")
-            key = (name, level)
-            existing = spells.get(key)
-            if existing is None:
-                spells[key] = {
-                    "school": school,
-                    "classes": {spell_class},
-                    "flags": flags,
-                }
-                continue
-            if existing["school"] != school:
-                raise ValueError(
-                    f"У заклинания {name} (уровень {level}) различаются школы"
-                )
-            existing["classes"].add(spell_class)
-            for flag, value in flags.items():
-                existing["flags"][flag] = existing["flags"][flag] or value
-    if expected_sections is not None and sections != expected_sections:
-        raise ValueError(
-            f"Найдено {sections} списков заклинаний, ожидалось "
-            f"{expected_sections}"
-        )
-    if not spells:
-        raise ValueError("Списки заклинаний SRD не дали ни одной записи")
-    result: list[CatalogRow] = []
-    for (name, level), data in spells.items():
-        result.append(
-            _row(
-                "spell",
-                name,
-                level=level,
-                school=data["school"],
-                properties={
-                    "classes": sorted(data["classes"]),
-                    **data["flags"],
-                },
-                license=license,
-            )
-        )
-    return result
-
-
-@dataclass(frozen=True)
-class SpellDescription:
-    name: str
-    level: int
-    school: str
-    classes: tuple[str, ...]
-    properties: dict[str, Any]
-
-
 def _strip_markdown_emphasis(text: str) -> str:
-    return re.sub(r"\*+", "", text)
-
-
-def _spell_descriptions_section(markdown: str, *, required: bool) -> str:
-    start = markdown.find("## Spell Descriptions")
-    if start == -1:
-        if required:
-            raise ValueError("Не найден раздел SRD: ## Spell Descriptions")
-        return ""
-    end = markdown.find("## Glossary Conventions", start)
-    if end == -1:
-        if required:
-            raise ValueError(
-                "Не найден конец раздела Spell Descriptions: "
-                "## Glossary Conventions"
-            )
-        end = len(markdown)
-    return markdown[start:end]
+    return re.sub(r"[*_]+", "", text)
 
 
 def _spell_attack(description: str) -> tuple[bool, str | None]:
@@ -450,36 +416,83 @@ def _spell_damage(description: str) -> str | None:
     return dice
 
 
+def _spell_saving_throw(description: str) -> str | None:
+    abilities = {
+        match.group(1).casefold() for match in SAVE_THROW_RE.finditer(description)
+    }
+    if len(abilities) == 1:
+        return next(iter(abilities))
+    return None
+
+
+def _spell_save_effect(description: str) -> str | None:
+    if SAVE_EFFECT_HALF_RE.search(description):
+        return "half"
+    if SAVE_EFFECT_NONE_RE.search(description):
+        return "none"
+    return None
+
+
+def _spell_conditions(
+    description: str, regex: re.Pattern[str]
+) -> list[str] | None:
+    found = {
+        condition
+        for groups in regex.findall(description)
+        for condition in groups
+        if condition
+    }
+    if not found:
+        return None
+    return sorted(found)
+
+
+def _spell_damage_structured(description: str) -> dict[str, Any] | None:
+    match = DESCRIPTION_DAMAGE_RE.search(description)
+    if match is None:
+        return None
+    structured: dict[str, Any] = {
+        "dice": re.sub(r"\s+", "", match.group(1)),
+        "type": match.group(2) if match.group(2) else None,
+    }
+    upgrade_match = CANTRIP_UPGRADE_RE.search(description)
+    if upgrade_match is not None:
+        scaling = re.findall(r"(\d+) \((\d+d\d+)\)", upgrade_match.group(1))
+        structured["cantrip_scaling"] = [
+            {"level": int(level), "dice": dice} for level, dice in scaling
+        ]
+    upcast_match = UPCAST_RE.search(description)
+    if upcast_match is not None:
+        structured["upcast_dice_per_slot"] = {
+            "dice": upcast_match.group(1),
+            "above_level": int(upcast_match.group(2)),
+        }
+    return structured
+
+
+def _spell_descriptions_section(markdown: str) -> str:
+    start = markdown.find("## Spell Descriptions")
+    if start == -1:
+        raise ValueError("Не найден раздел SRD: ## Spell Descriptions")
+    end = markdown.find("## Glossary Conventions", start)
+    if end == -1:
+        raise ValueError(
+            "Не найден конец раздела Spell Descriptions: ## Glossary Conventions"
+        )
+    return markdown[start:end]
+
+
 def _metadata_unbalanced(value: str) -> bool:
     return value.count("(") > value.count(")")
-
-
-def _parse_metadata_line(
-    line: str,
-    metadata: dict[str, str],
-) -> str | None:
-    matches = list(META_PAIR_RE.finditer(line))
-    if not matches:
-        return None
-    current_key: str | None = None
-    for index, match in enumerate(matches):
-        key = (
-            "Components"
-            if match.group(1).startswith("Component")
-            else match.group(1)
-        )
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(line)
-        metadata[key] = line[match.end() : end].strip()
-        current_key = key
-    return current_key
 
 
 def parse_spell_descriptions(
     text: str,
     *,
+    license: str = CATALOG_LICENSE,
     expected: int | None = None,
-) -> dict[str, SpellDescription]:
-    descriptions: dict[str, SpellDescription] = {}
+) -> dict[str, CatalogRow]:
+    spells: dict[str, CatalogRow] = {}
     matches = list(DESCRIPTION_BLOCK_RE.finditer(text))
     for index, match in enumerate(matches):
         name = _strip_emphasis(match.group(1).strip())
@@ -499,8 +512,8 @@ def parse_spell_descriptions(
         )
         if header_index is None:
             continue
-        header = _strip_emphasis(lines[header_index].strip())
-        level_match = DESCRIPTION_LEVEL_RE.match(header)
+        header = _strip_markdown_emphasis(lines[header_index].strip())
+        level_match = SPELL_HEADER_LEVEL_RE.match(header)
         if level_match is not None:
             level = int(level_match.group(1))
             school = level_match.group(2)
@@ -510,7 +523,7 @@ def parse_spell_descriptions(
                 if item.strip()
             )
         else:
-            cantrip_match = DESCRIPTION_CANTRIP_RE.match(header)
+            cantrip_match = SPELL_HEADER_CANTRIP_RE.match(header)
             if cantrip_match is None:
                 continue
             level = 0
@@ -520,17 +533,20 @@ def parse_spell_descriptions(
                 for item in cantrip_match.group(2).split(",")
                 if item.strip()
             )
+        if not classes:
+            raise ValueError(f"У заклинания {name} не указаны классы")
 
         metadata: dict[str, str] = {}
         description_lines: list[str] = []
-        current_key: str | None = None
         description_started = False
+        current_key: str | None = None
         for line in lines[header_index + 1 :]:
             stripped = line.strip()
             if not description_started:
-                key = _parse_metadata_line(stripped, metadata)
-                if key is not None:
-                    current_key = key
+                meta_match = META_BULLET_RE.match(stripped)
+                if meta_match is not None:
+                    current_key = meta_match.group(1)
+                    metadata[current_key] = meta_match.group(2).strip()
                     continue
                 if current_key is not None and _metadata_unbalanced(
                     metadata.get(current_key, "")
@@ -550,59 +566,56 @@ def parse_spell_descriptions(
         if blockquote:
             description = re.split(r"\n## ", description, maxsplit=1)[0].strip()
         description = _strip_markdown_emphasis(description)
+
+        if name in spells:
+            raise ValueError(f"Повторяющееся описание заклинания: {name}")
         duration = metadata.get("Duration")
+        casting_time = metadata.get("Casting Time")
+        components = metadata.get("Components")
         concentration = bool(
             duration and duration.casefold().startswith("concentration")
         )
+        ritual = bool(casting_time and "ritual" in casting_time.casefold())
+        material = bool(components and MATERIAL_COMPONENT_RE.search(components))
         requires_attack_roll, attack_type = _spell_attack(description)
-        descriptions[name] = SpellDescription(
-            name=name,
+        spells[name] = _row(
+            "spell",
+            name,
             level=level,
             school=school,
-            classes=classes,
             properties={
-                "casting_time": metadata.get("Casting Time"),
+                "classes": sorted(classes),
+                "casting_time": casting_time,
                 "range": metadata.get("Range"),
-                "components": metadata.get("Components"),
+                "components": components,
                 "duration": duration,
                 "description": description or None,
                 "concentration": concentration,
+                "ritual": ritual,
+                "material": material,
                 "requires_attack_roll": requires_attack_roll,
                 "attack_type": attack_type,
                 "damage": _spell_damage(description),
+                "damage_structured": _spell_damage_structured(description),
+                "saving_throw": _spell_saving_throw(description),
+                "save_effect": _spell_save_effect(description),
+                "conditions_on_fail": _spell_conditions(
+                    description, CONDITION_FAIL_RE
+                ),
+                "conditions_on_save": _spell_conditions(
+                    description, CONDITION_SAVE_RE
+                ),
             },
+            license=license,
         )
 
-    if expected is not None and len(descriptions) != expected:
+    if expected is not None and len(spells) != expected:
         raise ValueError(
-            f"Найдено {len(descriptions)} описаний заклинаний, "
-            f"ожидалось {expected}"
+            f"Найдено {len(spells)} описаний заклинаний, ожидалось {expected}"
         )
-    if not descriptions:
+    if not spells:
         raise ValueError("Раздел Spell Descriptions не дал ни одной записи")
-    return descriptions
-
-
-def _enrich_spells(
-    spells: list[CatalogRow],
-    descriptions: dict[str, SpellDescription],
-) -> list[CatalogRow]:
-    enriched: list[CatalogRow] = []
-    for row in spells:
-        details = descriptions.get(row.name)
-        if details is None:
-            enriched.append(row)
-            continue
-        if details.level != row.level:
-            raise ValueError(
-                f"У заклинания {row.name} различаются уровни: "
-                f"{row.level} в списке и {details.level} в описании"
-            )
-        properties = dict(row.properties)
-        properties.update(details.properties)
-        properties["concentration"] = bool(properties.get("concentration"))
-        enriched.append(replace(row, properties=properties))
-    return enriched
+    return spells
 
 
 def parse_catalog(
@@ -614,23 +627,13 @@ def parse_catalog(
     weapons = parse_weapons(_section(markdown, "## Weapons"), license=license)
     armor = parse_armor(_section(markdown, "## Armor"), license=license)
     gear = parse_gear(_section(markdown, "## Adventuring Gear"), license=license)
-    spells = parse_spells(
-        markdown,
+    description_text = _spell_descriptions_section(markdown)
+    spells = parse_spell_descriptions(
+        description_text,
         license=license,
-        expected_sections=EXPECTED_SPELL_LISTS if validate_complete else None,
+        expected=EXPECTED_COUNTS["spell"] if validate_complete else None,
     )
-    description_text = _spell_descriptions_section(
-        markdown, required=validate_complete
-    )
-    descriptions = (
-        parse_spell_descriptions(
-            description_text,
-            expected=EXPECTED_SPELL_DESCRIPTIONS if validate_complete else None,
-        )
-        if description_text
-        else {}
-    )
-    rows = [*weapons, *armor, *gear, *_enrich_spells(spells, descriptions)]
+    rows = [*weapons, *armor, *gear, *spells.values()]
     keys = [row.chunk_key for row in rows]
     if len(keys) != len(set(keys)):
         raise ValueError("В каталоге обнаружены повторяющиеся chunk_key")
@@ -689,8 +692,7 @@ def read_catalog(path: Path) -> list[CatalogRow]:
         properties = data.get("properties") or {}
         if not isinstance(properties, dict):
             raise TypeError(
-                f"properties должен быть объектом в {path.name}, "
-                f"строка {line_number}"
+                f"properties должен быть объектом в {path.name}, строка {line_number}"
             )
         row = CatalogRow(
             category=category,

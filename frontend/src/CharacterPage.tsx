@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 
 import { api, ApiError } from "./api";
 import { CharacterForm, draftFromCharacter, emptyDraft } from "./CharacterForm";
-import { CharacterOverview, clampHp } from "./CharacterOverview";
+import { CharacterOverview } from "./CharacterOverview";
 import type {
   CharacterCreatePayload,
   CharacterOptions,
@@ -84,23 +84,6 @@ export function CharacterPage() {
       setEditError(errorMessage(updateFailure));
     } finally {
       setSavingEdit(false);
-    }
-  }
-
-  async function handleAdjustHp(character: CharacterSummary, delta: number) {
-    const next = clampHp(character, delta);
-    if (next === character.current_hp) {
-      return;
-    }
-    try {
-      const updated = await api.updateCharacter(character.id, {
-        current_hp: next,
-      });
-      setCharacters((previous) =>
-        previous.map((item) => (item.id === character.id ? updated : item)),
-      );
-    } catch (hpFailure) {
-      setError(errorMessage(hpFailure));
     }
   }
 
@@ -202,7 +185,6 @@ export function CharacterPage() {
                         setEditError(null);
                       }}
                       onDelete={() => void handleDelete(character.id)}
-                      onAdjustHp={(delta) => handleAdjustHp(character, delta)}
                     />
                   );
                 })}
@@ -219,12 +201,10 @@ function CharacterSheet({
   character,
   onEdit,
   onDelete,
-  onAdjustHp,
 }: {
   character: CharacterSummary;
   onEdit: () => void;
   onDelete: () => void;
-  onAdjustHp: (delta: number) => Promise<void>;
 }) {
   return (
     <article className="sheet">
@@ -253,7 +233,7 @@ function CharacterSheet({
         </div>
       </header>
 
-      <CharacterOverview character={character} onAdjustHp={onAdjustHp} />
+      <CharacterOverview character={character} />
     </article>
   );
 }

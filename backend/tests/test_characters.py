@@ -24,7 +24,6 @@ def character_payload(name: str = "Ariel") -> dict:
         "wisdom": 10,
         "charisma": 10,
         "max_hp": 7,
-        "current_hp": 7,
         "armor_class": 12,
         "speed": 30,
         "notes": "Test character",
@@ -91,12 +90,18 @@ async def test_get_update_and_delete_character(client: AsyncClient) -> None:
 
     response = await client.patch(
         f"/api/v1/characters/{character_id}",
-        json={"name": "Ariel the Brave", "current_hp": 5},
+        json={"name": "Ariel the Brave"},
     )
     assert response.status_code == 200
     updated = response.json()
     assert updated["name"] == "Ariel the Brave"
-    assert updated["current_hp"] == 5
+    assert updated["current_hp"] == created["current_hp"]
+
+    response = await client.patch(
+        f"/api/v1/characters/{character_id}",
+        json={"current_hp": 5},
+    )
+    assert response.status_code == 422
 
     response = await client.delete(f"/api/v1/characters/{character_id}")
     assert response.status_code == 204
@@ -652,16 +657,16 @@ async def test_legacy_character_requires_method_only_when_abilities_change(
     await db_session.refresh(character)
     url = f"/api/v1/characters/{character.id}"
 
-    response = await client.patch(url, json={"current_hp": 3})
+    response = await client.patch(url, json={"notes": "Changed"})
     assert response.status_code == 200, response.text
-    assert response.json()["current_hp"] == 3
+    assert response.json()["current_hp"] == 7
     assert "ability_score_method" not in response.json()["data"]
 
     response = await client.patch(url, json={"level": 2})
     assert response.status_code == 200, response.text
     upgraded = response.json()
     assert upgraded["max_hp"] == 12
-    assert upgraded["current_hp"] == 3
+    assert upgraded["current_hp"] == 7
 
     response = await client.patch(url, json={"strength": 10})
     assert response.status_code == 422
@@ -741,3 +746,100 @@ async def test_patch_rejects_null_ability_score_method(
         json={"ability_score_method": None},
     )
     assert response.status_code == 422
+
+
+async def test_character_derives_combat_data_keys(client: AsyncClient) -> None:
+    await register_and_login(client, "combat-data@example.com")
+
+    created = (
+        await client.post("/api/v1/characters", json=character_payload())
+    ).json()
+    data = created["data"]
+    assert data["hit_dice"] == {"die": 6, "total": 1, "remaining": 1}
+    assert data["spell_slots"] == {
+        "progression": "full",
+        "slots": {"1": {"total": 2, "remaining": 2}},
+    }
+    assert data["death_saves"] == {
+        "successes": 0,
+        "failures": 0,
+        "stable": False,
+        "dead": False,
+    }
+    assert data["concentration"] is None
+
+    barbarian = character_payload("Conan")
+    barbarian["character_class"] = "Barbarian"
+    barbarian["background"] = "Soldier"
+    barbarian["background_ability_bonus"] = {"strength": 2, "dexterity": 1}
+    barbarian["data"] = {"skill_proficiencies": ["Athletics", "Survival"]}
+    created_barbarian = (
+        await client.post("/api/v1/characters", json=barbarian)
+    ).json()
+    assert "data" in created_barbarian, created_barbarian
+    barbarian_data = created_barbarian["data"]
+    assert barbarian_data["hit_dice"] == {"die": 12, "total": 1, "remaining": 1}
+    assert barbarian_data["spell_slots"] is None
+
+
+async def test_patch_ignores_client_combat_data_keys(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "combat-protect@example.com")
+    created = (
+        await client.post("/api/v1/characters", json=character_payload())
+    ).json()
+    url = f"/api/v1/characters/{created['id']}"
+
+    response = await client.patch(
+        url,
+        json={
+            "data": {
+                "hit_dice": {"die": 12, "total": 99, "remaining": 99},
+                "spell_slots": {"progression": "warlock", "total": 99},
+                "concentration": {"catalog_item_id": "not-yours"},
+                "death_saves": {
+                    "successes": 3,
+                    "failures": 3,
+                    "stable": True,
+                    "dead": True,
+                },
+            }
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["hit_dice"] == {"die": 6, "total": 1, "remaining": 1}
+    assert data["spell_slots"] == {
+        "progression": "full",
+        "slots": {"1": {"total": 2, "remaining": 2}},
+    }
+    assert data["concentration"] is None
+    assert data["death_saves"] == {
+        "successes": 0,
+        "failures": 0,
+        "stable": False,
+        "dead": False,
+    }
+
+
+async def test_level_up_extends_slots_and_hit_dice(client: AsyncClient) -> None:
+    await register_and_login(client, "level-up@example.com")
+    created = (
+        await client.post("/api/v1/characters", json=character_payload())
+    ).json()
+    url = f"/api/v1/characters/{created['id']}"
+
+    response = await client.patch(url, json={"level": 2})
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["hit_dice"] == {"die": 6, "total": 2, "remaining": 1}
+    assert data["spell_slots"]["slots"]["1"] == {"total": 3, "remaining": 3}
+
+    response = await client.patch(url, json={"character_class": "Warlock"})
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["spell_slots"]["progression"] == "warlock"
+    assert data["spell_slots"]["total"] == 2
+    assert data["spell_slots"]["remaining"] == 2
+    assert data["spell_slots"]["slot_level"] == 1

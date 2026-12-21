@@ -92,6 +92,14 @@ class CharacterCreate(CharacterBase):
     armor_class: int | None = Field(default=None, ge=0)
     speed: int | None = Field(default=None, ge=0)
 
+    @model_validator(mode="after")
+    def reject_client_current_hp(self) -> CharacterCreate:
+        if self.current_hp is not None:
+            raise ValueError(
+                "Текущие хиты рассчитывает сервер: поле недоступно клиенту"
+            )
+        return self
+
 
 class CharacterUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
@@ -124,6 +132,14 @@ class CharacterUpdate(BaseModel):
         for field in self.model_fields_set & REQUIRED_UPDATE_FIELDS:
             if getattr(self, field) is None:
                 raise ValueError(f"Поле {field} не может быть null")
+        return self
+
+    @model_validator(mode="after")
+    def reject_client_current_hp(self) -> CharacterUpdate:
+        if self.current_hp is not None:
+            raise ValueError(
+                "Текущие хиты рассчитывает сервер: поле недоступно клиенту"
+            )
         return self
 
 

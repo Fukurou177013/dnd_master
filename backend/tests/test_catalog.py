@@ -15,7 +15,6 @@ from app.scripts.parse_catalog import (
     parse_catalog,
     parse_gear,
     parse_spell_descriptions,
-    parse_spells,
     parse_weapons,
     read_catalog,
     write_catalog,
@@ -24,166 +23,126 @@ from app.scripts.parse_catalog import (
 PASSWORD = "correct horse battery staple"
 
 WEAPONS_MD = """
-| **Name** | **Damage** | **Properties** | **Mastery** | **Weight** | **Cost** |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| *Simple Melee Weapons* | | | | | |
+| Simple Melee Weapons | Damage | Properties | Mastery | Weight | Cost |
+|---|---|---|---|---|---|
 | Dagger | 1d4 Piercing | Finesse, Light, Thrown (Range 20/60) | Nick | 1 lb. | 2 GP |
 | Greatclub | 1d8 Bludgeoning | Two-Handed | Push | 10 lb. | 2 SP |
 """
 
 ARMOR_MD = """
-| **Armor** | **Armor Class (AC)** | **Strength** | **Stealth** | **Weight** | **Cost** |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Light Armor (1 Minute to Don or Doff)** | | | | | |
-| Leather Armor | 11 + Dex modifier | - | - | 10 lb. | 10 GP |
-| **Heavy Armor (10 Minutes to Don and 5 Minutes to Doff)** | | | | | |
+| Light Armor (1 Minute to Don or Doff) | Armor Class (AC) | Strength | Stealth | Weight | Cost |
+|---|---|---|---|---|---|
+| Leather Armor | 11 + Dex modifier | — | — | 10 lb. | 10 GP |
+
+| Heavy Armor (10 Minutes to Don and 5 Minutes to Doff) | Armor Class (AC) | Strength | Stealth | Weight | Cost |
+|---|---|---|---|---|---|
 | Chain Mail | 16 | Str 13 | Disadvantage | 55 lb. | 75 GP |
-| **Shield** | | | | | |
-| Shield | +2 | - | - | 6 lb. | 10 GP |
+
+| Shield (Utilize Action to Don or Doff) | Armor Class (AC) | Weight | Cost |
+|---|---|---|---|
+| Shield | +2 | 6 lb. | 10 GP |
 """
 
 GEAR_MD = """
-| **Item** | **Weight** | **Cost** |
-| :--- | :--- | :--- |
+| Item | Weight | Cost |
+|---|---|---|
 | Acid | 1 lb. | 25 GP |
 | Rope | 5 lb. | 1 GP |
 """
-
-SPELLS_MD = """
-### Cantrips (Level 0 Bard Spells)
-
-| **Spell** | **School** | **Special** |
-| :--- | :--- | :--- |
-| Light | Evocation | - |
-
-**Level 1 Paladin Spells**
-
-| **Spell** | **School** | **Special** |
-| :--- | :--- | :--- |
-| Bless | Enchantment | C, M |
-| Shield | Abjuration | - |
-
-### Level 1 Wizard Spells
-
-| **Spell** | **School** | **Special** |
-| :--- | :--- | :--- |
-| Bless | Enchantment | C, M |
-| Shield | Abjuration | - |
-"""
-
 
 SPELL_DESCRIPTIONS_MD = """
 ## Spell Descriptions
 
 ### Light
-*Evocation Cantrip (Bard)*
 
-**Casting Time:** Action
+_Evocation Cantrip (Bard)_
 
-**Range:** Touch
-
-**Components:** V, M (a firefly)
-
-**Duration:** 1 hour
+- **Casting Time:** Action
+- **Range:** Touch
+- **Components:** V, M (a firefly)
+- **Duration:** 1 hour
 
 You touch one object and make it shed bright light.
 
-### Bless
-*Level 1 Enchantment (Cleric, Paladin, Wizard)*
+### Burning Hands
 
-**Casting Time:** Action
+_Level 1 Evocation (Bard, Sorcerer, Wizard)_
 
-**Range:** 30 feet
+- **Casting Time:** Action
+- **Range:** Self (15-foot Cone)
+- **Components:** V, S
+- **Duration:** Instantaneous
 
-**Components:** V, S, M (holy water)
+Each creature in a 15-foot Cone originating from you must succeed on a Dexterity saving throw or take 3d6 Fire damage. On a successful save, a creature takes half as much damage.
 
-**Duration:** Concentration, up to 1 minute
-
-Up to three creatures of your choice must make a Charisma saving throw.
+_**Using a Higher-Level Spell Slot.**_ The damage increases by 1d6 for each spell slot level above 1.
 
 ### Fire Bolt
-*Evocation Cantrip (Wizard)*
 
-**Casting Time:** Action
+_Evocation Cantrip (Wizard)_
 
-**Range:** 120 feet
+- **Casting Time:** Action
+- **Range:** 120 feet
+- **Components:** V, S
+- **Duration:** Instantaneous
 
-**Components:** V, S
+You hurl a mote of fire. Make a ranged spell attack against the target. On a hit, the target takes 1d10 Fire damage.
 
-**Duration:** Instantaneous
+_**Cantrip Upgrade.**_ The damage increases by 1d10 when you reach levels 5 (2d10), 11 (3d10), and 17 (4d10).
 
-You hurl a mote of fire. Make a ranged spell attack against the target. On a
-hit, the target takes 1d10 Fire damage.
+### Hold Person
 
-### Guidance
-*Divination Cantrip (Cleric, Druid)*
+_Level 2 Enchantment (Bard, Cleric, Druid, Sorcerer, Warlock, Wizard)_
 
-**Casting Time:** Action
+- **Casting Time:** Action
+- **Range:** 60 feet
+- **Components:** V, S, M (a small, straight piece of iron)
+- **Duration:** Concentration, up to 1 minute
 
-**Range:** Touch **Component:** V, S
-
-**Duration:** Concentration, up to 1 minute
-
-You touch a willing creature and choose a skill.
+One Large or Medium creature must succeed on a Wisdom saving throw or have the Paralyzed condition for the duration.
 
 ### Arcane Sword
-*Level 7 Evocation (Bard, Wizard)*
 
-**Casting Time:** Action
+_Level 7 Evocation (Bard, Wizard)_
 
-**Range:** 90 feet
-
-**Components:** V, S, M (a miniature sword worth
+- **Casting Time:** Action
+- **Range:** 90 feet
+- **Components:** V, S, M (a miniature sword worth
 
 250+ GP)
-
-**Duration:** Concentration, up to 1 minute
+- **Duration:** Concentration, up to 1 minute
 
 You create a spectral sword that hovers within range.
 
-### Mislead
-*Level 5 Illusion (Bard, Warlock, Wizard)*
-
-**Casting Time:** Action
-
-**Range:** Self
-
-**Components:** S
-
-**Duration:** Concentration, up to 1 hour
-
-You become invisible. The illusion ends early if you make an attack roll.
-
 ### Suggestion
-*Level 2 Enchantment (Bard, Sorcerer, Warlock, Wizard)*
 
-**Casting Time:** Action
+_Level 2 Enchantment (Bard, Sorcerer, Warlock, Wizard)_
 
-**Range:** 30 feet
-
-**Components:** V, M (a drop of honey)
-
-**Duration:** Concentration, up to 8 hours
+- **Casting Time:** Action
+- **Range:** 30 feet
+- **Components:** V, M (a drop of honey)
+- **Duration:** Concentration, up to 8 hours
 
 You suggest a course of activity to one creature.
 
 > # Summon Dragon
 
-*Level 5 Conjuration (Wizard)*
+_Level 5 Conjuration (Wizard)_
 
-**Casting Time:** Action
-
-> **Range:** 60 feet
-
-**Components:** V, S, M (an object with the image of a dragon)
-
-**Duration:** Concentration, up to 1 hour
+> - **Casting Time:** Action
+> - **Range:** 60 feet
+> - **Components:** V, S, M (an object with the image of a dragon)
+> - **Duration:** Concentration, up to 1 hour
 
 You call forth a Dragon spirit.
 
 ## Draconic Spirit
 
 This stat block must not become part of the spell description.
+
+## Glossary Conventions
+
+End of the spell descriptions.
 """
 
 
@@ -196,7 +155,6 @@ def full_markdown() -> str:
         + "\n## Adventuring Gear\n\n"
         + GEAR_MD
         + "\n# Spells\n\n"
-        + SPELLS_MD
         + SPELL_DESCRIPTIONS_MD
     )
 
@@ -258,7 +216,6 @@ def character_payload() -> dict:
         "wisdom": 10,
         "charisma": 10,
         "max_hp": 7,
-        "current_hp": 7,
         "armor_class": 12,
         "speed": 30,
         "notes": "Test character",
@@ -325,56 +282,37 @@ def test_parse_gear_rows() -> None:
     ]
 
 
-def test_parse_spells_merges_classes_and_handles_bold_levels() -> None:
-    rows = parse_spells(SPELLS_MD)
-    by_key = {(row.name, row.level): row for row in rows}
-    assert len(rows) == 3
-    light = by_key[("Light", 0)]
+def test_parse_spell_descriptions_classes_and_flags() -> None:
+    descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD)
+
+    light = descriptions["Light"]
+    assert light.level == 0
+    assert light.school == "Evocation"
     assert light.properties["classes"] == ["Bard"]
-    bless = by_key[("Bless", 1)]
-    assert bless.school == "Enchantment"
-    assert bless.properties["classes"] == ["Paladin", "Wizard"]
-    assert bless.properties["concentration"] is True
-    assert bless.properties["material"] is True
-    assert by_key[("Shield", 1)].properties["classes"] == ["Paladin", "Wizard"]
+    assert light.properties["material"] is True
+    assert light.properties["concentration"] is False
 
+    hold_person = descriptions["Hold Person"]
+    assert hold_person.level == 2
+    assert hold_person.properties["concentration"] is True
+    assert hold_person.properties["classes"] == [
+        "Bard",
+        "Cleric",
+        "Druid",
+        "Sorcerer",
+        "Warlock",
+        "Wizard",
+    ]
 
-def test_parse_spells_accepts_plain_header() -> None:
-    markdown = """
-### Level 9 Cleric Spells
-
-| Spell | School | Special |
-| :--- | :--- | :--- |
-| Mass Heal | Abjuration | - |
-"""
-    rows = parse_spells(markdown)
-    assert len(rows) == 1
-    assert rows[0].name == "Mass Heal"
-    assert rows[0].level == 9
-    assert rows[0].properties["classes"] == ["Cleric"]
-
-
-def test_parse_spells_requires_expected_sections() -> None:
-    assert len(parse_spells(SPELLS_MD, expected_sections=3)) == 3
-    with pytest.raises(ValueError):
-        parse_spells(SPELLS_MD, expected_sections=4)
-
-
-def test_parse_spells_rejects_known_heading_without_table() -> None:
-    with pytest.raises(ValueError):
-        parse_spells("### Level 1 Bard Spells\n\nНет таблицы\n")
-
-
-def test_parse_spells_rejects_unknown_special_token() -> None:
-    markdown = """
-### Level 1 Bard Spells
-
-| **Spell** | **School** | **Special** |
-| :--- | :--- | :--- |
-| Bane | Enchantment | X |
-"""
-    with pytest.raises(ValueError):
-        parse_spells(markdown)
+    burning_hands = descriptions["Burning Hands"]
+    assert burning_hands.properties["saving_throw"] == "dexterity"
+    assert burning_hands.properties["save_effect"] == "half"
+    assert burning_hands.properties["damage"] == "3d6 Fire"
+    assert burning_hands.properties["damage_structured"] == {
+        "dice": "3d6",
+        "type": "Fire",
+        "upcast_dice_per_slot": {"dice": "1d6", "above_level": 1},
+    }
 
 
 def test_parse_spell_descriptions_extracts_mechanics() -> None:
@@ -390,21 +328,27 @@ def test_parse_spell_descriptions_extracts_mechanics() -> None:
     assert fire_bolt.properties["requires_attack_roll"] is True
     assert fire_bolt.properties["attack_type"] == "ranged"
     assert fire_bolt.properties["damage"] == "1d10 Fire"
+    assert fire_bolt.properties["damage_structured"] == {
+        "dice": "1d10",
+        "type": "Fire",
+        "cantrip_scaling": [
+            {"level": 5, "dice": "2d10"},
+            {"level": 11, "dice": "3d10"},
+            {"level": 17, "dice": "4d10"},
+        ],
+    }
     assert "1d10 Fire damage" in fire_bolt.properties["description"]
 
-    bless = descriptions["Bless"]
-    assert bless.level == 1
-    assert bless.properties["concentration"] is True
-    assert bless.properties["requires_attack_roll"] is False
-    assert "*" not in bless.properties["description"]
+    hold_person = descriptions["Hold Person"]
+    assert hold_person.properties["saving_throw"] == "wisdom"
+    assert hold_person.properties["save_effect"] == "none"
+    assert hold_person.properties["conditions_on_fail"] == ["Paralyzed"]
+    assert hold_person.properties["damage"] is None
+    assert hold_person.properties["damage_structured"] is None
 
 
 def test_parse_spell_descriptions_handles_wrapping_and_blockquotes() -> None:
     descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD)
-
-    guidance = descriptions["Guidance"]
-    assert guidance.properties["range"] == "Touch"
-    assert guidance.properties["components"] == "V, S"
 
     arcane_sword = descriptions["Arcane Sword"]
     assert arcane_sword.properties["components"] == (
@@ -414,16 +358,51 @@ def test_parse_spell_descriptions_handles_wrapping_and_blockquotes() -> None:
         "You create a spectral sword that hovers within range."
     )
 
-    mislead = descriptions["Mislead"]
-    assert mislead.properties["requires_attack_roll"] is False
-    assert mislead.properties["attack_type"] is None
-
     suggestion = descriptions["Suggestion"]
     assert suggestion.properties["range"] == "30 feet"
     assert "Summon Dragon" not in suggestion.properties["description"]
     summon = descriptions["Summon Dragon"]
     assert summon.properties["range"] == "60 feet"
     assert summon.properties["description"] == "You call forth a Dragon spirit."
+
+
+def test_parse_spell_descriptions_requires_classes() -> None:
+    markdown = """
+### Mordenkainen's Sword
+
+_Level 7 Evocation_
+
+- **Casting Time:** Action
+
+You create a sword.
+"""
+    with pytest.raises(ValueError):
+        parse_spell_descriptions(markdown)
+
+
+def test_parse_spell_descriptions_rejects_duplicates() -> None:
+    markdown = """
+### Light
+
+_Evocation Cantrip (Bard)_
+
+You touch one object.
+
+### Light
+
+_Evocation Cantrip (Wizard)_
+
+You touch one object again.
+"""
+    with pytest.raises(ValueError):
+        parse_spell_descriptions(markdown)
+
+
+def test_parse_spell_descriptions_validates_expected_count() -> None:
+    descriptions = parse_spell_descriptions(SPELL_DESCRIPTIONS_MD, expected=7)
+    assert len(descriptions) == 7
+    with pytest.raises(ValueError):
+        parse_spell_descriptions(SPELL_DESCRIPTIONS_MD, expected=6)
 
 
 def test_parse_catalog_enriches_spell_rows() -> None:

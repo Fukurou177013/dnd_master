@@ -35,7 +35,8 @@ def split_row(line: str) -> list[str]:
     stripped = line.strip()
     if not stripped.startswith("|"):
         return []
-    return [cell.strip() for cell in stripped.strip("|").split("|")]
+    cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+    return [cell.replace("—", "-") for cell in cells]
 
 
 def is_separator(cells: list[str]) -> bool:

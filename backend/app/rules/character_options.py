@@ -93,6 +93,17 @@ CLASS_LANGUAGE_GRANTS: dict[str, dict[str, tuple[tuple[Any, ...], ...]]] = {
     },
 }
 
+SPELL_SLOT_PROGRESSIONS: dict[str, str] = {
+    "Bard": "full",
+    "Cleric": "full",
+    "Druid": "full",
+    "Sorcerer": "full",
+    "Wizard": "full",
+    "Paladin": "half",
+    "Ranger": "half",
+    "Warlock": "warlock",
+}
+
 
 class CharacterRulesError(ValueError):
     pass
@@ -282,6 +293,22 @@ def character_options(rules: RulesIndex) -> dict[str, Any]:
             }
             for row in rules.list("feat")
         ],
+        "conditions": [
+            {
+                "key": row.key,
+                "name": row.name,
+                "name_ru": row.name_ru,
+                "effects": row.properties.get("effects", {}),
+            }
+            for row in rules.list("condition")
+        ],
+        "spell_slot_tables": {
+            row.key: {
+                "columns": list(row.properties.get("columns", [])),
+                "rows": [list(row) for row in row.properties.get("rows", [])],
+            }
+            for row in rules.list("spell_slot_table")
+        },
         "language_rules": {
             "fixed": ["Common"],
             "standard": [
@@ -986,6 +1013,156 @@ def build_character_values(
     data.pop("currency", None)
     data.pop("passive_effects", None)
     data.pop("passive_skills", None)
+    data.pop("hit_dice", None)
+    data.pop("spell_slots", None)
+    data.pop("concentration", None)
+    data.pop("death_saves", None)
+
+    previous_data = existing_data if isinstance(existing_data, dict) else {}
+    class_changed = (
+        existing is None
+        or str(getattr(existing, "character_class", "") or "") != character_class
+    )
+
+    hit_die = int(class_props["hit_die"])
+    previous_hit_dice = previous_data.get("hit_dice")
+    if (
+        not class_changed
+        and isinstance(previous_hit_dice, dict)
+        and previous_hit_dice.get("die") == hit_die
+        and isinstance(previous_hit_dice.get("remaining"), int)
+    ):
+        hit_dice_remaining = min(max(previous_hit_dice["remaining"], 0), level)
+    else:
+        hit_dice_remaining = level
+    data["hit_dice"] = {
+        "die": hit_die,
+        "total": level,
+        "remaining": hit_dice_remaining,
+    }
+
+    progression = SPELL_SLOT_PROGRESSIONS.get(character_class)
+    if progression is None:
+        data["spell_slots"] = None
+    else:
+        slot_table = rules.get("spell_slot_table", progression)
+        slot_rows = (
+            slot_table.properties.get("rows") if slot_table is not None else []
+        )
+        level_row = next(
+            (
+                row
+                for row in slot_rows
+                if row and str(row[0]).strip() == str(level)
+            ),
+            None,
+        )
+        if progression == "warlock":
+            total = int(level_row[1]) if level_row and len(level_row) > 1 else 0
+            slot_level = (
+                int(level_row[2]) if level_row and len(level_row) > 2 else 1
+            )
+            previous_slots = previous_data.get("spell_slots")
+            remaining = total
+            if (
+                not class_changed
+                and isinstance(previous_slots, dict)
+                and previous_slots.get("progression") == "warlock"
+                and isinstance(previous_slots.get("total"), int)
+                and isinstance(previous_slots.get("remaining"), int)
+            ):
+                remaining = min(
+                    max(
+                        previous_slots["remaining"]
+                        + max(total - previous_slots["total"], 0),
+                        0,
+                    ),
+                    total,
+                )
+            data["spell_slots"] = {
+                "progression": "warlock",
+                "total": total,
+                "remaining": remaining,
+                "slot_level": slot_level,
+            }
+        else:
+            columns = (
+                slot_table.properties.get("columns") if slot_table else []
+            )
+            spell_levels = [
+                int(column.removeprefix("slots_"))
+                for column in columns[1:]
+                if str(column).startswith("slots_")
+            ]
+            previous_slots = previous_data.get("spell_slots")
+            previous_valid = (
+                not class_changed
+                and isinstance(previous_slots, dict)
+                and previous_slots.get("progression") == progression
+                and isinstance(previous_slots.get("slots"), dict)
+            )
+            slots: dict[str, dict[str, int]] = {}
+            for offset, spell_level in enumerate(spell_levels):
+                total = (
+                    int(level_row[offset + 1])
+                    if level_row and offset + 1 < len(level_row)
+                    else 0
+                )
+                if total <= 0:
+                    continue
+                remaining = total
+                if previous_valid:
+                    previous_entry = previous_slots["slots"].get(
+                        str(spell_level)
+                    )
+                    if isinstance(previous_entry, dict) and isinstance(
+                        previous_entry.get("total"), int
+                    ) and isinstance(previous_entry.get("remaining"), int):
+                        remaining = min(
+                            max(
+                                previous_entry["remaining"]
+                                + max(total - previous_entry["total"], 0),
+                                0,
+                            ),
+                            total,
+                        )
+                slots[str(spell_level)] = {
+                    "total": total,
+                    "remaining": remaining,
+                }
+            data["spell_slots"] = {"progression": progression, "slots": slots}
+
+    previous_concentration = previous_data.get("concentration")
+    data["concentration"] = (
+        previous_concentration
+        if isinstance(previous_concentration, dict)
+        and isinstance(previous_concentration.get("catalog_item_id"), str)
+        else None
+    )
+
+    previous_death_saves = previous_data.get("death_saves")
+    death_saves: dict[str, Any] = {
+        "successes": 0,
+        "failures": 0,
+        "stable": False,
+        "dead": False,
+    }
+    if isinstance(previous_death_saves, dict) and all(
+        isinstance(previous_death_saves.get(key), int)
+        and not isinstance(previous_death_saves.get(key), bool)
+        and 0 <= previous_death_saves[key] <= 3
+        for key in ("successes", "failures")
+    ) and isinstance(previous_death_saves.get("stable"), bool) and isinstance(
+        previous_death_saves.get("dead"), bool
+    ):
+        death_saves = {
+            "successes": previous_death_saves["successes"],
+            "failures": previous_death_saves["failures"],
+            "stable": previous_death_saves["stable"],
+            "dead": previous_death_saves["dead"],
+        }
+    data["death_saves"] = death_saves
+
     data["rule_options"] = {
         "species": species,
         "subspecies": subspecies_key,

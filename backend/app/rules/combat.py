@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from app.rules.character_options import CharacterRulesError
+from app.rules.combat_events import (
+    DamageEvent,
+    DamageRoll,
+    DeathSaveEvent,
+)
+
+NAT20 = 20
+NAT1 = 1
+DEATH_SAVE_DC = 10
+CONCENTRATION_DC_MIN = 10
+CONCENTRATION_DC_MAX = 30
+
+DICE_EXPR_RE = re.compile(
+    r"^(?P<count>\d+)d(?P<sides>\d+)(?:\s*(?P<sign>[+-])\s*(?P<flat>\d+))?$"
+)
+
+CHECK_MODES = ("normal", "advantage", "disadvantage")
+
+
+def parse_dice_expression(expression: str) -> tuple[int, int, int]:
+    match = DICE_EXPR_RE.match(expression.strip().replace(" ", ""))
+    if match is None:
+        raise CharacterRulesError(
+            f"Некорректное выражение урона: {expression}"
+        )
+    count = int(match.group("count"))
+    sides = int(match.group("sides"))
+    flat = int(match.group("flat") or 0)
+    if match.group("sign") == "-":
+        flat = -flat
+    if count < 1 or count > 100:
+        raise CharacterRulesError(
+            f"Некорректное число костей: {expression}"
+        )
+    if sides < 2 or sides > 100:
+        raise CharacterRulesError(
+            f"Некорректное число граней: {expression}"
+        )
+    return count, sides, flat
+
+
+def roll_damage(
+    generator: Any,
+    expression: str,
+    *,
+    critical: bool = False,
+) -> DamageRoll:
+    count, sides, flat = parse_dice_expression(expression)
+    if critical:
+        count *= 2
+    rolls = []
+    for _ in range(count):
+        value = generator.roll_die(sides)
+        if not 1 <= value <= sides:
+            raise CharacterRulesError(
+                "Генератор броска вернул недопустимое значение"
+            )
+        rolls.append(value)
+    amount = sum(rolls) + flat
+    return DamageRoll(
+        dice=expression,
+        amount=max(amount, 0),
+        damage_type=None,
+        critical=critical,
+    )
+
+
+def attack_outcome(
+    attack_bonus: int,
+    d20: int,
+    target_ac: int | None,
+    *,
+    mode: str = "normal",
+    critical_on_nat20: bool = True,
+) -> dict[str, Any]:
+    if mode not in CHECK_MODES:
+        raise CharacterRulesError(f"Недопустимый режим броска: {mode}")
+    if not NAT1 <= d20 <= NAT20:
+        raise CharacterRulesError("Значение d20 вне диапазона")
+    total = attack_bonus + d20
+    hit: bool
+    critical = False
+    if d20 == NAT20:
+        hit = True
+        critical = critical_on_nat20
+    elif d20 == NAT1:
+        hit = False
+    elif target_ac is None:
+        hit = True
+    else:
+        hit = total >= target_ac
+    return {
+        "d20": d20,
+        "mode": mode,
+        "attack_bonus": attack_bonus,
+        "attack_total": total,
+        "target_ac": target_ac,
+        "hit": hit,
+        "critical": critical,
+    }
+
+
+def apply_damage(
+    target: dict[str, Any],
+    amount: int,
+    *,
+    damage_type: str | None,
+) -> tuple[dict[str, Any], DamageEvent]:
+    if amount < 0:
+        raise CharacterRulesError("Урон не может быть отрицательным")
+    hp_before = int(target.get("hp", 0))
+    temp_before = int(target.get("temp_hp", 0))
+    remaining = amount
+    temp_after = temp_before
+    if temp_before > 0:
+        absorbed = min(temp_before, remaining)
+        temp_after = temp_before - absorbed
+        remaining -= absorbed
+    hp_after = max(hp_before - remaining, 0)
+    updated = {
+        **target,
+        "hp": hp_after,
+        "temp_hp": temp_after,
+    }
+    knocked_out = hp_before > 0 and hp_after == 0
+    dead = False
+    if knocked_out and bool(target.get("is_monster")):
+        dead = True
+        knocked_out = False
+        updated["dead"] = True
+    event = DamageEvent(
+        target=str(target.get("name", "")),
+        hp_before=hp_before,
+        hp_after=hp_after,
+        temp_hp_before=temp_before,
+        temp_hp_after=temp_after,
+        damage_amount=amount,
+        damage_type=damage_type,
+        knocked_out=knocked_out,
+        dead=dead,
+    )
+    return updated, event
+
+
+def apply_heal(
+    target: dict[str, Any],
+    amount: int,
+) -> tuple[dict[str, Any], Any]:
+    from app.rules.combat_events import HealEvent
+
+    if amount < 0:
+        raise CharacterRulesError("Лечение не может быть отрицательным")
+    hp_before = int(target.get("hp", 0))
+    max_hp = int(target.get("max_hp", hp_before))
+    hp_after = min(hp_before + amount, max_hp)
+    updated = {**target, "hp": hp_after}
+    event = HealEvent(
+        target=str(target.get("name", "")),
+        amount=hp_after - hp_before,
+        hp_before=hp_before,
+        hp_after=hp_after,
+    )
+    return updated, event
+
+
+def grant_temp_hp(
+    target: dict[str, Any],
+    amount: int,
+) -> tuple[dict[str, Any], Any]:
+    from app.rules.combat_events import TempHpEvent
+
+    if amount <= 0:
+        raise CharacterRulesError(
+            "Временные хиты должны быть положительным числом"
+        )
+    temp_before = int(target.get("temp_hp", 0))
+    temp_after = max(temp_before, amount)
+    updated = {**target, "temp_hp": temp_after}
+    event = TempHpEvent(
+        target=str(target.get("name", "")),
+        amount=temp_after - temp_before,
+        temp_hp_before=temp_before,
+        temp_hp_after=temp_after,
+    )
+    return updated, event
+
+
+def resolve_death_save(
+    *,
+    d20: int,
+    successes: int,
+    failures: int,
+    stable: bool,
+    dead: bool,
+) -> tuple[dict[str, Any], DeathSaveEvent]:
+    if not NAT1 <= d20 <= NAT20:
+        raise CharacterRulesError("Значение d20 вне диапазона")
+    if stable or dead:
+        raise CharacterRulesError(
+            "Спасброски от смерти недоступны: персонаж стабилен или мёртв"
+        )
+    hp_regained = 0
+    outcome: str
+    if d20 == NAT20:
+        outcome = "critical_success"
+        hp_regained = 1
+        successes = 0
+        failures = 0
+        stable = False
+        dead = False
+    elif d20 == NAT1:
+        outcome = "critical_failure"
+        successes = 0
+        failures = 0
+        stable = False
+        dead = True
+    elif d20 >= DEATH_SAVE_DC:
+        outcome = "success"
+        successes += 1
+        if successes >= 3:
+            outcome = "stabilized"
+            successes = 0
+            failures = 0
+            stable = True
+    else:
+        outcome = "failure"
+        failures += 1
+        if failures >= 3:
+            outcome = "dead"
+            successes = 0
+            failures = 0
+            dead = True
+    event = DeathSaveEvent(
+        actor="",
+        d20=d20,
+        outcome=outcome,
+        successes=successes,
+        failures=failures,
+        stable=stable,
+        dead=dead,
+        hp_regained=hp_regained,
+    )
+    state = {
+        "successes": successes,
+        "failures": failures,
+        "stable": stable,
+        "dead": dead,
+    }
+    return state, event
+
+
+def concentration_save_dc(damage_amount: int) -> int:
+    if damage_amount < 0:
+        raise CharacterRulesError("Урон не может быть отрицательным")
+    return min(
+        max(CONCENTRATION_DC_MIN, damage_amount // 2),
+        CONCENTRATION_DC_MAX,
+    )
+
+
+def resolve_concentration_save(
+    *,
+    d20: int,
+    modifier: int,
+    damage_amount: int,
+) -> bool:
+    if not NAT1 <= d20 <= NAT20:
+        raise CharacterRulesError("Значение d20 вне диапазона")
+    dc = concentration_save_dc(damage_amount)
+    return d20 + modifier >= dc
+
+
+def _damage_potential(damage: list[Any]) -> int:
+    potential = 0
+    for entry in damage:
+        if not isinstance(entry, dict):
+            return 0
+        try:
+            count, sides, flat = parse_dice_expression(
+                str(entry.get("dice", ""))
+            )
+        except CharacterRulesError:
+            return 0
+        potential += count * sides // 2 + 1 + flat
+    return potential
+
+
+def monster_best_attack(properties: dict[str, Any]) -> dict[str, Any] | None:
+    """Выбирает детерминированную политику лучшей атаки монстра."""
+    actions = properties.get("actions") or []
+    melee: tuple[dict[str, Any], int] | None = None
+    ranged: tuple[dict[str, Any], int] | None = None
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        kind = action.get("kind")
+        if kind not in ("melee", "melee_or_ranged", "ranged"):
+            continue
+        potential = _damage_potential(action.get("damage") or [])
+        if potential <= 0:
+            continue
+        if kind in ("melee", "melee_or_ranged") and (
+            melee is None or potential > melee[1]
+        ):
+            melee = (action, potential)
+        if kind in ("ranged", "melee_or_ranged") and (
+            ranged is None or potential > ranged[1]
+        ):
+            ranged = (action, potential)
+    if melee is not None:
+        return melee[0]
+    if ranged is not None:
+        return ranged[0]
+    return None
+
+
+def creature_state_from_statblock(
+    statblock: dict[str, Any],
+    *,
+    instance_id: str,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    hp = statblock.get("hp") or {}
+    return {
+        "id": instance_id,
+        "key": statblock.get("key", instance_id),
+        "name": display_name or statblock.get("name", instance_id),
+        "is_monster": True,
+        "ac": int(statblock.get("ac", 10)),
+        "hp": int(hp.get("average", 1)),
+        "max_hp": int(hp.get("average", 1)),
+        "temp_hp": 0,
+        "initiative_bonus": int(statblock.get("initiative", 0)),
+        "conditions": {},
+    }

@@ -36,7 +36,6 @@ def character_payload() -> dict:
         "intelligence": 16,
         "wisdom": 10,
         "charisma": 10,
-        "current_hp": 7,
         "data": {"skills": ["Arcana", "History"]},
     }
 
@@ -320,7 +319,7 @@ async def test_concurrent_award_is_not_granted_twice(
         stored.inspiration = True
         await other.commit()
 
-    user_message, roll, replay = await _ensure_user_message(
+    user_message, roll, _combat, replay = await _ensure_user_message(
         db_session,
         campaign=campaign,
         character=character,

@@ -24,7 +24,6 @@ def character_payload(name: str = "Ariel") -> dict:
         "wisdom": 10,
         "charisma": 10,
         "max_hp": 7,
-        "current_hp": 7,
         "armor_class": 12,
         "speed": 30,
         "notes": "Test character",

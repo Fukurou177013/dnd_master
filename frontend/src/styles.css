@@ -511,18 +511,33 @@ select:disabled {
   flex-wrap: wrap;
 }
 
-.hp-controls {
+.combat-card {
+  margin-top: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--border-soft, #3a2f22);
+  border-radius: 0.5rem;
+  background: rgba(120, 90, 40, 0.12);
   display: flex;
-  align-items: center;
-  gap: 0.35rem;
+  flex-direction: column;
+  gap: 0.25rem;
 }
 
-.hp-controls .button {
-  flex: 1;
-  min-width: 0;
-  min-height: 1.7rem;
-  padding: 0.05rem 0.3rem;
-  font-size: 1rem;
+.combat-card ul {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.combat-card li {
+  font-size: 0.82rem;
+  line-height: 1.35;
+}
+
+.tag-danger {
+  border-color: #a33;
+  color: #c96;
 }
 
 .stat-row {

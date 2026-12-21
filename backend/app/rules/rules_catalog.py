@@ -12,6 +12,7 @@ RULE_CATEGORIES: tuple[str, ...] = (
     "condition",
     "equipment_pack",
     "resource_table",
+    "spell_slot_table",
 )
 
 CATEGORY_ORDER = {
@@ -25,7 +26,9 @@ CHARACTER_RUNTIME_CATEGORIES: tuple[str, ...] = (
     "class",
     "subclass",
     "feat",
+    "condition",
     "resource_table",
+    "spell_slot_table",
 )
 
 RULES_DIR = Path(__file__).resolve().parents[2] / "data" / "rules"

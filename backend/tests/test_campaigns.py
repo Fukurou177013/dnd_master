@@ -50,7 +50,6 @@ def character_payload() -> dict:
         "intelligence": 16,
         "wisdom": 10,
         "charisma": 10,
-        "current_hp": 7,
         "data": {"skills": ["Arcana", "History"]},
     }
 

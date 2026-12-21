@@ -9,10 +9,11 @@ from app.models.catalog import CatalogItem
 from app.models.character import (
     Character,
     CharacterAttack,
+    CharacterCondition,
     CharacterItem,
     CharacterSpell,
 )
-from app.models.rules import RuleOption
+from app.models.rules import MonsterStatblock, RuleOption
 from app.models.session import UserSession
 from app.models.user import User
 
@@ -24,8 +25,10 @@ __all__ = [
     "CatalogItem",
     "Character",
     "CharacterAttack",
+    "CharacterCondition",
     "CharacterItem",
     "CharacterSpell",
+    "MonsterStatblock",
     "RuleOption",
     "SrdChunk",
     "User",

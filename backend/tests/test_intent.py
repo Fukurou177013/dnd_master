@@ -214,18 +214,35 @@ def test_conflicting_action_checks_are_ambiguous() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "category"),
+    ("text", "category", "kind"),
     [
-        ("Я атакую ближайшего грузчика.", "combat"),
-        ("Бонусным действием я кастую Hex.", "magic"),
+        ("Я атакую ближайшего грузчика.", "combat", "attack"),
+        ("Бонусным действием я кастую Hex.", "magic", "cast"),
     ],
 )
-def test_combat_and_magic_actions_are_deferred(
+def test_combat_and_magic_actions_classified(
     text: str,
     category: str,
+    kind: str,
 ) -> None:
     intent = detect_turn_intent(text)
-    assert intent.kind == "mechanic_deferred"
+    assert intent.kind == kind
     assert intent.category == category
     assert intent.ability is None
     assert intent.skill is None
+
+
+def test_death_save_and_rest_classification() -> None:
+    intent = detect_turn_intent("Делаю спасбросок от смерти.")
+    assert intent.kind == "death_save"
+    intent = detect_turn_intent("Я делаю спасброски от смерти, пытаясь выкарабкаться.")
+    assert intent.kind == "death_save"
+    intent = detect_turn_intent("Устраиваю короткий отдых.")
+    assert intent.kind == "rest"
+    assert intent.rest_kind == "short"
+    intent = detect_turn_intent("Мы делаем долгий отдых в лагере.")
+    assert intent.kind == "rest"
+    assert intent.rest_kind == "long"
+    intent = detect_turn_intent("Я отдыхаю.")
+    assert intent.kind == "ambiguous"
+    assert intent.ambiguous_reason is not None

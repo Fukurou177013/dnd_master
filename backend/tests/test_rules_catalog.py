@@ -143,6 +143,7 @@ def test_committed_rules_have_all_categories() -> None:
         "condition": 15,
         "equipment_pack": 16,
         "resource_table": 12,
+        "spell_slot_table": 3,
     }
     assert all(row.properties["attribution"] for row in rows)
     assert all(row.license == "CC BY 4.0" for row in rows)
@@ -230,6 +231,21 @@ async def test_character_options_exposes_rules_catalog(
     ]
     assert "Wizard" in options["starting_equipment"]["classes"]
     assert options["limits"]["max_message_length"] > 0
+    conditions = {item["key"]: item for item in options["conditions"]}
+    assert conditions["Grappled"]["name_ru"] == "Схвачен"
+    assert conditions["Grappled"]["effects"]["speed_multiplier"] == 0
+    assert conditions["Exhaustion"]["effects"]["d20_penalty_per_level"] == 2
+    assert conditions["Unconscious"]["effects"]["breaks_concentration"] is True
+    slot_tables = options["spell_slot_tables"]
+    assert set(slot_tables) == {"full", "half", "warlock"}
+    full_level_20 = next(
+        row for row in slot_tables["full"]["rows"] if row[0] == "20"
+    )
+    assert full_level_20 == ["20", "4", "3", "3", "3", "3", "2", "2", "1", "1"]
+    warlock_level_9 = next(
+        row for row in slot_tables["warlock"]["rows"] if row[0] == "9"
+    )
+    assert warlock_level_9 == ["9", "2", "5"]
 
 
 async def test_create_grants_starting_items_and_currency(

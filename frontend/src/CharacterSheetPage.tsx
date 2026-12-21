@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api, ApiError } from "./api";
-import { CharacterOverview, clampHp } from "./CharacterOverview";
+import { CharacterOverview } from "./CharacterOverview";
 import type {
   CatalogCategory,
   CatalogItem,
@@ -285,44 +285,6 @@ export function CharacterSheetPage() {
     }
   }
 
-  async function handleAdjustHp(delta: number) {
-    if (!character) {
-      return;
-    }
-    const next = clampHp(character, delta);
-    if (next === character.current_hp) {
-      return;
-    }
-    setPending(true);
-    setActionError(null);
-    try {
-      const updated = await api.updateCharacter(character.id, {
-        current_hp: next,
-      });
-      if (updated.id !== activeCharacterIdRef.current) {
-        return;
-      }
-      setCharacter({
-        ...updated,
-        spells: updated.spells.map((spell) => {
-          const previousSpell = character.spells.find(
-            (item) => item.id === spell.id,
-          );
-          return previousSpell?.catalog
-            ? { ...spell, catalog: previousSpell.catalog }
-            : spell;
-        }),
-      });
-      setCharacters((previous) =>
-        previous.map((item) => (item.id === updated.id ? updated : item)),
-      );
-    } catch (hpFailure) {
-      setActionError(errorMessage(hpFailure));
-    } finally {
-      setPending(false);
-    }
-  }
-
   async function saveInventory(rows: DraftRow[]) {
     const inventory: InventoryItemInput[] = rows
       .filter(
@@ -499,8 +461,6 @@ export function CharacterSheetPage() {
         <section className="card">
           <CharacterOverview
             character={character}
-            onAdjustHp={handleAdjustHp}
-            disabled={pending}
             extra={
               <label className="check inspiration-check">
                 <input
@@ -518,6 +478,11 @@ export function CharacterSheetPage() {
               </label>
             }
           />
+          <p className="muted small">
+            Хиты, кости хитов, ячейки заклинаний и спасброски от смерти
+            отслеживает сервер: они меняются через ходы в кампании (атаки,
+            заклинания, отдых), а не кнопками листа.
+          </p>
         </section>
       )}
 
@@ -564,7 +529,7 @@ export function CharacterSheetPage() {
       {tab === "attacks" && (
         <SheetListEditor
           title="Атаки"
-          hint="Описательные атаки: бонус и урон хранятся как текст и не бросаются сервером."
+          hint="Бонус и урон хранятся как текст и используются сервером при атаках в кампании (например «атакую кинжалом»)."
           fields={ATTACK_FIELDS}
           rows={attackDraft}
           onRowsChange={setAttackDraft}

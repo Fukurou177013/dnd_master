@@ -13,6 +13,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -38,6 +39,7 @@ class Character(Base):
         ),
         CheckConstraint("max_hp >= 0", name="ck_characters_max_hp_non_negative"),
         CheckConstraint("current_hp >= 0", name="ck_characters_current_hp_non_negative"),
+        CheckConstraint("temp_hp >= 0", name="ck_characters_temp_hp_non_negative"),
         CheckConstraint("armor_class >= 0", name="ck_characters_armor_class_non_negative"),
         CheckConstraint("speed >= 0", name="ck_characters_speed_non_negative"),
     )
@@ -65,6 +67,9 @@ class Character(Base):
     charisma: Mapped[int] = mapped_column(SmallInteger)
     max_hp: Mapped[int] = mapped_column(Integer)
     current_hp: Mapped[int] = mapped_column(Integer)
+    temp_hp: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
     armor_class: Mapped[int] = mapped_column(Integer)
     speed: Mapped[int] = mapped_column(Integer)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -97,6 +102,12 @@ class Character(Base):
         back_populates="character",
         cascade="all, delete-orphan",
         order_by="CharacterAttack.position",
+        lazy="selectin",
+    )
+    conditions: Mapped[list[CharacterCondition]] = relationship(
+        back_populates="character",
+        cascade="all, delete-orphan",
+        order_by="CharacterCondition.applied_sequence",
         lazy="selectin",
     )
 
@@ -206,3 +217,43 @@ class CharacterAttack(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     character: Mapped[Character] = relationship(back_populates="attacks")
+
+
+class CharacterCondition(Base):
+    __tablename__ = "character_conditions"
+    __table_args__ = (
+        CheckConstraint(
+            "level IS NULL OR level BETWEEN 1 AND 6",
+            name="ck_character_conditions_level_range",
+        ),
+        UniqueConstraint(
+            "character_id",
+            "condition_key",
+            name="uq_character_conditions_character_key",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    character_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("characters.id", ondelete="CASCADE"),
+        index=True,
+    )
+    condition_key: Mapped[str] = mapped_column(String(120))
+    source: Mapped[str] = mapped_column(String(200))
+    level: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    duration: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True, server_default=text("null")
+    )
+    applied_sequence: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    character: Mapped[Character] = relationship(back_populates="conditions")

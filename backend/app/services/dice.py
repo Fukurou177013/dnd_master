@@ -31,6 +31,11 @@ class RollGenerator:
     def roll_d6(self) -> int:
         return secrets.randbelow(6) + 1
 
+    def roll_die(self, sides: int) -> int:
+        if sides < 2:
+            raise CharacterRulesError("Кость должна иметь минимум 2 грани")
+        return secrets.randbelow(sides) + 1
+
 
 _default_generator = RollGenerator()
 

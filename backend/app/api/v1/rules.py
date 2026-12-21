@@ -17,11 +17,20 @@ from app.schemas.catalog import (
     CatalogList,
 )
 from app.schemas.character import AbilityScoreRoll
+from app.schemas.monster import (
+    MonsterList,
+    MonsterPublic,
+    monster_summary,
+)
 from app.services.catalog import get_catalog_item, list_catalog_items
 from app.services.dice import (
     RollGenerator,
     get_roll_generator,
     roll_ability_scores,
+)
+from app.services.monsters import (
+    get_monster_statblock,
+    list_monster_statblocks,
 )
 from app.services.rules_catalog import get_rules_index
 
@@ -80,6 +89,46 @@ async def get_catalog_item_by_id(
             detail="Запись каталога не найдена",
         )
     return CatalogItemPublic.model_validate(item)
+
+
+@router.get("/monsters", response_model=MonsterList)
+async def get_monsters(
+    current_user: CurrentUser,
+    db: DbSession,
+    q: Annotated[str | None, Query(max_length=120)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> MonsterList:
+    del current_user
+    records = await list_monster_statblocks(
+        db,
+        query=q,
+        limit=limit,
+    )
+    return MonsterList(items=[monster_summary(record) for record in records])
+
+
+@router.get("/monsters/{key}", response_model=MonsterPublic)
+async def get_monster(
+    key: str,
+    current_user: CurrentUser,
+    db: DbSession,
+) -> MonsterPublic:
+    del current_user
+    record = await get_monster_statblock(db, key)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Статблок монстра не найден",
+        )
+    properties = dict(record.properties)
+    properties.pop("attribution", None)
+    return MonsterPublic(
+        key=record.key,
+        name=record.name,
+        name_ru=record.name_ru,
+        properties=properties,
+        license=record.license,
+    )
 
 
 @router.post("/ability-scores/roll", response_model=AbilityScoreRoll)

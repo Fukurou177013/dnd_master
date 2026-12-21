@@ -9,7 +9,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.rules.character_options import ABILITIES, SKILL_ABILITIES
+from app.rules.character_options import (
+    ABILITIES,
+    SKILL_ABILITIES,
+    SPELL_SLOT_PROGRESSIONS,
+)
 from app.rules.rules_catalog import CATEGORY_ORDER, RULE_CATEGORIES, RULES_DIR
 from app.scripts._markdown import (
     HEADING_RE,
@@ -50,9 +54,128 @@ EXPECTED_COUNTS = {
     "condition": 15,
     "equipment_pack": 16,
     "resource_table": 12,
+    "spell_slot_table": 3,
 }
 
 ABILITY_SET = set(ABILITIES)
+
+CONDITION_NAME_RU = {
+    "Blinded": "Ослеплён",
+    "Charmed": "Очарован",
+    "Deafened": "Оглох",
+    "Exhaustion": "Истощение",
+    "Frightened": "Испуган",
+    "Grappled": "Схвачен",
+    "Incapacitated": "Недееспособен",
+    "Invisible": "Невидим",
+    "Paralyzed": "Парализован",
+    "Petrified": "Окаменел",
+    "Poisoned": "Отравлен",
+    "Prone": "Сбит с ног",
+    "Restrained": "Обездвижен",
+    "Stunned": "Ошеломлён",
+    "Unconscious": "Без сознания",
+}
+
+CONDITION_EFFECTS = {
+    "Blinded": {
+        "auto_fail": ["sight_checks"],
+        "disadvantage_on": ["attack_roll"],
+        "attacks_against_advantage": True,
+    },
+    "Charmed": {"attack_source_restriction": "charmer"},
+    "Deafened": {"auto_fail": ["hearing_checks"]},
+    "Exhaustion": {
+        "d20_penalty_per_level": 2,
+        "speed_penalty_per_level": 5,
+        "death_at_level": 6,
+    },
+    "Frightened": {
+        "disadvantage_on": ["ability_checks", "attack_roll"],
+    },
+    "Grappled": {"speed_multiplier": 0},
+    "Incapacitated": {
+        "incapacitated": True,
+        "no_actions": True,
+        "breaks_concentration": True,
+    },
+    "Invisible": {
+        "advantage_on": ["attack_roll"],
+        "attacks_against_disadvantage": True,
+    },
+    "Paralyzed": {
+        "incapacitated": True,
+        "no_actions": True,
+        "breaks_concentration": True,
+        "auto_fail": ["str_saves", "dex_saves"],
+        "attacks_against_advantage": True,
+        "crit_melee_within_5ft": True,
+    },
+    "Petrified": {
+        "incapacitated": True,
+        "no_actions": True,
+        "breaks_concentration": True,
+        "auto_fail": ["str_saves", "dex_saves"],
+        "attacks_against_advantage": True,
+        "speed_multiplier": 0,
+    },
+    "Poisoned": {
+        "disadvantage_on": ["ability_checks", "attack_roll"],
+    },
+    "Prone": {
+        "disadvantage_on": ["attack_roll"],
+        "attacks_against_melee_advantage": True,
+        "attacks_against_ranged_disadvantage": True,
+    },
+    "Restrained": {
+        "speed_multiplier": 0,
+        "disadvantage_on": ["attack_roll", "saves_dex"],
+        "attacks_against_advantage": True,
+    },
+    "Stunned": {
+        "incapacitated": True,
+        "no_actions": True,
+        "breaks_concentration": True,
+        "auto_fail": ["str_saves", "dex_saves"],
+        "attacks_against_advantage": True,
+    },
+    "Unconscious": {
+        "incapacitated": True,
+        "no_actions": True,
+        "unconscious": True,
+        "breaks_concentration": True,
+        "auto_fail": ["str_saves", "dex_saves"],
+        "attacks_against_advantage": True,
+        "crit_melee_within_5ft": True,
+    },
+}
+
+SKILL_GLITCH_FIXES = {
+    "Na ture": "Nature",
+    "Persua sion": "Persuasion",
+    "Athlet ics": "Athletics",
+    "Ath letics": "Athletics",
+    "Investi gation": "Investigation",
+    "In sight": "Insight",
+}
+
+EQUIPMENT_GLITCH_FIXES = {
+    "En tertainer's Pack": "Entertainer's Pack",
+    "Leather Ar mor": "Leather Armor",
+    "ar mor": "armor",
+    "Fo cus": "Focus",
+    "Jav elins": "Javelins",
+    "Ar rows": "Arrows",
+    "Ar cane": "Arcane",
+}
+
+
+def _repair_glitches(value: str) -> str:
+    for broken, fixed in SKILL_GLITCH_FIXES.items():
+        value = value.replace(broken, fixed)
+    for broken, fixed in EQUIPMENT_GLITCH_FIXES.items():
+        value = value.replace(broken, fixed)
+    return value
 
 
 @dataclass(frozen=True)
@@ -107,6 +230,7 @@ def _row(
     key: str,
     *,
     name: str | None = None,
+    name_ru: str | None = None,
     properties: dict[str, Any],
     license: str,
 ) -> RuleRow:
@@ -114,6 +238,7 @@ def _row(
         category=category,
         key=key,
         name=name or key,
+        name_ru=name_ru,
         properties={**properties, "attribution": SRD_ATTRIBUTION},
         license=license,
     )
@@ -197,7 +322,7 @@ def _clean_proficiency_text(value: str | None) -> str | None:
     if value is None:
         return None
     cleaned = re.sub(r"\(see[^)]*\)", "", value, flags=re.IGNORECASE)
-    cleaned = _strip_emphasis(cleaned)
+    cleaned = re.sub(r"[*_]", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned or None
 
@@ -225,7 +350,7 @@ def parse_species(markdown: str, *, license: str = CATALOG_LICENSE) -> list[Rule
                 )
             }
         )
-        traits = re.findall(r"\*\*\*(.+?)\.\*\*\*", block)
+        traits = re.findall(r"(?:_\*\*|\*\*\*)(.+?)\.\*+(?:_\*)?", block)
         result.append(
             _row(
                 "species",
@@ -308,25 +433,26 @@ def parse_subspecies(
     lines = dragonborn.splitlines()
     table_index = _find_table(
         lines,
-        lambda cells: "**Dragon**" in cells and "**Damage Type**" in cells,
+        lambda cells: len(cells) > 1
+        and _strip_emphasis(cells[0]) == "Dragon"
+        and _strip_emphasis(cells[1]) == "Damage Type",
     )
     for cells in _table_rows(lines, table_index):
-        if len(cells) < 5:
+        if len(cells) < 2:
             raise ValueError(f"Неожиданная строка драконьих родов: {cells}")
-        for name_cell, damage_cell in ((cells[0], cells[1]), (cells[3], cells[4])):
-            name = _strip_emphasis(name_cell)
-            damage = damage_cell.strip()
-            if not name or not damage:
-                continue
-            result.append(
-                _subspecies_row(
-                    "Dragonborn",
-                    name,
-                    effects={"resistances": [damage]},
-                    description=f"Draconic ancestor: {name} ({damage}).",
-                    license=license,
-                )
+        name = _strip_emphasis(cells[0])
+        damage = cells[1].strip()
+        if not name or not damage:
+            continue
+        result.append(
+            _subspecies_row(
+                "Dragonborn",
+                name,
+                effects={"resistances": [damage]},
+                description=f"Draconic ancestor: {name} ({damage}).",
+                license=license,
             )
+        )
 
     elf = blocks.get("Elf", "")
     lines = elf.splitlines()
@@ -458,24 +584,30 @@ def _parse_class_traits(block: str) -> dict[str, str]:
     traits: dict[str, str] = {}
     for line in head.splitlines():
         cells = _split_row(line)
-        if len(cells) < 2 or not cells[0].startswith("**"):
+        if len(cells) < 2:
             continue
         key = _strip_emphasis(cells[0])
-        traits[key] = cells[1].strip()
+        if not key or re.fullmatch(r":?-{3,}:?", cells[0].replace(" ", "")):
+            continue
+        traits[key] = _repair_glitches(cells[1].strip())
     return traits
 
 
 def _parse_feature_table(block: str, class_name: str) -> dict[str, Any] | None:
     lines = block.splitlines()
-    header_index = None
+    heading = f"### {class_name} Class Features"
+    heading_index = None
     for index, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped in (f"##### {class_name} Features", f"**{class_name} Features**"):
-            for offset in range(index + 1, len(lines)):
-                cells = _split_row(lines[offset])
-                if cells:
-                    header_index = offset
-                    break
+        if line.strip() == heading:
+            heading_index = index
+            break
+    if heading_index is None:
+        return None
+    header_index = None
+    for offset in range(heading_index + 1, len(lines)):
+        cells = _split_row(lines[offset])
+        if cells:
+            header_index = offset
             break
     if header_index is None:
         return None
@@ -583,11 +715,12 @@ def parse_feats(markdown: str, *, license: str = CATALOG_LICENSE) -> list[RuleRo
     for category_title, category_block in _blocks(text, 3):
         category = category_title.removesuffix(" Feats").strip()
         for name, block in _blocks(category_block, 4):
-            meta = re.search(r"^\*([^*]+)\*\s*$", block, re.MULTILINE)
+            meta = re.search(r"^_([^_]+)_\s*$", block, re.MULTILINE)
             meta_text = meta.group(1).strip() if meta is not None else ""
             prerequisite = re.search(r"Prerequisite:\s*([^)]+)", meta_text)
             level = re.search(r"Level (\d+)\+", meta_text)
-            benefit = re.sub(r"^\*[^*]+\*\s*$", "", block, count=1, flags=re.MULTILINE)
+            benefit = re.sub(r"^_[^_]+_\s*$", "", block, count=1, flags=re.MULTILINE)
+            benefit = re.sub(r"[*_]", "", benefit)
             result.append(
                 _row(
                     "feat",
@@ -602,8 +735,11 @@ def parse_feats(markdown: str, *, license: str = CATALOG_LICENSE) -> list[RuleRo
                         "level_requirement": (
                             int(level.group(1)) if level is not None else 1
                         ),
-                        "repeatable": "***Repeatable.***" in block,
-                        "benefit": benefit.strip()[:4000],
+                        "repeatable": re.search(
+                            r"_\*\*Repeatable\.\*\*_", block
+                        )
+                        is not None,
+                        "benefit": _repair_glitches(benefit.strip())[:4000],
                     },
                     license=license,
                 )
@@ -620,7 +756,7 @@ def parse_conditions(
     lines = text.splitlines()
     result: list[RuleRow] = []
     index = 0
-    condition_re = re.compile(r"^### (.+) \[Condition\]\s*$")
+    condition_re = re.compile(r"^### (.+) \\?\[Condition\\?\]\s*$")
     while index < len(lines):
         match = condition_re.match(lines[index])
         if match is None:
@@ -631,11 +767,17 @@ def parse_conditions(
         while end < len(lines) and not HEADING_RE.match(lines[end]):
             end += 1
         description = "\n".join(lines[index + 1 : end]).strip()
+        if name not in CONDITION_EFFECTS:
+            raise ValueError(f"Неизвестное состояние SRD: {name}")
         result.append(
             _row(
                 "condition",
                 name,
-                properties={"description": description},
+                name_ru=CONDITION_NAME_RU[name],
+                properties={
+                    "description": description,
+                    "effects": CONDITION_EFFECTS[name],
+                },
                 license=license,
             )
         )
@@ -706,6 +848,104 @@ def parse_resource_tables(
     return result
 
 
+SPELL_SLOT_TABLE_CLASSES: dict[str, tuple[str, ...]] = {
+    progression: tuple(
+        class_name
+        for class_name, table in SPELL_SLOT_PROGRESSIONS.items()
+        if table == progression
+    )
+    for progression in ("full", "half", "warlock")
+}
+
+
+def _slot_columns(header: list[str]) -> dict[int, int]:
+    first = next(
+        (
+            index
+            for index, cell in enumerate(header)
+            if cell.startswith("Spell Slots")
+        ),
+        None,
+    )
+    if first is None:
+        raise ValueError("Не найдены колонки ячеек заклинаний")
+    slots = {1: first}
+    level = 1
+    for cell in header[first + 1 :]:
+        match = re.fullmatch(r"(\d+)(?:st|nd|rd|th)", cell)
+        if match is None:
+            break
+        level = int(match.group(1))
+        slots[level] = first + level - 1
+    return slots
+
+
+def parse_spell_slot_tables(
+    markdown: str, *, license: str = CATALOG_LICENSE
+) -> list[RuleRow]:
+    text = _section(markdown, "# Classes")
+    class_blocks = dict(_blocks(text, 2))
+    result: list[RuleRow] = []
+    for progression, classes in SPELL_SLOT_TABLE_CLASSES.items():
+        reference: list[list[str]] | None = None
+        columns: list[str] | None = None
+        for class_name in classes:
+            table = _parse_feature_table(class_blocks[class_name], class_name)
+            if table is None:
+                raise ValueError(
+                    f"Класс {class_name}: не найдена таблица умений"
+                )
+            if progression == "warlock":
+                header = table["columns"]
+                slots_index = header.index("Spell Slots")
+                slot_level_index = header.index("Slot Level")
+                rows = [
+                    [
+                        row[0].strip(),
+                        "0" if row[slots_index].strip() == "-"
+                        else row[slots_index].strip(),
+                        row[slot_level_index].strip(),
+                    ]
+                    for row in table["rows"]
+                ]
+                warlock_columns = ["level", "slots", "slot_level"]
+            else:
+                slots = _slot_columns(table["columns"])
+                rows = []
+                for row in table["rows"]:
+                    cells = [row[0].strip()]
+                    for spell_level in sorted(slots):
+                        index = slots[spell_level]
+                        value = row[index].strip() if index < len(row) else "-"
+                        cells.append("0" if value == "-" else value)
+                    rows.append(cells)
+                warlock_columns = [
+                    "level",
+                    *(f"slots_{level}" for level in sorted(slots)),
+                ]
+            if reference is None:
+                reference = rows
+                columns = warlock_columns
+            elif reference != rows:
+                raise ValueError(
+                    f"Класс {class_name}: таблица ячеек отличается от "
+                    f"{classes[0]}"
+                )
+        if reference is None or columns is None:
+            raise ValueError("Не найдены классы заклинателей")
+        result.append(
+            _row(
+                "spell_slot_table",
+                progression,
+                properties={"columns": columns, "rows": reference},
+                license=license,
+            )
+        )
+    if not result:
+        raise ValueError("Таблицы ячеек заклинаний SRD не дали ни одной записи")
+    return result
+
+
 def parse_rules(
     markdown: str,
     *,
@@ -721,6 +961,7 @@ def parse_rules(
     conditions = parse_conditions(markdown, license=license)
     packs = parse_equipment_packs(classes, backgrounds, license=license)
     resource_tables = parse_resource_tables(markdown, license=license)
+    slot_tables = parse_spell_slot_tables(markdown, license=license)
     rows = [
         *species,
         *subspecies,
@@ -731,6 +972,7 @@ def parse_rules(
         *conditions,
         *packs,
         *resource_tables,
+        *slot_tables,
     ]
     keys = [row.chunk_key for row in rows]
     if len(keys) != len(set(keys)):

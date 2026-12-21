@@ -48,7 +48,6 @@ def character_payload() -> dict:
         "intelligence": 16,
         "wisdom": 10,
         "charisma": 10,
-        "current_hp": 7,
         "data": {"skills": ["Arcana", "History"]},
     }
 
@@ -309,6 +308,7 @@ def test_scene_state_normalization_drops_invalid_entries() -> None:
         "dc_overrides": {"skill:Perception": {"difficulty": "hard"}},
         "opposition": None,
         "hidden_total": None,
+        "creatures": {},
     }
 
 

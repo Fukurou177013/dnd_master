@@ -180,10 +180,12 @@ class FixedRollGenerator:
         d20: int = 20,
         d6: int = 4,
         d20_sequence: list[int] | None = None,
+        die_sequence: list[int] | None = None,
     ) -> None:
         self.d20 = d20
         self.d6 = d6
         self.d20_sequence = d20_sequence
+        self.die_sequence = die_sequence
         self.calls = 0
 
     def roll_d20(self) -> int:
@@ -194,3 +196,13 @@ class FixedRollGenerator:
 
     def roll_d6(self) -> int:
         return self.d6
+
+    def roll_die(self, sides: int) -> int:
+        self.calls += 1
+        if self.die_sequence:
+            return self.die_sequence.pop(0)
+        if sides == 20:
+            return self.d20
+        if sides == 6:
+            return self.d6
+        return 1

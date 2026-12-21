@@ -15,6 +15,8 @@ import type {
   CampaignSummary,
   CharacterOptions,
   CharacterSummary,
+  CombatEvent,
+  CombatPayload,
   MessageRequest,
   Roll,
 } from "./types";
@@ -88,6 +90,138 @@ function rollContestText(roll: Roll): string | null {
   return `Контест (${contest.opponent}, ${resolution}): значение ${contest.opponent_total}; цель ${contest.target}`;
 }
 
+const DAMAGE_TYPE_LABELS: Record<string, string> = {
+  Acid: "кислотный",
+  Bludgeoning: "дробящий",
+  Cold: "холод",
+  Fire: "огонь",
+  Force: "силовой",
+  Lightning: "молния",
+  Necrotic: "некротический",
+  Piercing: "колющий",
+  Poison: "яд",
+  Psychic: "психический",
+  Radiant: "сияющий",
+  Slashing: "режущий",
+  Thunder: "гром",
+};
+
+const DEATH_SAVE_OUTCOME_LABELS: Record<string, string> = {
+  success: "успех",
+  failure: "провал",
+  stabilized: "персонаж стабилен",
+  dead: "персонаж погиб",
+  critical_success: "критический успех: 1 хит",
+  critical_failure: "критический провал: смерть",
+};
+
+function damageRollText(roll: CombatEvent["damage"]): string {
+  return (roll ?? [])
+    .map((entry) => {
+      const parts = [`${entry.amount}`];
+      if (entry.dice) {
+        parts.push(`(${entry.dice})`);
+      }
+      if (entry.type) {
+        parts.push(DAMAGE_TYPE_LABELS[entry.type] ?? entry.type);
+      }
+      if (entry.critical) {
+        parts.push("крит.");
+      }
+      return parts.join(" ");
+    })
+    .join(" + ");
+}
+
+function combatEventLines(event: CombatEvent): string[] {
+  switch (event.type) {
+    case "attack":
+    case "monster_attack": {
+      const label = event.action ?? "атака";
+      const hit = event.hit ? "попадание" : "промах";
+      const crit = event.critical ? " (критический бросок)" : "";
+      const ac =
+        event.target_ac !== null && event.target_ac !== undefined
+          ? ` против AC ${event.target_ac}`
+          : "";
+      const damage = damageRollText(event.damage);
+      return [
+        `${label}: ${event.attacker} → ${event.target}: d20 ${event.d20} ${signed(event.attack_bonus ?? 0)} = ${event.attack_total}${ac} — ${hit}${crit}` +
+          (damage ? `; урон ${damage}` : ""),
+      ];
+    }
+    case "save": {
+      const outcome = event.success ? "успех" : "провал";
+      const damage = damageRollText(event.damage);
+      return [
+        `Спасбросок ${event.actor} (${event.ability}): d20 ${event.d20} ${signed(event.modifier ?? 0)} = ${event.total} против DC ${event.dc} — ${outcome}` +
+          (damage ? `; урон ${damage}` : ""),
+      ];
+    }
+    case "damage": {
+      const typeLabel = event.damage_type
+        ? ` (${DAMAGE_TYPE_LABELS[event.damage_type] ?? event.damage_type})`
+        : "";
+      const status = event.dead
+        ? " — цель повержена"
+        : event.knocked_out
+          ? " — цель без сознания"
+          : "";
+      return [
+        `Урон ${event.amount}${typeLabel}: хиты ${event.hp_before} → ${event.hp_after}${status}`,
+      ];
+    }
+    case "heal":
+      return [
+        `Лечение ${event.amount}: хиты ${event.hp_before} → ${event.hp_after}`,
+      ];
+    case "temp_hp":
+      return [
+        `Временные хиты: ${event.temp_hp_before} → ${event.temp_hp_after}`,
+      ];
+    case "death_save": {
+      const outcome =
+        DEATH_SAVE_OUTCOME_LABELS[event.outcome ?? ""] ?? event.outcome;
+      return [
+        `Спасбросок от смерти: d20 ${event.d20} — ${outcome} (успехи ${event.successes}/3, провалы ${event.failures}/3)`,
+      ];
+    }
+    case "condition":
+      return [
+        `Состояние «${event.condition}» на ${event.target} (источник: ${event.source})`,
+      ];
+    case "concentration_save":
+      return [
+        `Спасбросок концентрации: d20 ${event.d20} ${signed(event.modifier ?? 0)} = ${event.total} против DC ${event.dc} — ${event.success ? "удержана" : "прервана"}`,
+      ];
+    case "concentration_break":
+      return [`Концентрация на «${event.spell}» прервана`];
+    case "short_rest":
+      return [
+        `Короткий отдых: хиты ${event.hp_before} → ${event.hp_after}, костей хитов потрачено ${event.hit_dice_spent}, осталось ${event.hit_dice_remaining}`,
+      ];
+    case "long_rest":
+      return [
+        `Долгий отдых: хиты ${event.hp_before} → ${event.hp_after}, кости хитов восстановлены, временные хиты сняты (${event.temp_hp_removed})`,
+      ];
+    default:
+      return [];
+  }
+}
+
+function combatCardLines(combat: CombatPayload): string[] {
+  const lines: string[] = [];
+  for (const entry of combat.initiative) {
+    lines.push(
+      `Инициатива ${entry.combatant}: d20 ${entry.d20} ${signed(entry.bonus)} = ${entry.total}`,
+    );
+  }
+  for (const event of combat.events) {
+    lines.push(...combatEventLines(event));
+  }
+  return lines;
+}
+
 function mergeMessages(
   current: CampaignMessage[],
   incoming: CampaignMessage[],
@@ -154,6 +288,10 @@ function buildLogText(
       if (contestText) {
         lines.push(contestText);
       }
+    }
+    if (message.combat) {
+      lines.push("", "Бой (рассчитано сервером)");
+      lines.push(...combatCardLines(message.combat));
     }
     if (message.sources.length > 0) {
       lines.push("", `Источники SRD (${message.sources.length})`);
@@ -423,7 +561,7 @@ export function CampaignChatPage() {
           <h2>{campaign.name}</h2>
           <p className="muted">
             {character
-              ? `${character.name} · ${character.species} · ${character.character_class} · ${character.current_hp}/${character.max_hp} HP`
+              ? `${character.name} · ${character.species} · ${character.character_class} · ${character.current_hp}/${character.max_hp} HP${character.temp_hp > 0 ? ` (+${character.temp_hp})` : ""}`
               : "Персонаж не найден"}
           </p>
         </div>
@@ -471,6 +609,7 @@ export function CampaignChatPage() {
                 </div>
                 <p className="message-text">{message.content}</p>
                 {message.roll && <RollCard roll={message.roll} />}
+                {message.combat && <CombatCard combat={message.combat} />}
                 {message.sources.length > 0 && (
                   <details className="sources">
                     <summary>
@@ -509,8 +648,8 @@ export function CampaignChatPage() {
 
             <div className="composer-controls">
               <span className="muted small">
-                Проверки, сложность и режим броска сервер определяет по
-                намерению персонажа.
+                Проверки, атаки, урон, отдых и спасброски от смерти считает
+                сервер по намерению персонажа.
               </span>
               <button
                 className="button primary"
@@ -579,6 +718,23 @@ function RollCard({ roll }: { roll: Roll }) {
       <span>{rollDiceText(roll)}</span>
       <span className="roll-outcome">{rollOutcomeText(roll)}</span>
       {contestText && <span className="roll-contest">{contestText}</span>}
+    </div>
+  );
+}
+
+function CombatCard({ combat }: { combat: CombatPayload }) {
+  const lines = combatCardLines(combat);
+  if (lines.length === 0) {
+    return null;
+  }
+  return (
+    <div className="combat-card" title="Боевые события рассчитаны сервером">
+      <strong>Бой</strong>
+      <ul>
+        {lines.map((line, index) => (
+          <li key={`${line}-${index}`}>{line}</li>
+        ))}
+      </ul>
     </div>
   );
 }

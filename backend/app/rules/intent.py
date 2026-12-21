@@ -6,7 +6,16 @@ from typing import Literal
 
 from app.rules.character_options import SKILL_ABILITIES
 
-IntentKind = Literal["check", "passive", "ambiguous", "mechanic_deferred"]
+IntentKind = Literal[
+    "check",
+    "passive",
+    "ambiguous",
+    "mechanic_deferred",
+    "attack",
+    "cast",
+    "rest",
+    "death_save",
+]
 
 SKILL_CATEGORIES: dict[str, str] = {
     "Acrobatics": "physical",
@@ -66,6 +75,7 @@ class TurnIntent:
     check_key: str | None = None
     contest: bool = False
     ambiguous_reason: str | None = None
+    rest_kind: str | None = None
 
 
 _ABILITY_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -284,6 +294,21 @@ _SOCIAL_INFINITIVE_FORMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _EXPLICIT_SAVE = re.compile(r"\bспасброс\w*")
+
+_DEATH_SAVE = re.compile(
+    r"(?:"
+    r"\b(?:спасброс\w*|броск\w*|бросаю|кид\w*)\s+(?:от\s+)?смерт\w*"
+    r"|\bсмертн\w*\s+спасброс\w*"
+    r"|\bброс\w*\s+на\s+смерт\w*"
+    r")"
+)
+
+_REST_ACTION = re.compile(
+    r"\b(?:отдых\w*|отдохн\w*|лагер\w*|пристан\w*\s+на\s+ночлег)"
+    r"\b"
+)
+_REST_SHORT = re.compile(r"\bкоротк\w*")
+_REST_LONG = re.compile(r"\b(?:долг\w*|продолжительн\w*)")
 
 _NEGATED_CHECK = re.compile(
     r"\bне\s+(?:\w+\s+)?"
@@ -557,6 +582,12 @@ def detect_turn_intent(
     if _NEGATED_CHECK.search(normalized):
         return TurnIntent(kind="passive")
 
+    if _DEATH_SAVE.search(normalized):
+        return TurnIntent(
+            kind="death_save",
+            category="combat",
+        )
+
     save_intent = _detect_save(normalized)
     if save_intent is not None:
         return save_intent
@@ -588,17 +619,28 @@ def detect_turn_intent(
     if len(action_intents) == 1:
         return action_intents[0]
 
+    if _REST_ACTION.search(normalized):
+        if _REST_LONG.search(normalized):
+            return TurnIntent(kind="rest", category="combat", rest_kind="long")
+        if _REST_SHORT.search(normalized):
+            return TurnIntent(
+                kind="rest", category="combat", rest_kind="short"
+            )
+        return TurnIntent(
+            kind="ambiguous",
+            category="combat",
+            ambiguous_reason="не уточнено, какой отдых: короткий или долгий",
+        )
     if _COMBAT.search(normalized):
         return TurnIntent(
-            kind="mechanic_deferred",
+            kind="attack",
             category="combat",
-            ambiguous_reason="боевая механика пока не реализована",
+            ambiguous_reason=None,
         )
     if _MAGIC.search(normalized):
         return TurnIntent(
-            kind="mechanic_deferred",
+            kind="cast",
             category="magic",
-            ambiguous_reason="магическая механика пока не реализована",
         )
     if _AMBIGUOUS.search(normalized):
         return TurnIntent(

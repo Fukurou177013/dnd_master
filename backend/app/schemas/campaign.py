@@ -75,6 +75,7 @@ class CampaignMessagePublic(BaseModel):
     content: str
     sequence: int
     roll: dict[str, Any] | None
+    combat: dict[str, Any] | None = None
     sources: list[dict[str, Any]]
     created_at: datetime
 

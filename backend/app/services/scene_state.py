@@ -18,6 +18,7 @@ DEFAULT_SCENE_STATE: dict[str, Any] = {
     "dc_overrides": {},
     "opposition": None,
     "hidden_total": None,
+    "creatures": {},
 }
 
 
