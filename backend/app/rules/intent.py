@@ -100,6 +100,7 @@ class TurnIntent:
     amount: int | None = None
     ability_mode: str | None = None
     stunning_strike: bool = False
+    weapon_grip: str | None = None
 
 
 _ABILITY_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -459,6 +460,16 @@ _SORCERY_SLOT_TO_POINTS_RE = re.compile(r"\b(?:на|в)\s+очк\w*")
 _STUNNING_STRIKE_RE = re.compile(
     r"\b(?:оглуша\w*|оглуши\w*|оглушающ\w*|stunning\s+strike)"
 )
+_GRIP_ONE_HANDED_RE = re.compile(
+    r"\b(?:одной|одною)\s+рукой\b"
+    r"|\bв\s+одной\s+руке\b"
+    r"|\bодноручн\w*\s+хват\w*"
+)
+_GRIP_TWO_HANDED_RE = re.compile(
+    r"\b(?:двумя|обеими)\s+руками\b"
+    r"|\bв\s+двух\s+руках\b"
+    r"|\bдвуручн\w*\s+хват\w*"
+)
 
 _NEGATED_CHECK = re.compile(
     r"\bне\s+(?:\w+\s+)?"
@@ -761,6 +772,18 @@ def _detect_hit_dice_count(normalized: str) -> tuple[int | None, str | None]:
     return unique[0], None
 
 
+def _detect_weapon_grip(normalized: str) -> tuple[str | None, str | None]:
+    one_handed = _GRIP_ONE_HANDED_RE.search(normalized) is not None
+    two_handed = _GRIP_TWO_HANDED_RE.search(normalized) is not None
+    if one_handed and two_handed:
+        return None, "указано противоречивое указание хвата оружия"
+    if one_handed:
+        return "one_handed", None
+    if two_handed:
+        return "two_handed", None
+    return None, None
+
+
 def _detect_ability_action(normalized: str) -> TurnIntent | None:
     """Классовые способности как действия хода.
 
@@ -945,11 +968,19 @@ def detect_turn_intent(
             ambiguous_reason="не уточнено, какой отдых: короткий или долгий",
         )
     if _COMBAT.search(normalized):
+        weapon_grip, grip_conflict = _detect_weapon_grip(normalized)
+        if grip_conflict is not None:
+            return TurnIntent(
+                kind="ambiguous",
+                category="combat",
+                ambiguous_reason=grip_conflict,
+            )
         return TurnIntent(
             kind="attack",
             category="combat",
             ambiguous_reason=None,
             stunning_strike=bool(_STUNNING_STRIKE_RE.search(normalized)),
+            weapon_grip=weapon_grip,
         )
     if _MAGIC.search(normalized):
         slot_level, slot_conflict = _detect_slot_level(normalized)

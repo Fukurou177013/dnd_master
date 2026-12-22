@@ -224,6 +224,7 @@ class DerivedAttack(BaseModel):
     kind: Literal["weapon", "spell"] = "weapon"
     ranged: bool = False
     catalog_item_id: uuid.UUID | None = None
+    applied_feats: list[str] = Field(default_factory=list)
 
 
 class CharacterSheetUpdate(BaseModel):

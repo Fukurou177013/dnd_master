@@ -898,6 +898,7 @@ function DerivedAttackList({ attacks }: { attacks: DerivedAttack[] }) {
                 <th>Бонус</th>
                 <th>Урон</th>
                 <th>Характеристика</th>
+                <th>Черты</th>
               </tr>
             </thead>
             <tbody>
@@ -913,6 +914,7 @@ function DerivedAttackList({ attacks }: { attacks: DerivedAttack[] }) {
                   </td>
                   <td>{attack.damage}</td>
                   <td>{DERIVED_ABILITY_LABELS[attack.ability]}</td>
+                  <td>{attack.applied_feats?.join(", ") || "—"}</td>
                 </tr>
               ))}
             </tbody>

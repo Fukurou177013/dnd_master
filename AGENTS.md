@@ -240,13 +240,21 @@ d6/счётчик, недоступно — fallback к атаке), затем 
 `backend/data/rules/character_rules.jsonl` хранится в Git, таблица `rule_options`
 загружается при старте backend идемпотентным upsert с `prune=True` и проверкой
 объёма/лицензии/атрибуции (fail-fast). `GET
-/rules/character-options` отдаёт виды/подвиды, классы/подклассы, предыстории, черты,
-состояния (с эффектами и `name_ru`), таблицы ячеек, языки и стартовые наборы; создание
-персонажа принимает `data.rule_selections` и валидирует связи, уровень и prerequisites,
-а сервер сам считает пассивные эффекты, валюту, выданные предметы (`source = granted`)
-и новые серверные ключи `data.hit_dice`/`data.spell_slots`/`data.death_saves`/
-`data.concentration` (клиентский `data` их не перезапишет). `PATCH /sheet` заменяет
-только ручные строки, выданные сохраняются.
+/rules/character-options` отдаёт виды/подвиды, классы/подклассы (включая
+`asi_levels`), предыстории, черты (с `effects`, `deferred_features`,
+`mechanics_status`), состояния (с эффектами и `name_ru`), таблицы ячеек, языки и
+стартовые наборы; создание персонажа принимает `data.rule_selections`
+(`subspecies`, `subclass`, `feats`, `asi_allocations`, `languages`) и валидирует
+связи, уровень, prerequisites, точные слоты ASI и согласованные распределения,
+а сервер сам считает пассивные эффекты, валюту, выданные предметы (`source = granted`),
+эффективный набор черт (`passive_effects.feats` = предыстория + ручные без дублей),
+`passive_effects.feat_effects`, `data.feat_ability_bonuses` и новые серверные ключи
+`data.hit_dice`/`data.spell_slots`/`data.death_saves`/`data.class_resources`/
+`data.concentration` (клиентский `data` их не перезапишет). Ручные черты с
+отложенной механикой отклоняются `422`; фиксированная Origin-черта предыстории
+(например Magic Initiate у Acolyte/Sage) остаётся допустимой как фоновая.
+`PATCH /sheet` заменяет только ручные строки, выданные сохраняются; при росте
+total от ASI расход `class_resources` сохраняется по delta/clamp-политике.
 
 Временный контест по канону 5.2.1 (Hide → `hidden_total`, `state.opposition`;
 `roll.contest`) изолирован в `resolve_contest` и будет заменён полноценной
@@ -301,8 +309,31 @@ DC = 8 + PB + мод WIS/CHA, провал — Frightened + Incapacitated до
 (Rogue Sneak Attack, Druid Wild Shape, Ranger Favored Enemy, Action Surge,
 подклассовые способности) — арбитрские, в data их нет.
 
-Известные пробелы: механика черт пока не применяется (валидируется только
-выбор). Живая БД требует переимпорта каталога
+Механика черт и ASI (ROADMAP §4.5 срез 3) реализована для ASI, Alert, Archery,
+Great Weapon Fighting и Savage Attacker. JSONL черт хранит структурированные
+`properties.effects` (whitelist в `app/rules/feats.py`) и `deferred_features`;
+ASI распределяются `{mode: "single", ability}` (+2) или `{mode: "split",
+abilities: [a, b]}` (+1/+1 двум разным) в `data.rule_options.asi_allocations`,
+агрегированные бонусы — в `data.feat_ability_bonuses` и
+`passive_effects.feat_effects`. Alert даёт PB к `data.initiative` (Initiative Swap
+отложен), Archery — +2 к связанному дальнобойному оружию, Great Weapon Fighting
+— минимум 3 на костях ближнего оружия каталога с Two-Handed/Versatile при
+фактическом хвате двумя руками, Savage Attacker — один раз за ход при первом
+попадании настоящим оружием повторяет кости урона и сохраняет больший итог
+(`alternate_amount`/`applied_feats` в `DamageRoll`). Намерение `attack` несёт
+`weapon_grip` («одной рукой»/«двумя руками»; конфликт — `ambiguous`): явный
+`one_handed` с Two-Handed и `two_handed` без Two-Handed/Versatile дают deferred
+без бросков, Versatile при двух руках берёт кость из `properties.traits`.
+Промпт и карточка «Бой» показывают применённые черты и выбранный/отброшенный
+итоги Savage Attacker; клиентские `feat_ability_bonuses`/`asi_allocations` вне
+`rule_selections` отбрасываются и пересчитываются сервером.
+
+Известные пробелы: ручные Skilled (нет полного каталога инструментов), Defense,
+Grappler, Magic Initiate, Two-Weapon Fighting и эпические дары отложены и
+отклоняются как ручной выбор; фиксированная Magic Initiate от Acolyte/Sage
+работает только как фон; Initiative Swap не реализован; Savage Attacker/GWF
+применяются только к связанному с каталогом оружию, безоружный удар и ручные
+строки атак явно `is_weapon=false`. Живая БД требует переимпорта каталога
 (`uv run python -m app.scripts.import_catalog`) для `healing_structured` — до
 этого лечение использует fallback-кости `HEAL_SPELLS` без upcast. Magic Items
 A–Z отложены. CI в

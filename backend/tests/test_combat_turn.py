@@ -145,6 +145,29 @@ async def add_sheet_attack(
     assert response.status_code == 200, response.text
 
 
+async def add_sheet_inventory(
+    client: AsyncClient,
+    character_id: str,
+    *,
+    name: str,
+    catalog_item_id: str,
+    quantity: int = 1,
+) -> None:
+    response = await client.patch(
+        f"/api/v1/characters/{character_id}/sheet",
+        json={
+            "inventory": [
+                {
+                    "name": name,
+                    "quantity": quantity,
+                    "catalog_item_id": catalog_item_id,
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
 async def load_catalog_rows(
     db_session,
     rows: list[CatalogRow],
@@ -4276,3 +4299,583 @@ async def test_eldritch_master_restores_all_pact_slots(
     )
     character = await get_character_row(db_session, character_id)
     assert character.data["spell_slots"]["remaining"] == total_slots
+
+
+def weapon_row(
+    name: str,
+    damage: str,
+    *,
+    ranged: bool = False,
+    finesse: bool = False,
+    traits: list[str] | None = None,
+) -> CatalogRow:
+    return CatalogRow(
+        category="weapon",
+        name=name,
+        level=None,
+        school=None,
+        properties={
+            "damage": damage,
+            "ranged": ranged,
+            "finesse": finesse,
+            "traits": list(traits or []),
+        },
+    )
+
+
+async def test_versatile_weapon_grip_changes_damage_die(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    items = await load_catalog_rows(
+        db_session,
+        [weapon_row("Longsword", "1d8 Slashing", traits=["Versatile (1d10)"])],
+    )
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "versatile@example.com",
+        character_class="Fighter",
+        background="Criminal",
+        background_ability_bonus={"dexterity": 2, "constitution": 1},
+        strength=16,
+        dexterity=14,
+        constitution=14,
+        intelligence=8,
+        wisdom=10,
+        charisma=8,
+        max_hp=24,
+        armor_class=16,
+        data={"skill_proficiencies": ["Athletics", "Intimidation"]},
+    )
+    await add_sheet_inventory(
+        client,
+        character_id,
+        name="Longsword",
+        catalog_item_id=str(items["Longsword"].id),
+    )
+    roll_generator.d20_sequence = [15, 5, 10, 1]
+    roll_generator.die_sequence = [2]
+
+    exchange = await send_turn(
+        client, campaign_id, "Атакую гоблина Longsword двумя руками."
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    attack = next(
+        event for event in combat["events"] if event["type"] == "attack"
+    )
+    assert attack["hit"] is True
+    assert attack["damage"] == [
+        {
+            "dice": "1d10",
+            "amount": 2,
+            "type": "Slashing",
+            "critical": False,
+        }
+    ]
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["intent"]["weapon_grip"] == "two_handed"
+
+    roll_generator.d20_sequence = [10, 1]
+    roll_generator.die_sequence = [3]
+    exchange = await send_turn(
+        client, campaign_id, "Атакую гоблина Longsword одной рукой."
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    attack = next(
+        event for event in combat["events"] if event["type"] == "attack"
+    )
+    assert attack["damage"] == [
+        {
+            "dice": "1d8",
+            "amount": 3,
+            "type": "Slashing",
+            "critical": False,
+        }
+    ]
+    message = await last_user_message(db_session, campaign_id)
+    assert message.message_metadata["intent"]["weapon_grip"] == "one_handed"
+
+
+async def test_invalid_and_conflicting_weapon_grip_defers_without_rolls(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    setups = [
+        (
+            "grip-onehanded@example.com",
+            "Greatsword",
+            "Атакую гоблина Greatsword одной рукой.",
+            "one_handed",
+            "attack",
+            "двумя руками",
+        ),
+        (
+            "grip-twohanded@example.com",
+            "Dagger",
+            "Атакую гоблина Dagger двумя руками.",
+            "two_handed",
+            "attack",
+            "нельзя удержать двумя руками",
+        ),
+        (
+            "grip-conflict@example.com",
+            "Longsword",
+            "Атакую гоблина Longsword одной рукой и обеими руками.",
+            None,
+            "ambiguous",
+            "хват",
+        ),
+    ]
+    campaigns: list[tuple[str, str, str, str, str, str | None, str, str]] = []
+    for email, weapon_name, content, grip, intent_kind, reason in setups:
+        character_id, campaign_id = await setup_campaign(
+            client,
+            email,
+            character_class="Fighter",
+            background="Criminal",
+            background_ability_bonus={"dexterity": 2, "constitution": 1},
+            strength=16,
+            dexterity=14,
+            constitution=14,
+            intelligence=8,
+            wisdom=10,
+            charisma=8,
+            max_hp=24,
+            armor_class=16,
+            data={"skill_proficiencies": ["Athletics", "Intimidation"]},
+        )
+        campaigns.append(
+            (
+                email,
+                character_id,
+                campaign_id,
+                weapon_name,
+                content,
+                grip,
+                intent_kind,
+                reason,
+            )
+        )
+    items = await load_catalog_rows(
+        db_session,
+        [
+            weapon_row("Greatsword", "2d6 Slashing", traits=["Two-Handed"]),
+            weapon_row(
+                "Dagger", "1d4 Piercing", finesse=True, traits=["Finesse"]
+            ),
+            weapon_row(
+                "Longsword", "1d8 Slashing", traits=["Versatile (1d10)"]
+            ),
+        ],
+    )
+    for (
+        email,
+        character_id,
+        campaign_id,
+        weapon_name,
+        content,
+        grip,
+        intent_kind,
+        reason,
+    ) in campaigns:
+        response = await client.post(
+            "/api/v1/auth/login",
+            json={"email": email, "password": PASSWORD},
+        )
+        assert response.status_code == 200, response.text
+        await add_sheet_inventory(
+            client,
+            character_id,
+            name=weapon_name,
+            catalog_item_id=str(items[weapon_name].id),
+        )
+        calls_before = roll_generator.calls
+        exchange = await send_turn(client, campaign_id, content)
+        assert exchange["user_message"]["combat"] is None
+        assert roll_generator.calls == calls_before
+        message = await last_user_message(db_session, campaign_id)
+        assert message.message_metadata["intent"]["kind"] == intent_kind
+        assert message.message_metadata["intent"]["weapon_grip"] == grip
+        if intent_kind == "attack":
+            deferred = message.message_metadata["combat_deferred_reason"]
+            assert reason in deferred
+        else:
+            assert reason in message.message_metadata["intent"]["ambiguous_reason"]
+        state = await get_scene(db_session, campaign_id)
+        assert state["combat"] is None
+
+
+async def test_great_weapon_fighting_requires_melee_two_handed_grip(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+    fake_chat,
+) -> None:
+    await seed_monsters(db_session)
+    fighters = [
+        ("gwf-greatsword@example.com", "Greatsword"),
+        ("gwf-shortbow@example.com", "Shortbow"),
+        ("gwf-longsword@example.com", "Longsword"),
+    ]
+    campaigns: list[tuple[str, str, str, str]] = []
+    for email, weapon_name in fighters:
+        character_id, campaign_id = await setup_campaign(
+            client,
+            email,
+            character_class="Fighter",
+            background="Criminal",
+            background_ability_bonus={"dexterity": 2, "constitution": 1},
+            strength=16,
+            dexterity=14,
+            constitution=14,
+            intelligence=8,
+            wisdom=10,
+            charisma=8,
+            max_hp=24,
+            armor_class=16,
+            data={
+                "skill_proficiencies": ["Athletics", "Intimidation"],
+                "rule_selections": {"feats": ["Great Weapon Fighting"]},
+            },
+        )
+        campaigns.append((email, character_id, campaign_id, weapon_name))
+    items = await load_catalog_rows(
+        db_session,
+        [
+            weapon_row("Greatsword", "2d6 Slashing", traits=["Two-Handed"]),
+            weapon_row(
+                "Shortbow",
+                "1d6 Piercing",
+                ranged=True,
+                traits=["Ammunition (Range 80/320; Arrow)", "Two-Handed"],
+            ),
+            weapon_row(
+                "Longsword", "1d8 Slashing", traits=["Versatile (1d10)"]
+            ),
+        ],
+    )
+    for email, character_id, campaign_id, weapon_name in campaigns:
+        response = await client.post(
+            "/api/v1/auth/login",
+            json={"email": email, "password": PASSWORD},
+        )
+        assert response.status_code == 200, response.text
+        await add_sheet_inventory(
+            client,
+            character_id,
+            name=weapon_name,
+            catalog_item_id=str(items[weapon_name].id),
+        )
+        if weapon_name == "Greatsword":
+            roll_generator.d20_sequence = [15, 5, 10, 1]
+            roll_generator.die_sequence = [1, 2]
+            exchange = await send_turn(
+                client, campaign_id, "Атакую гоблина Greatsword."
+            )
+            combat = exchange["user_message"]["combat"]
+            assert combat is not None
+            attack = next(
+                event for event in combat["events"] if event["type"] == "attack"
+            )
+            assert attack["damage"] == [
+                {
+                    "dice": "2d6",
+                    "amount": 6,
+                    "type": "Slashing",
+                    "critical": False,
+                    "applied_feats": ["Great Weapon Fighting"],
+                }
+            ]
+            assert "Бой с большим оружием" in (
+                fake_chat.answer_calls[-1][0].content
+            )
+        elif weapon_name == "Shortbow":
+            roll_generator.d20_sequence = [15, 5, 12, 1]
+            roll_generator.die_sequence = [1]
+            exchange = await send_turn(
+                client, campaign_id, "Атакую гоблина Shortbow."
+            )
+            combat = exchange["user_message"]["combat"]
+            assert combat is not None
+            attack = next(
+                event for event in combat["events"] if event["type"] == "attack"
+            )
+            assert attack["damage"] == [
+                {
+                    "dice": "1d6",
+                    "amount": 1,
+                    "type": "Piercing",
+                    "critical": False,
+                }
+            ]
+        else:
+            roll_generator.d20_sequence = [15, 5, 10, 1]
+            roll_generator.die_sequence = [1]
+            exchange = await send_turn(
+                client, campaign_id, "Атакую гоблина Longsword."
+            )
+            combat = exchange["user_message"]["combat"]
+            assert combat is not None
+            first = next(
+                event for event in combat["events"] if event["type"] == "attack"
+            )
+            assert first["damage"] == [
+                {
+                    "dice": "1d8",
+                    "amount": 1,
+                    "type": "Slashing",
+                    "critical": False,
+                }
+            ]
+            roll_generator.d20_sequence = [10, 1]
+            roll_generator.die_sequence = [1]
+            exchange = await send_turn(
+                client,
+                campaign_id,
+                "Атакую гоблина Longsword двумя руками.",
+            )
+            combat = exchange["user_message"]["combat"]
+            assert combat is not None
+            second = next(
+                event for event in combat["events"] if event["type"] == "attack"
+            )
+            assert second["damage"] == [
+                {
+                    "dice": "1d10",
+                    "amount": 3,
+                    "type": "Slashing",
+                    "critical": False,
+                    "applied_feats": ["Great Weapon Fighting"],
+                }
+            ]
+
+
+async def test_savage_attacker_rerolls_once_and_replays_without_rolling(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+    fake_chat,
+) -> None:
+    await seed_monsters(db_session)
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "savage@example.com",
+        character_class="Fighter",
+        background="Soldier",
+        background_ability_bonus={"strength": 2, "dexterity": 1},
+        strength=16,
+        dexterity=14,
+        constitution=14,
+        intelligence=8,
+        wisdom=10,
+        charisma=8,
+        max_hp=24,
+        armor_class=16,
+        data={"skill_proficiencies": ["Athletics", "Intimidation"]},
+    )
+    items = await load_catalog_rows(
+        db_session,
+        [weapon_row("Greatsword", "2d6 Slashing", traits=["Two-Handed"])],
+    )
+    await add_sheet_inventory(
+        client,
+        character_id,
+        name="Greatsword",
+        catalog_item_id=str(items["Greatsword"].id),
+    )
+    roll_generator.d20_sequence = [15, 5, 10, 1]
+    roll_generator.die_sequence = [1, 1, 4, 4]
+
+    first = await send_turn(
+        client,
+        campaign_id,
+        "Атакую гоблина Greatsword.",
+        client_message_id="savage-replay-1",
+    )
+    combat = first["user_message"]["combat"]
+    assert combat is not None
+    attack = next(
+        event for event in combat["events"] if event["type"] == "attack"
+    )
+    assert attack["damage"] == [
+        {
+            "dice": "2d6",
+            "amount": 8,
+            "type": "Slashing",
+            "critical": False,
+            "applied_feats": ["Savage Attacker"],
+            "alternate_amount": 2,
+        }
+    ]
+    assert roll_generator.die_sequence == []
+    prompt = fake_chat.answer_calls[-1][0].content
+    assert "Беспощадный атакующий" in prompt
+    assert "выбран 8, отброшен 2" in prompt
+    calls_after_first = roll_generator.calls
+
+    replay = await send_turn(
+        client,
+        campaign_id,
+        "Атакую гоблина Greatsword.",
+        client_message_id="savage-replay-1",
+    )
+    assert replay["user_message"]["combat"] == combat
+    assert roll_generator.calls == calls_after_first
+    assert roll_generator.die_sequence == []
+
+    roll_generator.d20_sequence = [10, 1]
+    roll_generator.die_sequence = [3, 3, 1, 1]
+    second = await send_turn(
+        client, campaign_id, "Атакую гоблина Greatsword."
+    )
+    second_combat = second["user_message"]["combat"]
+    assert second_combat is not None
+    second_attack = next(
+        event
+        for event in second_combat["events"]
+        if event["type"] == "attack"
+    )
+    assert second_attack["damage"] == [
+        {
+            "dice": "2d6",
+            "amount": 6,
+            "type": "Slashing",
+            "critical": False,
+            "applied_feats": ["Savage Attacker"],
+            "alternate_amount": 2,
+        }
+    ]
+
+
+async def test_archery_bonus_applies_only_to_linked_ranged_weapon(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    character_id, _ = await setup_campaign(
+        client,
+        "archery@example.com",
+        character_class="Fighter",
+        background="Criminal",
+        background_ability_bonus={"dexterity": 2, "constitution": 1},
+        strength=14,
+        dexterity=16,
+        constitution=14,
+        intelligence=14,
+        wisdom=10,
+        charisma=8,
+        data={
+            "skill_proficiencies": ["Athletics", "Intimidation"],
+            "rule_selections": {"feats": ["Archery"]},
+        },
+    )
+    await load_catalog_rows(
+        db_session,
+        [
+            weapon_row(
+                "Shortbow",
+                "1d6 Piercing",
+                ranged=True,
+                traits=["Ammunition (Range 80/320; Arrow)", "Two-Handed"],
+            ),
+            weapon_row(
+                "Dagger", "1d4 Piercing", finesse=True, traits=["Finesse"]
+            ),
+            CatalogRow(
+                category="spell",
+                name="Fire Bolt",
+                level=0,
+                school="Evocation",
+                properties={
+                    "requires_attack_roll": True,
+                    "attack_type": "ranged",
+                    "damage": "1d10 Fire",
+                },
+            ),
+        ],
+    )
+    items = {
+        name: await db_session.scalar(
+            select(CatalogItem).where(CatalogItem.name == name)
+        )
+        for name in ("Shortbow", "Dagger", "Fire Bolt")
+    }
+    assert all(items.values())
+    response = await client.patch(
+        f"/api/v1/characters/{character_id}/sheet",
+        json={
+            "inventory": [
+                {
+                    "name": "Shortbow",
+                    "quantity": 1,
+                    "catalog_item_id": str(items["Shortbow"].id),
+                },
+                {
+                    "name": "Dagger",
+                    "quantity": 1,
+                    "catalog_item_id": str(items["Dagger"].id),
+                },
+            ],
+            "spells": [
+                {
+                    "name": "Fire Bolt",
+                    "level": 0,
+                    "catalog_item_id": str(items["Fire Bolt"].id),
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    attacks = {
+        attack["name"]: attack for attack in response.json()["derived_attacks"]
+    }
+    assert attacks["Shortbow"]["attack_bonus"] == 7
+    assert attacks["Shortbow"]["applied_feats"] == ["Archery"]
+    assert attacks["Dagger"]["attack_bonus"] == 5
+    assert attacks["Dagger"]["applied_feats"] == []
+    assert attacks["Fire Bolt"]["attack_bonus"] == 4
+    assert attacks["Fire Bolt"]["applied_feats"] == []
+
+
+def test_guard_accepts_savage_attacker_alternate_amount() -> None:
+    combat = {
+        "version": 1,
+        "kind": "combat",
+        "initiative": [],
+        "events": [
+            {
+                "type": "attack",
+                "attacker": "Ariel",
+                "target": "Гоблин",
+                "attack_bonus": 5,
+                "d20": 10,
+                "dice": [10],
+                "mode": "normal",
+                "target_ac": 15,
+                "hit": True,
+                "critical": False,
+                "attack_total": 15,
+                "damage": [
+                    {
+                        "dice": "2d6",
+                        "amount": 8,
+                        "type": "Slashing",
+                        "critical": False,
+                        "applied_feats": ["Savage Attacker"],
+                        "alternate_amount": 2,
+                    }
+                ],
+            }
+        ],
+    }
+    assert not _has_fabricated_mechanics(
+        "Выбран 8, отброшен 2.", None, combat
+    )
+    assert _has_fabricated_mechanics(
+        "Урон составил 99, отброшен 2.", None, combat
+    )

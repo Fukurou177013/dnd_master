@@ -53,7 +53,13 @@ from app.rules.conditions import (
     validate_duration,
 )
 from app.rules.rests import resolve_long_rest, resolve_short_rest
-from app.services.combat import _tick_rage_rounds, match_creature
+from app.services.combat import (
+    _execute_attack,
+    _tick_rage_rounds,
+    _TurnAttackState,
+    attack_candidates,
+    match_creature,
+)
 from tests.fakes import FixedRollGenerator
 
 
@@ -87,6 +93,157 @@ def test_roll_damage_and_critical() -> None:
     roll = roll_damage(generator, "2d6+1", critical=True)
     assert roll.amount == 15
     assert roll.critical is True
+
+
+def test_roll_damage_die_minimum_applies_to_each_die_and_crit() -> None:
+    roll = roll_damage(SeqRolls([1, 2, 3, 4]), "4d6+2", die_minimum=3)
+    assert roll.amount == 15
+    assert roll.dice == "4d6+2"
+    critical = roll_damage(
+        SeqRolls([1, 2, 1, 2]), "2d6", critical=True, die_minimum=3
+    )
+    assert critical.amount == 12
+    assert critical.critical is True
+    with pytest.raises(CharacterRulesError):
+        roll_damage(SeqRolls([1]), "1d6", die_minimum=0)
+
+
+def test_damage_roll_payload_optional_feat_fields() -> None:
+    plain = DamageRoll("1d8", 4, "Slashing")
+    assert plain.to_payload() == {
+        "dice": "1d8",
+        "amount": 4,
+        "type": "Slashing",
+        "critical": False,
+    }
+    enhanced = DamageRoll(
+        "1d8",
+        6,
+        "Slashing",
+        applied_feats=["Great Weapon Fighting", "Savage Attacker"],
+        alternate_amount=3,
+    )
+    assert enhanced.to_payload() == {
+        "dice": "1d8",
+        "amount": 6,
+        "type": "Slashing",
+        "critical": False,
+        "applied_feats": ["Great Weapon Fighting", "Savage Attacker"],
+        "alternate_amount": 3,
+    }
+
+
+def test_attack_candidates_mark_manual_and_unarmed_non_weapons() -> None:
+    character = SimpleNamespace(
+        name="Ariel",
+        level=5,
+        strength=16,
+        dexterity=14,
+        intelligence=10,
+        wisdom=10,
+        charisma=10,
+        data={
+            "ability_modifiers": {
+                "strength": 3,
+                "dexterity": 2,
+                "intelligence": 0,
+                "wisdom": 0,
+                "charisma": 0,
+            },
+            "proficiency_bonus": 3,
+            "passive_effects": {
+                "feat_effects": {"ranged_weapon_attack_bonus": 2}
+            },
+            "class_resources": {"martial_arts": {"die": "1d8"}},
+        },
+    )
+    manual = SimpleNamespace(
+        name="Кинжал", attack_bonus=5, damage="1d4+3 Piercing"
+    )
+    candidates = attack_candidates(character, [], [], [manual])
+    by_name = {item["name"]: item for item in candidates}
+    assert by_name["Кинжал"]["attack_bonus"] == 5
+    assert by_name["Кинжал"]["is_weapon"] is False
+    assert by_name["Кинжал"]["applied_feats"] == []
+    assert by_name["Безоружный удар"]["attack_bonus"] == 5
+    assert by_name["Безоружный удар"]["is_weapon"] is False
+    assert by_name["Безоружный удар"]["applied_feats"] == []
+
+
+def test_savage_attacker_once_per_turn_and_miss_does_not_consume() -> None:
+    character = SimpleNamespace(
+        name="Ariel",
+        data={
+            "passive_effects": {
+                "feat_effects": {
+                    "weapon_damage_reroll_once_per_turn": True
+                }
+            },
+            "rage": None,
+        },
+    )
+    attack = {
+        "name": "Greatsword",
+        "attack_bonus": 5,
+        "damage": "2d6 Slashing",
+        "ability": "strength",
+        "kind": "weapon",
+        "ranged": False,
+        "is_weapon": True,
+        "weapon_traits": ["Two-Handed"],
+        "versatile_damage": None,
+        "applied_feats": [],
+    }
+    creature = {
+        "name": "Гоблин",
+        "hp": 80,
+        "max_hp": 80,
+        "temp_hp": 0,
+        "is_monster": True,
+        "conditions": {},
+        "ac": 10,
+    }
+    state = {"creatures": {"goblin-1": creature}}
+    generator = FixedRollGenerator(
+        d20_sequence=[1, 10, 10, 10],
+        die_sequence=[2, 2, 5, 5, 1, 1, 3, 3, 4, 4],
+    )
+    events: list = []
+    turn_state = _TurnAttackState()
+
+    def strike(current_state: _TurnAttackState) -> AttackEvent:
+        _execute_attack(
+            character,
+            attack=attack,
+            creature_id="goblin-1",
+            creature=state["creatures"]["goblin-1"],
+            state=state,
+            generator=generator,
+            events=events,
+            character_flags={},
+            effects={},
+            turn_state=current_state,
+        )
+        return [
+            event for event in events if isinstance(event, AttackEvent)
+        ][-1]
+
+    miss = strike(turn_state)
+    assert miss.hit is False
+    assert generator.die_sequence == [2, 2, 5, 5, 1, 1, 3, 3, 4, 4]
+    first_hit = strike(turn_state)
+    assert first_hit.damage[0].amount == 10
+    assert first_hit.damage[0].alternate_amount == 4
+    assert first_hit.damage[0].applied_feats == ["Savage Attacker"]
+    second_hit = strike(turn_state)
+    assert second_hit.damage[0].amount == 2
+    assert second_hit.damage[0].alternate_amount is None
+    assert second_hit.damage[0].applied_feats == []
+
+    next_turn = strike(_TurnAttackState())
+    assert next_turn.damage[0].amount == 8
+    assert next_turn.damage[0].alternate_amount == 6
+    assert next_turn.damage[0].applied_feats == ["Savage Attacker"]
 
 
 def test_scaled_cantrip_dice_follows_character_level() -> None:

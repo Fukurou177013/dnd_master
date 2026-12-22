@@ -206,9 +206,16 @@ def preserve_remaining(
             isinstance(previous_entry, dict)
             and isinstance(previous_entry.get("total"), int)
             and isinstance(previous_entry.get("remaining"), int)
-            and previous_entry["total"] == total
         ):
-            remaining = min(max(previous_entry["remaining"], 0), total)
+            previous_total = previous_entry["total"]
+            remaining = min(
+                max(
+                    previous_entry["remaining"]
+                    + max(total - previous_total, 0),
+                    0,
+                ),
+                total,
+            )
             preserved_entry = {**entry, "remaining": remaining}
             if isinstance(entry.get("sorcerous_restoration_used"), bool):
                 preserved_entry["sorcerous_restoration_used"] = bool(

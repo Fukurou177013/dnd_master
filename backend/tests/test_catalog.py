@@ -675,6 +675,7 @@ async def test_derived_attacks_use_dexterity_for_finesse(
             "kind": "weapon",
             "ranged": False,
             "catalog_item_id": str(dagger.id),
+            "applied_feats": [],
         }
     ]
 
@@ -748,6 +749,7 @@ async def test_spell_catalog_link_returns_details_and_attack(
             "kind": "spell",
             "ranged": True,
             "catalog_item_id": str(spell.id),
+            "applied_feats": [],
         }
     ]
 

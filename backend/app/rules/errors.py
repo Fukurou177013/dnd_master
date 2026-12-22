@@ -1,0 +1,2 @@
+class CharacterRulesError(ValueError):
+    pass
