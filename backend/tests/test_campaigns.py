@@ -209,6 +209,8 @@ async def test_campaign_creation_populates_memory_from_intro(
     summary_prompt = fake_chat.summary_calls[0][1].content
     assert f"assistant: {fake_chat.intro_response}" in summary_prompt
     assert "user:" not in summary_prompt
+    summary_index = fake_chat.calls.index(fake_chat.summary_calls[0])
+    assert fake_chat.disable_thinking_options[summary_index] is False
 
     response = await client.get(f"/api/v1/campaigns/{campaign_id}")
     summary = response.json()["summary"]
@@ -283,9 +285,9 @@ async def test_intro_generation_has_minimum_token_budget(
 
     assert response.status_code == 201, response.text
     intro_call = fake_chat.intro_calls[-1]
-    assert fake_chat.max_tokens[fake_chat.calls.index(intro_call)] == (
-        INTRO_MAX_OUTPUT_TOKENS
-    )
+    intro_index = fake_chat.calls.index(intro_call)
+    assert fake_chat.max_tokens[intro_index] == INTRO_MAX_OUTPUT_TOKENS
+    assert fake_chat.disable_thinking_options[intro_index] is False
 
 
 async def test_create_campaign_saves_premise(
@@ -363,6 +365,7 @@ async def test_campaign_creation_releases_db_transaction_before_llm(
         temperature: float,
         max_tokens: int,
         frequency_penalty: float | None = None,
+        disable_thinking: bool | None = None,
     ) -> str:
         transaction_states.append(
             (
@@ -375,6 +378,7 @@ async def test_campaign_creation_releases_db_transaction_before_llm(
             temperature=temperature,
             max_tokens=max_tokens,
             frequency_penalty=frequency_penalty,
+            disable_thinking=disable_thinking,
         )
 
     fake_chat.complete = inspect_transaction
@@ -1488,6 +1492,8 @@ async def test_chat_without_retrieval_or_check_still_answers(
     answer_system = fake_chat.answer_calls[-1][0].content
     assert "Фрагменты SRD не найдены" in answer_system
     assert "Проверка не выполнялась" in answer_system
+    answer_index = fake_chat.calls.index(fake_chat.answer_calls[-1])
+    assert fake_chat.disable_thinking_options[answer_index] is False
 
 
 async def test_chat_handles_provider_timeout(
@@ -1631,8 +1637,10 @@ class _GatedSummaryChat:
         max_tokens: int,
         timeout: float | None = None,
         frequency_penalty: float | None = None,
+        disable_thinking: bool | None = None,
     ) -> str:
         del messages, temperature, max_tokens, timeout, frequency_penalty
+        del disable_thinking
         self.started.set()
         await self.release.wait()
         return (

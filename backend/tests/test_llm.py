@@ -89,6 +89,35 @@ async def test_chat_payload_controls_thinking(
     assert seen["max_tokens"] == 100
 
 
+async def test_explicit_disable_thinking_override_controls_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "llm_disable_thinking", True)
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return _response()
+
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1",
+        transport=_CaptureTransport(handler),
+    )
+    set_http_client(client)
+    try:
+        await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.5,
+            max_tokens=100,
+            disable_thinking=False,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert "thinking" not in seen
+
+
 async def test_completion_metadata_logs_model_and_tokens(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -512,6 +541,11 @@ def test_code_artifact_tail_is_degenerate() -> None:
         "Твой конь рвётся из стреножения, и ты слышишь шум в низине "
         "rel==[\"\"]"
     )
+    assert _is_degenerate(answer, "stop") is True
+
+
+def test_think_tag_leak_is_degenerate() -> None:
+    answer = "Ты садишься у очага и слушаешь жрицу.</think>Ты садишься у очага."
     assert _is_degenerate(answer, "stop") is True
 
 

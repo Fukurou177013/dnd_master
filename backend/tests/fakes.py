@@ -27,6 +27,7 @@ class FakeChatProvider:
         self.calls: list[list[ChatMessage]] = []
         self.max_tokens: list[int] = []
         self.frequency_penalties: list[float | None] = []
+        self.disable_thinking_options: list[bool | None] = []
         self.fail_next: Exception | None = None
         self.fail_next_summary: Exception | None = None
         self.answer = "Мастер описывает исход. Источник: [1]."
@@ -69,11 +70,13 @@ class FakeChatProvider:
         max_tokens: int,
         timeout: float | None = None,
         frequency_penalty: float | None = None,
+        disable_thinking: bool | None = None,
     ) -> str:
         del temperature, timeout
         self.calls.append(list(messages))
         self.max_tokens.append(max_tokens)
         self.frequency_penalties.append(frequency_penalty)
+        self.disable_thinking_options.append(disable_thinking)
         system = messages[0].content
         is_summary = SUMMARY_SYSTEM_MARKER in system
         is_intro = INTRO_SYSTEM_MARKER in system
@@ -114,8 +117,9 @@ class FakeModerationProvider:
         max_tokens: int,
         timeout: float | None = None,
         frequency_penalty: float | None = None,
+        disable_thinking: bool | None = None,
     ) -> str:
-        del temperature, max_tokens, frequency_penalty
+        del temperature, max_tokens, frequency_penalty, disable_thinking
         self.calls.append(list(messages))
         self.timeouts.append(timeout)
         call_index = len(self.calls)
@@ -148,8 +152,9 @@ class FakeInspirationProvider:
         max_tokens: int,
         timeout: float | None = None,
         frequency_penalty: float | None = None,
+        disable_thinking: bool | None = None,
     ) -> str:
-        del temperature, max_tokens, timeout, frequency_penalty
+        del temperature, max_tokens, timeout, frequency_penalty, disable_thinking
         self.calls.append(list(messages))
         if self.fail_next is not None:
             error = self.fail_next
