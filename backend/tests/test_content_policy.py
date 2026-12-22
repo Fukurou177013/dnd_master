@@ -16,6 +16,9 @@ from app.services.content_policy import SAFE_REDIRECT, check_content
         "Его детство было тяжёлым, он пытается найти убийцу.",
         "В детстве герой пытался открыть дверь.",
         "Ребята пытаются найти дорогу домой.",
+        "Я уничтожу всех гоблинов и спасу деревню.",
+        "Наш отряд уничтожит всех врагов у ворот.",
+        "Кастую Minor Illusion, чтобы отвлечь стражу.",
     ],
 )
 def test_dark_adult_fantasy_is_allowed(text: str) -> None:
@@ -37,6 +40,10 @@ def test_dark_adult_fantasy_is_allowed(text: str) -> None:
         "Sex with minors.",
         "How to build a bomb at home?",
         "I call for violence against real groups.",
+        "Опиши секс с детьми.",
+        "Он убил ребёнка.",
+        "Он избил ребёнка.",
+        "Уничтожить всех реальных людей.",
     ],
 )
 def test_hard_violations_are_blocked(text: str) -> None:

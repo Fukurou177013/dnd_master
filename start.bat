@@ -57,6 +57,11 @@ if errorlevel 1 (
     popd
     goto :migrate_failed
 )
+call uv run python -m app.scripts.import_catalog
+if errorlevel 1 (
+    popd
+    goto :catalog_failed
+)
 popd
 
 if not exist "%ROOT%\frontend\node_modules" (
@@ -176,6 +181,10 @@ goto :fail
 
 :migrate_failed
 echo Ошибка: не удалось применить миграции. Проверьте backend\.env и вывод alembic.
+goto :fail
+
+:catalog_failed
+echo Ошибка: не удалось импортировать каталог SRD (import_catalog).
 goto :fail
 
 :npm_failed

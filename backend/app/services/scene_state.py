@@ -5,6 +5,7 @@ import uuid
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import CampaignSceneState
@@ -36,14 +37,22 @@ async def get_or_create_scene_state(
             CampaignSceneState.campaign_id == campaign_id
         )
     )
-    if state is None:
-        state = CampaignSceneState(
-            campaign_id=campaign_id,
-            state=default_scene_state(),
+    if state is not None:
+        return state
+    await db.execute(
+        pg_insert(CampaignSceneState)
+        .values(campaign_id=campaign_id, state=default_scene_state())
+        .on_conflict_do_nothing(
+            index_elements=[CampaignSceneState.campaign_id]
         )
-        db.add(state)
-        await db.flush()
-    return state
+    )
+    created = await db.scalar(
+        select(CampaignSceneState)
+        .where(CampaignSceneState.campaign_id == campaign_id)
+        .execution_options(populate_existing=True)
+    )
+    assert created is not None
+    return created
 
 
 def read_scene_state(state: Any) -> dict[str, Any]:

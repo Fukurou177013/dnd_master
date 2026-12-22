@@ -3,9 +3,17 @@ import logging
 import pytest
 
 from app.core.config import settings
+from app.services.json_response import extract_json_object
 from app.services.llm import ProviderTimeoutError, ProviderUnavailableError
 from app.services.moderation import moderate_content
 from tests.fakes import FakeModerationProvider
+
+
+def test_extract_json_object_handles_inline_code_fence() -> None:
+    assert extract_json_object(
+        '```json {"blocked": true, "reason": "x"}```'
+    ) == {"blocked": True, "reason": "x"}
+    assert extract_json_object('text {"a": 1} tail') == {"a": 1}
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +111,17 @@ async def test_verdict_inside_markdown_fence_is_parsed() -> None:
 
     assert decision.blocked is True
     assert decision.reason == "policy"
+    assert decision.source == "llm"
+
+
+async def test_blocked_verdict_with_non_string_reason_still_blocks() -> None:
+    moderation = FakeModerationProvider()
+    moderation.response = '{"blocked": true, "reason": 123}'
+
+    decision = await moderate_content("Я осматриваюсь.", moderation)
+
+    assert decision.blocked is True
+    assert decision.reason == "moderation"
     assert decision.source == "llm"
 
 

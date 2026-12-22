@@ -3,7 +3,6 @@ import type {
   Campaign,
   CampaignExchange,
   CampaignMessage,
-  CampaignSummary,
   CatalogItem,
   CatalogList,
   CatalogQuery,
@@ -62,6 +61,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
 
   if (!response.ok) {
+    if (response.status === 401 && !path.startsWith("/auth/")) {
+      window.dispatchEvent(new Event("dnd:unauthorized"));
+    }
     const isJson = response.headers
       .get("content-type")
       ?.includes("application/json");
@@ -173,5 +175,3 @@ export const api = {
       postJson(body),
     ),
 };
-
-export type { CampaignSummary };

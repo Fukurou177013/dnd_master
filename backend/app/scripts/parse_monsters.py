@@ -76,12 +76,34 @@ CR_RE = re.compile(
 DAMAGE_DICE_RE = re.compile(
     r"(\d+)\s*\((\d+d\d+(?:\s*[+-]\s*\d+)?)\)\s+([A-Za-z]+) damage"
 )
+FLAT_DAMAGE_RE = re.compile(r"\b(\d+)\s+([A-Za-z]+) damage")
+_DAMAGE_SENTENCE_END_RE = re.compile(r"\.(?:\s|$)")
+_DAMAGE_SEGMENT_SPLIT_RE = re.compile(
+    r"(,\s*or\s+|\s+or\s+|,\s*plus\s+|\s+plus\s+|,\s*and\s+|\s+and\s+)",
+    re.IGNORECASE,
+)
+_CONDITIONAL_DAMAGE_RE = re.compile(
+    r"\b(?:if|when|unless|while)\b", re.IGNORECASE
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_CONDITIONAL_SENTENCE_RE = re.compile(
+    r"\b(?:if|when|unless|while)\b|\bor smaller\b",
+    re.IGNORECASE,
+)
+_SAVE_RIDER_SENTENCE_RE = re.compile(
+    r"Saving Throw|Failure:|Success:",
+    re.IGNORECASE,
+)
+_ATTACK_BONUS_PATTERN = r"\+(\d+)(?:\s+to hit)?(?:\s*\([^)]*\))?"
+_RANGE_UNIT = r"(?:ft\.|feet)"
 MELEE_ATTACK_RE = re.compile(
-    r"Melee(?: or Ranged)? Attack Roll:\s*\+(\d+),\s*"
-    r"reach (\d+) ft\.(?:\s*or\s*range (\d+)(?:/(\d+))? ft\.)?"
+    rf"Melee(?: or Ranged)? Attack Roll:\s*{_ATTACK_BONUS_PATTERN},\s*"
+    rf"reach (\d+) {_RANGE_UNIT}"
+    rf"(?:\s*or\s*range (\d+)(?:/(\d+))? {_RANGE_UNIT})?"
 )
 RANGED_ATTACK_RE = re.compile(
-    r"Ranged Attack Roll:\s*\+(\d+),\s*range (\d+)(?:/(\d+))? ft\."
+    rf"Ranged Attack Roll:\s*{_ATTACK_BONUS_PATTERN},\s*"
+    rf"range (\d+)(?:/(\d+))? {_RANGE_UNIT}"
 )
 SAVE_ACTION_RE = re.compile(
     r"(Strength|Dexterity|Constitution|Intelligence|Wisdom|Charisma) "
@@ -114,6 +136,7 @@ _MULTIATTACK_WORDS: dict[str, int] = {
     "five": 5,
 }
 PARAGRAPH_NAME_RE = re.compile(r"^_\*\*(.+?)\.\*\*_\s*(.*)$", re.DOTALL)
+CONDITION_KEYS_LOWER = frozenset(key.casefold() for key in CONDITION_KEYS)
 
 ALIASES_RU: dict[str, tuple[str, ...]] = {
     "Aboleth": ("аболет",),
@@ -524,12 +547,21 @@ def _senses(value: str) -> dict[str, Any]:
 def _immunities(value: str) -> tuple[list[str], list[str]]:
     if ";" in value:
         damage_part, condition_part = value.split(";", 1)
-    else:
-        damage_part, condition_part = value, ""
-    damage = [item.strip() for item in damage_part.split(",") if item.strip()]
-    conditions = [
-        item.strip() for item in condition_part.split(",") if item.strip()
-    ]
+        damage = [item.strip() for item in damage_part.split(",") if item.strip()]
+        conditions = [
+            item.strip() for item in condition_part.split(",") if item.strip()
+        ]
+        return damage, conditions
+    damage: list[str] = []
+    conditions = []
+    for item in value.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        if token.casefold() in CONDITION_KEYS_LOWER:
+            conditions.append(token)
+        else:
+            damage.append(token)
     return damage, conditions
 
 
@@ -574,12 +606,59 @@ def _paragraphs(lines: list[str]) -> list[tuple[str, str]]:
 
 
 def _damage_entries(text: str) -> list[dict[str, Any]]:
+    """Базовый урон из первой фразы «Hit:».
+
+    Условные и альтернативные ветки («, or ... if ...», «plus ... if ...»,
+    следующие предложения «If ... extra ...») не структурируются;
+    безусловный «plus ... damage» и плоский урон «Hit: 1 Slashing damage»
+    включаются."""
+    hit_at = text.find("Hit:")
+    clause = text[hit_at + 4 :] if hit_at != -1 else text
+    end = _DAMAGE_SENTENCE_END_RE.search(clause)
+    if end is not None:
+        clause = clause[: end.start()]
+    tokens = _DAMAGE_SEGMENT_SPLIT_RE.split(clause)
     entries: list[dict[str, Any]] = []
-    for match in DAMAGE_DICE_RE.finditer(text):
-        entries.append(
+    connector = ""
+    for index, token in enumerate(tokens):
+        if index % 2 == 1:
+            connector = token
+            continue
+        segment = token
+        is_or_branch = connector.strip().casefold().startswith("or")
+        connector = ""
+        if is_or_branch or _CONDITIONAL_DAMAGE_RE.search(segment):
+            continue
+        found: list[dict[str, Any]] = [
             {"dice": re.sub(r"\s+", "", match.group(2)), "type": match.group(3)}
-        )
+            for match in DAMAGE_DICE_RE.finditer(segment)
+        ]
+        if not found:
+            found = [
+                {"dice": match.group(1), "type": match.group(2)}
+                for match in FLAT_DAMAGE_RE.finditer(segment)
+            ]
+        entries.extend(found)
     return entries
+
+
+def _unconditional_condition_on_hit(
+    text: str,
+) -> str | None:
+    """Состояние при попадании только из безусловного предложения.
+
+    Предложения с «if/when/unless/while» или «or smaller» (порог размера,
+    движение, преимущество) не структурируются."""
+    for sentence in _SENTENCE_SPLIT_RE.split(text):
+        match = CONDITION_RE.search(sentence)
+        if match is None:
+            continue
+        if _CONDITIONAL_SENTENCE_RE.search(sentence) or (
+            _SAVE_RIDER_SENTENCE_RE.search(sentence)
+        ):
+            continue
+        return match.group(1)
+    return None
 
 
 def _clean_action_name(name: str) -> tuple[str, dict[str, Any]]:
@@ -660,26 +739,10 @@ def _action(name: str, text: str) -> dict[str, Any]:
     name, extras = _clean_action_name(name)
     entry: dict[str, Any] = {"name": name, "text": cleaned}
     entry.update(extras)
-    save_match = SAVE_ACTION_RE.search(cleaned)
-    if save_match is not None:
-        entry["kind"] = "save"
-        entry["ability"] = save_match.group(1)
-        entry["dc"] = int(save_match.group(2))
-        failure = SAVE_FAILURE_RE.search(cleaned)
-        if failure is not None:
-            entry["damage"] = [
-                {
-                    "dice": re.sub(r"\s+", "", failure.group(2)),
-                    "type": failure.group(3),
-                }
-            ]
-        if SAVE_HALF_RE.search(cleaned):
-            entry["save_effect"] = "half"
-        conditions = _save_failure_conditions(name, cleaned)
-        if conditions:
-            entry["conditions_on_fail"] = conditions
-        return entry
     melee_match = MELEE_ATTACK_RE.search(cleaned)
+    ranged_match = (
+        None if melee_match is not None else RANGED_ATTACK_RE.search(cleaned)
+    )
     if melee_match is not None:
         entry["attack_bonus"] = int(melee_match.group(1))
         entry["reach"] = int(melee_match.group(2))
@@ -692,26 +755,44 @@ def _action(name: str, text: str) -> dict[str, Any]:
                 ]
         else:
             entry["kind"] = "melee"
-    else:
-        ranged_match = RANGED_ATTACK_RE.search(cleaned)
-        if ranged_match is None:
-            if name.casefold() == "multiattack":
-                structure = _multiattack_structure(name, cleaned)
-                if structure is not None:
-                    entry.update(structure)
-            return entry
+    elif ranged_match is not None:
         entry["kind"] = "ranged"
         entry["attack_bonus"] = int(ranged_match.group(1))
         entry["range"] = [
             int(ranged_match.group(2)),
             int(ranged_match.group(3) or ranged_match.group(2)),
         ]
+    else:
+        save_match = SAVE_ACTION_RE.search(cleaned)
+        if save_match is not None:
+            entry["kind"] = "save"
+            entry["ability"] = save_match.group(1)
+            entry["dc"] = int(save_match.group(2))
+            failure = SAVE_FAILURE_RE.search(cleaned)
+            if failure is not None:
+                entry["damage"] = [
+                    {
+                        "dice": re.sub(r"\s+", "", failure.group(2)),
+                        "type": failure.group(3),
+                    }
+                ]
+            if SAVE_HALF_RE.search(cleaned):
+                entry["save_effect"] = "half"
+            conditions = _save_failure_conditions(name, cleaned)
+            if conditions:
+                entry["conditions_on_fail"] = conditions
+            return entry
+        if name.casefold() == "multiattack":
+            structure = _multiattack_structure(name, cleaned)
+            if structure is not None:
+                entry.update(structure)
+        return entry
     damage = _damage_entries(cleaned)
     if damage:
         entry["damage"] = damage
-    condition = CONDITION_RE.search(cleaned)
+    condition = _unconditional_condition_on_hit(cleaned)
     if condition is not None:
-        entry["condition_on_hit"] = condition.group(1)
+        entry["condition_on_hit"] = condition
     return entry
 
 
@@ -807,19 +888,36 @@ def parse_monster(name: str, block: str) -> MonsterRow:
     properties["aliases_ru"] = list(ALIASES_RU.get(name, ()))
 
     sections = _sections(block)
-    traits: list[dict[str, str]] = []
-    for trait_name, trait_text in _paragraphs(sections.get("Traits", [])):
-        traits.append({"name": trait_name, "text": _clean(trait_text)})
-    properties["traits"] = traits
+    trait_paragraphs = _paragraphs(sections.get("Traits", []))
+    action_section_paragraphs = _paragraphs(sections.get("Actions", []))
+    if not action_section_paragraphs and trait_paragraphs:
+        for index, (trait_name, trait_text) in enumerate(trait_paragraphs):
+            cleaned_trait = _clean(trait_text)
+            if (
+                "Attack Roll:" in cleaned_trait
+                or trait_name.casefold() == "multiattack"
+            ):
+                action_section_paragraphs = trait_paragraphs[index:]
+                trait_paragraphs = trait_paragraphs[:index]
+                break
+    properties["traits"] = [
+        {"name": trait_name, "text": _clean(trait_text)}
+        for trait_name, trait_text in trait_paragraphs
+    ]
 
     for section, key in (
         ("Actions", "actions"),
         ("Bonus Actions", "bonus_actions"),
         ("Reactions", "reactions"),
     ):
+        paragraphs = (
+            action_section_paragraphs
+            if section == "Actions"
+            else _paragraphs(sections.get(section, []))
+        )
         actions = [
             _action(action_name, action_text)
-            for action_name, action_text in _paragraphs(sections.get(section, []))
+            for action_name, action_text in paragraphs
         ]
         if actions:
             _finalize_multiattacks(actions)

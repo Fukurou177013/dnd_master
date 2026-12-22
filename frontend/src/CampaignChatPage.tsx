@@ -173,8 +173,14 @@ const ABILITY_LABELS: Record<string, string> = {
   dodge: "уклонение",
   second_wind: "второе дыхание",
   lay_on_hands: "наложение рук",
+  divine_spark: "божественная искра",
   turn_undead: "изгнание нежити",
+  flurry: "шквал ударов",
+  step_of_the_wind: "шаг ветра",
+  bardic_inspiration: "бардовское вдохновение",
+  stunning_strike: "оглушающий удар",
   magical_cunning: "магическая хитрость",
+  sorcery_conversion: "конвертация чародейства",
 };
 
 function resourceLabel(resource: string | undefined): string {
@@ -237,8 +243,14 @@ function combatEventLines(event: CombatEvent): string[] {
         : event.knocked_out
           ? " — цель без сознания"
           : "";
+      const tempText =
+        event.temp_hp_before !== undefined &&
+        event.temp_hp_after !== undefined &&
+        event.temp_hp_before !== event.temp_hp_after
+          ? ` (временные хиты ${event.temp_hp_before} → ${event.temp_hp_after})`
+          : "";
       return [
-        `Урон ${event.amount}${typeLabel}: хиты ${event.hp_before} → ${event.hp_after}${status}`,
+        `Урон ${event.amount}${typeLabel}: хиты ${event.hp_before} → ${event.hp_after}${tempText}${status}`,
       ];
     }
     case "heal":
@@ -257,16 +269,18 @@ function combatEventLines(event: CombatEvent): string[] {
       ];
     }
     case "death_save_failure": {
+      const source = event.source ?? "неизвестный источник";
       if (!event.failures_added) {
-        return [
-          `Массивный урон: мгновенная смерть (${event.source ?? "неизвестный источник"})`,
-        ];
+        if (source.includes("истощение")) {
+          return [`Смерть от истощения (${source})`];
+        }
+        return [`Массивный урон: мгновенная смерть (${source})`];
       }
       const outcome = event.dead
         ? "персонаж погиб"
         : `провалы ${event.failures}/3`;
       return [
-        `Провал спасброска от смерти без броска: +${event.failures_added} (${event.source}) — ${outcome}`,
+        `Провал спасброска от смерти без броска: +${event.failures_added} (${source}) — ${outcome}`,
       ];
     }
     case "condition": {
@@ -353,6 +367,9 @@ function combatEventLines(event: CombatEvent): string[] {
 
 function combatCardLines(combat: CombatPayload): string[] {
   const lines: string[] = [];
+  if (combat.note) {
+    lines.push(`Примечание: ${combat.note}`);
+  }
   for (const entry of combat.initiative) {
     lines.push(
       `Инициатива ${entry.combatant}: d20 ${entry.d20} ${signed(entry.bonus)} = ${entry.total}`,
@@ -482,6 +499,8 @@ export function CampaignChatPage() {
   const endRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const pollTokenRef = useRef(0);
+  const loadTokenRef = useRef(0);
+  const campaignIdRef = useRef(campaignId);
   const initialSummaryPollRef = useRef(false);
 
   const refreshSummary = useCallback(
@@ -513,10 +532,21 @@ export function CampaignChatPage() {
 
   const load = useCallback(async () => {
     if (!campaignId) {
+      setLoading(false);
+      setCampaign(null);
       return;
     }
+    const token = ++loadTokenRef.current;
+    pollTokenRef.current += 1;
     setLoading(true);
     setError(null);
+    setMessages([]);
+    setCampaign(null);
+    setCharacter(null);
+    setSending(false);
+    setSendError(null);
+    setInspirationNotice(null);
+    setLastAttempt(null);
     try {
       const [nextCampaign, nextMessages, nextOptions, characters] =
         await Promise.all([
@@ -525,6 +555,9 @@ export function CampaignChatPage() {
           api.characterOptions(),
           api.characters(),
         ]);
+      if (!mountedRef.current || loadTokenRef.current !== token) {
+        return;
+      }
       setCampaign(nextCampaign);
       setMessages(nextMessages);
       setOptions(nextOptions);
@@ -533,19 +566,25 @@ export function CampaignChatPage() {
           null,
       );
     } catch (loadError) {
+      if (!mountedRef.current || loadTokenRef.current !== token) {
+        return;
+      }
       setError(errorMessage(loadError));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadTokenRef.current === token) {
+        setLoading(false);
+      }
     }
   }, [campaignId]);
 
   useEffect(() => {
+    campaignIdRef.current = campaignId;
     mountedRef.current = true;
     void load();
     return () => {
       mountedRef.current = false;
     };
-  }, [load]);
+  }, [load, campaignId]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -571,34 +610,45 @@ export function CampaignChatPage() {
   const maxMessageLength = options?.limits.max_message_length;
 
   async function send(request: MessageRequest) {
+    const requestCampaignId = campaignId;
+    const isCurrent = () =>
+      mountedRef.current && campaignIdRef.current === requestCampaignId;
     setSending(true);
     setSendError(null);
     setInspirationNotice(null);
     try {
-      const exchange = await api.sendMessage(campaignId, request);
+      const exchange = await api.sendMessage(requestCampaignId, request);
+      if (!isCurrent()) {
+        return;
+      }
       setMessages((previous) =>
         mergeMessages(previous, [
           exchange.user_message,
           exchange.assistant_message,
         ]),
       );
-      const current = await api.campaign(campaignId);
+      const current = await api.campaign(requestCampaignId);
+      if (!isCurrent()) {
+        return;
+      }
       setCampaign(current);
       setContent("");
       setLastAttempt(null);
-      if (exchange.inspiration_awarded) {
-        setInspirationNotice(
-          "Мастер выдал вдохновение. Флаг уже выставлен на листе персонажа.",
-        );
-        try {
-          const fresh = await api.character(current.character_id);
-          setCharacter(fresh);
-          if (!fresh.inspiration) {
-            setInspirationNotice(
-              "Вдохновение было выдано за этот ход, но флаг сейчас не поднят.",
-            );
-          }
-        } catch {
+      try {
+        const fresh = await api.character(current.character_id);
+        if (!isCurrent()) {
+          return;
+        }
+        setCharacter(fresh);
+        if (exchange.inspiration_awarded) {
+          setInspirationNotice(
+            fresh.inspiration
+              ? "Мастер выдал вдохновение. Флаг уже выставлен на листе персонажа."
+              : "Вдохновение было выдано за этот ход, но флаг сейчас не поднят.",
+          );
+        }
+      } catch {
+        if (isCurrent() && exchange.inspiration_awarded) {
           setInspirationNotice(
             "Мастер выдал вдохновение, но лист не удалось перечитать.",
           );
@@ -608,6 +658,9 @@ export function CampaignChatPage() {
         void refreshSummary(JSON.stringify(current.summary));
       }
     } catch (sendFailure) {
+      if (!isCurrent()) {
+        return;
+      }
       const retryable =
         !(sendFailure instanceof ApiError) || sendFailure.status >= 500;
       setLastAttempt(retryable ? request : null);
@@ -617,7 +670,7 @@ export function CampaignChatPage() {
         (sendFailure.status === 503 || sendFailure.status === 504)
       ) {
         try {
-          setMessages(await api.messages(campaignId));
+          setMessages(await api.messages(requestCampaignId));
         } catch {
           setSendError(
             "Сообщение сохранено, но историю не удалось перезагрузить.",
@@ -625,7 +678,9 @@ export function CampaignChatPage() {
         }
       }
     } finally {
-      setSending(false);
+      if (isCurrent()) {
+        setSending(false);
+      }
     }
   }
 
@@ -794,6 +849,7 @@ export function CampaignChatPage() {
               onKeyDown={handleComposerKeyDown}
               maxLength={maxMessageLength}
               rows={3}
+              aria-label="Действие персонажа"
               placeholder="Что делает ваш персонаж?"
               disabled={sending || maxMessageLength === undefined}
               required

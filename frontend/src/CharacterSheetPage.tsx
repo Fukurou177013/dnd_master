@@ -130,9 +130,13 @@ function nullableText(value: string | undefined): string | null {
   return trimmed === "" ? null : trimmed;
 }
 
-function numberValue(value: string | undefined): number {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+function numberValue(value: string | undefined, fallback = 0): number {
+  const trimmed = (value ?? "").trim();
+  if (trimmed === "") {
+    return fallback;
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : fallback;
 }
 
 function makeRow(fields: ListField[], values: Record<string, string> = {}) {
@@ -214,6 +218,10 @@ export function CharacterSheetPage() {
 
   const loadTokenRef = useRef(0);
   const activeCharacterIdRef = useRef(characterId);
+  const spellDraftRef = useRef(spellDraft);
+  useEffect(() => {
+    spellDraftRef.current = spellDraft;
+  }, [spellDraft]);
 
   const load = useCallback(async () => {
     if (!characterId) {
@@ -265,10 +273,14 @@ export function CharacterSheetPage() {
     if (!character) {
       return null;
     }
+    const requestCharacterId = character.id;
     setPending(true);
     setActionError(null);
     try {
-      const updated = await api.updateCharacterSheet(character.id, payload);
+      const updated = await api.updateCharacterSheet(
+        requestCharacterId,
+        payload,
+      );
       if (updated.id !== activeCharacterIdRef.current) {
         return null;
       }
@@ -278,7 +290,9 @@ export function CharacterSheetPage() {
       );
       return updated;
     } catch (updateFailure) {
-      setActionError(errorMessage(updateFailure));
+      if (activeCharacterIdRef.current === requestCharacterId) {
+        setActionError(errorMessage(updateFailure));
+      }
       return null;
     } finally {
       setPending(false);
@@ -294,7 +308,7 @@ export function CharacterSheetPage() {
       )
       .map((row) => ({
         name: (row.values.name ?? "").trim(),
-        quantity: numberValue(row.values.quantity),
+        quantity: numberValue(row.values.quantity, 1),
         notes: nullableText(row.values.notes),
         catalog_item_id: row.values.catalog_item_id
           ? row.values.catalog_item_id
@@ -330,28 +344,35 @@ export function CharacterSheetPage() {
   }
 
   async function addCatalogSpell(item: CatalogItem) {
-    if (spellDraft.length >= MAX_SHEET_ROWS) {
-      setActionError(
-        `В списке заклинаний уже ${MAX_SHEET_ROWS} строк — лимит листа исчерпан.`,
-      );
+    const requestCharacterId = activeCharacterIdRef.current;
+    const limitMessage = `В списке заклинаний уже ${MAX_SHEET_ROWS} строк — лимит листа исчерпан.`;
+    if (spellDraftRef.current.length >= MAX_SHEET_ROWS) {
+      setActionError(limitMessage);
       return;
     }
-    let detailed = item;
+    let detailed: CatalogItem;
     try {
       detailed = await api.catalogItem(item.id);
     } catch {
       detailed = item;
     }
-    setSpellDraft((rows) => [
-      ...rows,
-      makeRow(SPELL_FIELDS, {
-        name: detailed.name,
-        level: String(detailed.level ?? 0),
-        notes: "",
-        catalog_item_id: detailed.id,
-        ...catalogSpellValues(detailed),
-      }),
-    ]);
+    if (activeCharacterIdRef.current !== requestCharacterId) {
+      return;
+    }
+    if (spellDraftRef.current.length >= MAX_SHEET_ROWS) {
+      setActionError(limitMessage);
+      return;
+    }
+    const row = makeRow(SPELL_FIELDS, {
+      name: detailed.name,
+      level: String(detailed.level ?? 0),
+      notes: "",
+      catalog_item_id: detailed.id,
+      ...catalogSpellValues(detailed),
+    });
+    setSpellDraft((rows) =>
+      rows.length >= MAX_SHEET_ROWS ? rows : [...rows, row],
+    );
     setActionError(null);
   }
 

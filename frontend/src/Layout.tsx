@@ -7,8 +7,14 @@ export function Layout() {
   const navigate = useNavigate();
 
   async function handleLogout() {
-    await logout();
-    navigate("/login", { replace: true });
+    try {
+      await logout();
+      navigate("/login", { replace: true });
+    } catch {
+      window.alert(
+        "Не удалось выйти с сервера. Проверьте соединение и повторите.",
+      );
+    }
   }
 
   return (

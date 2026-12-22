@@ -1,5 +1,5 @@
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -31,6 +31,12 @@ class CatalogItemProperties(BaseModel):
     description: str | None = None
     requires_attack_roll: bool = False
     attack_type: Literal["melee", "ranged"] | None = None
+    saving_throw: str | None = None
+    save_effect: str | None = None
+    damage_structured: dict[str, Any] | None = None
+    healing_structured: dict[str, Any] | None = None
+    conditions_on_fail: list[str] | None = None
+    conditions_on_save: list[str] | None = None
 
 
 class CatalogItemSummaryProperties(CatalogItemProperties):

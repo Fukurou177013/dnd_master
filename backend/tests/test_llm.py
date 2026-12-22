@@ -185,6 +185,33 @@ async def test_embedding_429_is_rate_limit_with_retry_after() -> None:
     assert "rate limited" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": {"unexpected": "object"}},
+        {"data": [{"index": 0, "embedding": None}]},
+        {"data": "oops"},
+    ],
+)
+async def test_embedding_unexpected_shape_is_provider_error(
+    payload: dict,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1",
+        transport=_CaptureTransport(handler),
+    )
+    set_http_client(client)
+    try:
+        with pytest.raises(ProviderUnavailableError):
+            await OpenAIEmbeddingProvider().embed(["alpha"])
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+
 def _completion(content: str, finish_reason: str = "stop") -> httpx.Response:
     return httpx.Response(
         200,

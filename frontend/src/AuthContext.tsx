@@ -7,7 +7,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import type { User } from "./types";
 
 interface AuthContextValue {
@@ -52,6 +52,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setUser(null);
+    };
+    window.addEventListener("dnd:unauthorized", handleUnauthorized);
+    return () => {
+      window.removeEventListener("dnd:unauthorized", handleUnauthorized);
+    };
+  }, []);
+
   const login = useCallback(async (email: string, password: string) => {
     const current = await api.login({ email, password });
     setUser(current);
@@ -64,18 +74,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         password,
         display_name: displayName,
       });
-      const current = await api.login({ email, password });
-      setUser(current);
+      try {
+        const current = await api.login({ email, password });
+        setUser(current);
+      } catch {
+        throw new ApiError(
+          "Аккаунт создан, но автоматический вход не удался — войдите вручную.",
+          401,
+        );
+      }
     },
     [],
   );
 
   const logout = useCallback(async () => {
-    try {
-      await api.logout();
-    } finally {
-      setUser(null);
-    }
+    await api.logout();
+    setUser(null);
   }, []);
 
   return (

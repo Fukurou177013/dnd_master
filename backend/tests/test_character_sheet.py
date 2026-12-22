@@ -391,3 +391,28 @@ async def test_class_resources_survive_client_data_and_recompute(
     }
     assert data["rage"] is None
     assert data["dodge"] is None
+
+
+async def test_character_name_is_stripped_and_current_hp_null_rejected(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "name-strip@example.com")
+    payload = character_payload()
+    payload["name"] = "  Ariel  "
+    response = await client.post("/api/v1/characters", json=payload)
+    assert response.status_code == 201, response.text
+    created = response.json()
+    assert created["name"] == "Ariel"
+    assert created["temp_hp"] == 0
+
+    blank = await client.post(
+        "/api/v1/characters",
+        json={**character_payload(), "name": "   "},
+    )
+    assert blank.status_code == 422
+
+    null_hp = await client.patch(
+        f"/api/v1/characters/{created['id']}",
+        json={"current_hp": None},
+    )
+    assert null_hp.status_code == 422

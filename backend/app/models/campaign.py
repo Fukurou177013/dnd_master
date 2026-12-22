@@ -69,7 +69,7 @@ class Campaign(Base):
     @property
     def summary(self) -> dict[str, Any]:
         if self.memory is None:
-            return dict(EMPTY_SUMMARY)
+            return {key: list(values) for key, values in EMPTY_SUMMARY.items()}
         return self.memory.summary
 
 

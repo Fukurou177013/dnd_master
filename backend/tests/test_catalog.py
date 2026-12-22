@@ -794,6 +794,62 @@ async def test_sheet_rejects_non_spell_catalog_link(
     assert "заклинание" in response.json()["detail"]
 
 
+async def test_sheet_inventory_rejects_spell_and_canonicalizes_name(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    await register_and_login(client, "inventory-canon@example.com")
+    character_id = await create_character(client)
+    await load_catalog(
+        db_session,
+        [
+            dagger_row(),
+            catalog_row("spell", "Fire Bolt", level=0, school="Evocation"),
+        ],
+    )
+    dagger = await db_session.scalar(
+        select(CatalogItem).where(CatalogItem.name == "Dagger")
+    )
+    spell = await db_session.scalar(
+        select(CatalogItem).where(CatalogItem.name == "Fire Bolt")
+    )
+    assert dagger is not None
+    assert spell is not None
+
+    wrong = await client.patch(
+        f"/api/v1/characters/{character_id}/sheet",
+        json={
+            "inventory": [
+                {
+                    "name": "Fire Bolt",
+                    "quantity": 1,
+                    "catalog_item_id": str(spell.id),
+                }
+            ]
+        },
+    )
+    assert wrong.status_code == 422
+    assert "предмет каталога" in wrong.json()["detail"]
+
+    ok = await client.patch(
+        f"/api/v1/characters/{character_id}/sheet",
+        json={
+            "inventory": [
+                {
+                    "name": "Меч",
+                    "quantity": 1,
+                    "catalog_item_id": str(dagger.id),
+                }
+            ]
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    stored = [
+        item for item in ok.json()["inventory"] if item["source"] == "manual"
+    ]
+    assert stored[0]["name"] == "Dagger"
+
+
 async def test_derived_attacks_finesse_prefers_stronger_ability(
     client: AsyncClient,
     db_session,

@@ -106,6 +106,8 @@ _**Frightful Presence (3/Day).**_ _Wisdom Saving Throw:_ DC 13, each creature in
 
 _**Dominate (1/Day).**_ _Wisdom Saving Throw:_ DC 15, one creature. _Failure:_ The target has the Charmed condition and is under the caster's control.
 
+_**Venom Bite.**_ _Melee Attack Roll:_ +7, reach 5 ft. _Hit:_ 6 (1d8 + 2) Piercing damage plus 4 (1d8) Poison damage, and the target has the Poisoned condition until the end of its next turn.
+
 ### Twin Wyrm
 
 _Large Dragon, Unaligned_
@@ -213,7 +215,7 @@ def test_parse_monsters_extracts_statblocks() -> None:
     assert tentacle["attack_bonus"] == 9
     assert tentacle["reach"] == 15
     assert tentacle["damage"] == [{"dice": "2d6+5", "type": "Bludgeoning"}]
-    assert tentacle["condition_on_hit"] == "Grappled"
+    assert "condition_on_hit" not in tentacle
 
     consume = mind_eater.properties["actions"][1]
     assert consume["kind"] == "save"
@@ -288,6 +290,86 @@ def test_committed_monsters_file_is_canonical() -> None:
     )
     assert misty["uses_per_day"] == 3
 
+    goblin_scimitar = next(
+        action
+        for action in by_key["Goblin Warrior"].properties["actions"]
+        if action["name"] == "Scimitar"
+    )
+    assert goblin_scimitar["damage"] == [
+        {"dice": "1d6+2", "type": "Slashing"}
+    ]
+
+    cockatrice = next(
+        action
+        for action in by_key["Cockatrice"].properties["actions"]
+        if action["name"] == "Petrifying Bite"
+    )
+    assert cockatrice["kind"] == "melee"
+    assert cockatrice["attack_bonus"] == 3
+    assert "condition_on_hit" not in cockatrice
+
+    ankheg_bite = next(
+        action
+        for action in by_key["Ankheg"].properties["actions"]
+        if action["name"] == "Bite"
+    )
+    assert ankheg_bite["kind"] == "melee"
+    assert ankheg_bite["attack_bonus"] == 5
+    assert ankheg_bite["damage"] == [
+        {"dice": "2d6+3", "type": "Slashing"},
+        {"dice": "1d6", "type": "Acid"},
+    ]
+    assert "condition_on_hit" not in ankheg_bite
+
+    badge_bite = next(
+        action
+        for action in by_key["Badger"].properties["actions"]
+        if action["name"] == "Bite"
+    )
+    assert badge_bite["damage"] == [{"dice": "1", "type": "Piercing"}]
+
+    deval = by_key["Deva"].properties
+    assert deval["damage_immunities"] == []
+    assert deval["condition_immunities"] == [
+        "Charmed",
+        "Exhaustion",
+        "Frightened",
+    ]
+    ettin = by_key["Ettin"].properties
+    assert ettin["damage_immunities"] == []
+    assert "Unconscious" in ettin["condition_immunities"]
+    erinyes = by_key["Erinyes"].properties
+    assert erinyes["damage_immunities"] == ["Fire", "Poison"]
+    assert erinyes["condition_immunities"] == ["Poisoned"]
+
+    wolf_bite = next(
+        action
+        for action in by_key["Wolf"].properties["actions"]
+        if action["name"] == "Bite"
+    )
+    assert "condition_on_hit" not in wolf_bite
+    lich_touch = next(
+        action
+        for action in by_key["Lich"].properties["actions"]
+        if action["name"] == "Paralyzing Touch"
+    )
+    assert lich_touch["condition_on_hit"] == "Paralyzed"
+    gold_rend = next(
+        action
+        for action in by_key["Ancient Gold Dragon"].properties["actions"]
+        if action["name"] == "Rend"
+    )
+    assert gold_rend["kind"] == "melee"
+    assert gold_rend["attack_bonus"] == 17
+    dragon_actions = by_key["Young Green Dragon"].properties["actions"]
+    assert dragon_actions[0]["kind"] == "multiattack"
+    assert by_key["Young Green Dragon"].properties["traits"] == [
+        {
+            "name": "Amphibious",
+            "text": "The dragon can breathe air and water.",
+        }
+    ]
+
 
 def test_write_and_read_monsters_roundtrip(tmp_path: Path) -> None:
     rows = parse_monsters(STATBLOCK_MD, validate_complete=False)
@@ -324,6 +406,14 @@ def test_multiattack_recharge_and_save_conditions_parsing() -> None:
     dominate = next(a for a in multi if a["name"] == "Dominate")
     assert dominate["uses_per_day"] == 1
     assert "conditions_on_fail" not in dominate
+
+    venom = next(a for a in multi if a["name"] == "Venom Bite")
+    assert venom["kind"] == "melee"
+    assert venom["damage"] == [
+        {"dice": "1d8+2", "type": "Piercing"},
+        {"dice": "1d8", "type": "Poison"},
+    ]
+    assert venom["condition_on_hit"] == "Poisoned"
 
     twin_actions = by_key["Twin Wyrm"].properties["actions"]
     twin_multiattack = twin_actions[0]

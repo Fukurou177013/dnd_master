@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api, ApiError } from "./api";
@@ -30,6 +30,10 @@ export function CharacterPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const editingIdRef = useRef(editingId);
+  useEffect(() => {
+    editingIdRef.current = editingId;
+  }, [editingId]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -79,9 +83,13 @@ export function CharacterPage() {
           character.id === characterId ? updated : character,
         ),
       );
-      setEditingId(null);
+      if (editingIdRef.current === characterId) {
+        setEditingId(null);
+      }
     } catch (updateFailure) {
-      setEditError(errorMessage(updateFailure));
+      if (editingIdRef.current === characterId) {
+        setEditError(errorMessage(updateFailure));
+      }
     } finally {
       setSavingEdit(false);
     }

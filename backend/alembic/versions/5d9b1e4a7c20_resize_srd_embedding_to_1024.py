@@ -19,7 +19,10 @@ VECTOR_SIZE = 1024
 
 
 def upgrade() -> None:
+    # Векторы 1536 нельзя преобразовать в 1024 без потери смысла, поэтому
+    # корпус очищается: после обновления выполните импорт SRD заново.
     op.execute("DROP INDEX IF EXISTS ix_srd_chunks_embedding_hnsw")
+    op.execute("TRUNCATE TABLE srd_chunks")
     op.execute(
         "ALTER TABLE srd_chunks "
         f"ALTER COLUMN embedding TYPE vector({VECTOR_SIZE}) "

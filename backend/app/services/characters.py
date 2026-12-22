@@ -290,19 +290,26 @@ async def update_character(
 def _replace_manual_items(
     character: Character,
     inventory: list[CharacterItemIn],
+    catalog: dict[uuid.UUID, CatalogItem],
 ) -> None:
     granted = [item for item in character.items if item.source == "granted"]
-    manual = [
-        CharacterItem(
-            position=index,
-            name=item.name,
-            quantity=item.quantity,
-            notes=item.notes,
-            catalog_item_id=item.catalog_item_id,
-            source="manual",
+    manual = []
+    for index, item in enumerate(inventory):
+        catalog_item = (
+            catalog.get(item.catalog_item_id)
+            if item.catalog_item_id is not None
+            else None
         )
-        for index, item in enumerate(inventory)
-    ]
+        manual.append(
+            CharacterItem(
+                position=index,
+                name=catalog_item.name if catalog_item else item.name,
+                quantity=item.quantity,
+                notes=item.notes,
+                catalog_item_id=item.catalog_item_id,
+                source="manual",
+            )
+        )
     _set_items(character, granted=granted, manual=manual)
 
 
@@ -363,15 +370,16 @@ async def update_character_sheet(
     if payload.inspiration is not None:
         character.inspiration = payload.inspiration
     if payload.inventory is not None:
-        await validate_catalog_ids(
+        inventory_catalog = await validate_catalog_ids(
             db,
             {
                 item.catalog_item_id
                 for item in payload.inventory
                 if item.catalog_item_id is not None
             },
+            categories=GRANTED_CATEGORIES,
         )
-        _replace_manual_items(character, payload.inventory)
+        _replace_manual_items(character, payload.inventory, inventory_catalog)
     if payload.spells is not None:
         spell_catalog = await validate_catalog_ids(
             db,
