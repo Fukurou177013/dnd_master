@@ -257,6 +257,14 @@ _DAMAGE_TYPE_RU = {
 }
 
 
+_FEAT_LABELS_RU = {
+    "Alert": "Бдительность",
+    "Archery": "Стрельба из лука",
+    "Great Weapon Fighting": "Бой с большим оружием",
+    "Savage Attacker": "Беспощадный атакующий",
+}
+
+
 def _format_damage_roll(roll: dict[str, Any]) -> str:
     parts = [f"{roll.get('amount', 0)}"]
     dice = roll.get("dice")
@@ -267,6 +275,22 @@ def _format_damage_roll(roll: dict[str, Any]) -> str:
         parts.append(_DAMAGE_TYPE_RU.get(str(damage_type), str(damage_type)))
     if roll.get("critical"):
         parts.append("критический удар")
+    applied_feats = roll.get("applied_feats")
+    if isinstance(applied_feats, list) and applied_feats:
+        labels = [
+            _FEAT_LABELS_RU.get(str(feat), str(feat))
+            for feat in applied_feats
+            if isinstance(feat, str) and feat
+        ]
+        if labels:
+            parts.append(f"черты: {', '.join(labels)}")
+    alternate_amount = roll.get("alternate_amount")
+    if isinstance(alternate_amount, int) and not isinstance(
+        alternate_amount, bool
+    ):
+        parts.append(
+            f"выбран {roll.get('amount', 0)}, отброшен {alternate_amount}"
+        )
     return " ".join(parts)
 
 
@@ -1105,6 +1129,7 @@ async def _ensure_user_message(
                     "amount": intent.amount,
                     "ability_mode": intent.ability_mode,
                     "stunning_strike": intent.stunning_strike,
+                    "weapon_grip": intent.weapon_grip,
                 },
                 "roll": roll,
                 "combat": combat,

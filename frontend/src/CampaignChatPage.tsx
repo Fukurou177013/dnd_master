@@ -119,6 +119,13 @@ const DEATH_SAVE_OUTCOME_LABELS: Record<string, string> = {
   critical_failure: "критический провал: смерть",
 };
 
+const FEAT_LABELS: Record<string, string> = {
+  Alert: "Бдительность",
+  Archery: "Стрельба из лука",
+  "Great Weapon Fighting": "Бой с большим оружием",
+  "Savage Attacker": "Беспощадный атакующий",
+};
+
 function damageRollText(roll: CombatEvent["damage"]): string {
   return (roll ?? [])
     .map((entry) => {
@@ -131,6 +138,19 @@ function damageRollText(roll: CombatEvent["damage"]): string {
       }
       if (entry.critical) {
         parts.push("крит.");
+      }
+      if (entry.applied_feats && entry.applied_feats.length > 0) {
+        parts.push(
+          `черты: ${entry.applied_feats
+            .map((feat) => FEAT_LABELS[feat] ?? feat)
+            .join(", ")}`,
+        );
+      }
+      if (
+        entry.alternate_amount !== null &&
+        entry.alternate_amount !== undefined
+      ) {
+        parts.push(`выбран ${entry.amount}, отброшен ${entry.alternate_amount}`);
       }
       return parts.join(" ");
     })

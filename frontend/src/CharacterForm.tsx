@@ -4,6 +4,7 @@ import { api, ApiError } from "./api";
 import type {
   AbilityKey,
   AbilityScoreMethod,
+  AsiAllocation,
   BackgroundBonusMode,
   CharacterCreatePayload,
   CharacterOptions,
@@ -20,6 +21,14 @@ const ABILITIES: AbilityKey[] = [
   "wisdom",
   "charisma",
 ];
+
+const ASI_FEAT_KEY = "Ability Score Improvement";
+
+const FEAT_MECHANICS_LABELS: Record<FeatOption["mechanics_status"], string> = {
+  supported: "механика поддержана",
+  partial: "механика поддержана частично",
+  deferred: "механика отложена",
+};
 
 const FALLBACK_STANDARD_ARRAY = [15, 14, 13, 12, 10, 8];
 
@@ -54,7 +63,53 @@ export interface CharacterDraft {
   subspecies: string;
   subclass: string;
   feats: string[];
+  asi_allocations: AsiAllocation[];
   languages: string[];
+}
+
+function abilityBonusesFromAllocations(
+  allocations: AsiAllocation[],
+): Partial<Record<AbilityKey, number>> {
+  const bonuses: Partial<Record<AbilityKey, number>> = {};
+  for (const ability of ABILITIES) {
+    bonuses[ability] = 0;
+  }
+  for (const allocation of allocations) {
+    if (allocation.mode === "single") {
+      bonuses[allocation.ability] = (bonuses[allocation.ability] ?? 0) + 2;
+    } else {
+      for (const ability of allocation.abilities) {
+        bonuses[ability] = (bonuses[ability] ?? 0) + 1;
+      }
+    }
+  }
+  return bonuses;
+}
+
+function cloneAllocations(allocations: AsiAllocation[]): AsiAllocation[] {
+  return allocations.map((allocation) =>
+    allocation.mode === "single"
+      ? { mode: "single", ability: allocation.ability }
+      : {
+          mode: "split",
+          abilities: [
+            allocation.abilities[0],
+            allocation.abilities[1],
+          ] as [AbilityKey, AbilityKey],
+        },
+  );
+}
+
+function storedFeatBonuses(
+  character: CharacterSummary,
+): Partial<Record<AbilityKey, number>> {
+  const stored = character.data.feat_ability_bonuses;
+  if (stored && typeof stored === "object") {
+    return stored;
+  }
+  return abilityBonusesFromAllocations(
+    character.data.rule_options?.asi_allocations ?? [],
+  );
 }
 
 function bonusSelectionFromCharacter(
@@ -81,6 +136,7 @@ export function draftFromCharacter(character: CharacterSummary): CharacterDraft 
     ? (character.data.skills as string[])
     : [];
   const bonus = character.data.background_ability_bonus ?? {};
+  const featBonus = storedFeatBonuses(character);
   return {
     name: character.name,
     level: character.level,
@@ -90,18 +146,39 @@ export function draftFromCharacter(character: CharacterSummary): CharacterDraft 
     ability_score_method: character.data.ability_score_method ?? "manual",
     background_bonus: bonusSelectionFromCharacter(character),
     stats: {
-      strength: character.strength - (bonus.strength ?? 0),
-      dexterity: character.dexterity - (bonus.dexterity ?? 0),
-      constitution: character.constitution - (bonus.constitution ?? 0),
-      intelligence: character.intelligence - (bonus.intelligence ?? 0),
-      wisdom: character.wisdom - (bonus.wisdom ?? 0),
-      charisma: character.charisma - (bonus.charisma ?? 0),
+      strength:
+        character.strength -
+        (bonus.strength ?? 0) -
+        (featBonus.strength ?? 0),
+      dexterity:
+        character.dexterity -
+        (bonus.dexterity ?? 0) -
+        (featBonus.dexterity ?? 0),
+      constitution:
+        character.constitution -
+        (bonus.constitution ?? 0) -
+        (featBonus.constitution ?? 0),
+      intelligence:
+        character.intelligence -
+        (bonus.intelligence ?? 0) -
+        (featBonus.intelligence ?? 0),
+      wisdom:
+        character.wisdom -
+        (bonus.wisdom ?? 0) -
+        (featBonus.wisdom ?? 0),
+      charisma:
+        character.charisma -
+        (bonus.charisma ?? 0) -
+        (featBonus.charisma ?? 0),
     },
     notes: character.notes ?? "",
     skills: [...(character.data.skill_proficiencies ?? legacySkills)],
     subspecies: character.data.rule_options?.subspecies ?? "",
     subclass: character.data.rule_options?.subclass ?? "",
     feats: [...(character.data.rule_options?.feats ?? [])],
+    asi_allocations: cloneAllocations(
+      character.data.rule_options?.asi_allocations ?? [],
+    ),
     languages: [...(character.data.rule_options?.languages ?? [])],
   };
 }
@@ -122,6 +199,7 @@ export function emptyDraft(options: CharacterOptions): CharacterDraft {
     subspecies: "",
     subclass: "",
     feats: [],
+    asi_allocations: [],
     languages: [...options.language_rules.fixed],
   };
 }
@@ -363,6 +441,9 @@ export function CharacterForm({
   const [subspecies, setSubspecies] = useState(initial.subspecies);
   const [subclass, setSubclass] = useState(initial.subclass);
   const [feats, setFeats] = useState<string[]>(initial.feats);
+  const [asiAllocations, setAsiAllocations] = useState<AsiAllocation[]>(
+    initial.asi_allocations,
+  );
   const [languages, setLanguages] = useState<string[]>(initial.languages);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -432,9 +513,17 @@ export function CharacterForm({
   const featByKey = new Map(
     options.feats.map((item) => [item.key, item]),
   );
-  const featOptions = options.feats.filter((item) =>
-    isFeatSelectable(item, featContext),
+  const featOptions = options.feats.filter(
+    (item) =>
+      item.key !== ASI_FEAT_KEY && isFeatSelectable(item, featContext),
   );
+  const backgroundFeatOption = backgroundOption?.origin_feat
+    ? featByKey.get(backgroundOption.origin_feat)
+    : undefined;
+  const availableAsiSlots = (classOption?.asi_levels ?? []).filter(
+    (slotLevel) => slotLevel <= level,
+  ).length;
+  const asiBonuses = abilityBonusesFromAllocations(asiAllocations);
 
   const standardPickedCount = ABILITIES.filter(
     (ability) => standardPicks[ability] !== undefined,
@@ -506,6 +595,9 @@ export function CharacterForm({
         next[ability] += allocation[ability] ?? 0;
       }
     }
+    for (const ability of ABILITIES) {
+      next[ability] += asiBonuses[ability] ?? 0;
+    }
     return next;
   }
 
@@ -568,12 +660,30 @@ export function CharacterForm({
       nextClass,
       nextBackground,
     );
-    setFeats((previous) =>
-      previous.filter((key) => {
-        const feat = featByKey.get(key);
-        return !feat || isFeatSelectable(feat, nextContext);
-      }),
+    const nextClassOption = options.classes.find(
+      (item) => item.name === nextClass,
     );
+    const nextAsiSlots = (nextClassOption?.asi_levels ?? []).filter(
+      (slotLevel) => slotLevel <= nextLevel,
+    ).length;
+    let asiKept = 0;
+    const nextFeats = feats.filter((key) => {
+      if (key === ASI_FEAT_KEY) {
+        if (asiKept < nextAsiSlots) {
+          asiKept += 1;
+          return true;
+        }
+        return false;
+      }
+      const feat = featByKey.get(key);
+      return (
+        !feat ||
+        (isFeatSelectable(feat, nextContext) &&
+          feat.mechanics_status !== "deferred")
+      );
+    });
+    setFeats(nextFeats);
+    setAsiAllocations((previous) => previous.slice(0, asiKept));
   }
 
   function handleBackgroundChange(nextBackground: string) {
@@ -673,13 +783,19 @@ export function CharacterForm({
   }
 
   function toggleFeat(key: string) {
+    if (key === ASI_FEAT_KEY) {
+      return;
+    }
     const feat = featByKey.get(key);
+    if (!feat || feat.mechanics_status === "deferred") {
+      return;
+    }
     setFeats((previous) => {
       if (previous.includes(key)) {
         return previous.filter((item) => item !== key);
       }
       let next = previous;
-      if (feat?.category === "Origin") {
+      if (feat.category === "Origin") {
         next = next.filter((item) => {
           const other = featByKey.get(item);
           return !(
@@ -688,13 +804,108 @@ export function CharacterForm({
           );
         });
       }
-      if (feat?.category === "Fighting Style") {
+      if (feat.category === "Fighting Style") {
         next = next.filter(
           (item) => featByKey.get(item)?.category !== "Fighting Style",
         );
       }
       return [...next, key];
     });
+  }
+
+  function addAsiAllocation() {
+    if (asiAllocations.length >= availableAsiSlots) {
+      return;
+    }
+    setFeats((previous) => [...previous, ASI_FEAT_KEY]);
+    setAsiAllocations((previous) => [
+      ...previous,
+      { mode: "single", ability: "strength" },
+    ]);
+  }
+
+  function removeAsiAllocation(index: number) {
+    let seen = -1;
+    let featIndex = -1;
+    for (let current = 0; current < feats.length; current += 1) {
+      if (feats[current] === ASI_FEAT_KEY) {
+        seen += 1;
+        if (seen === index) {
+          featIndex = current;
+          break;
+        }
+      }
+    }
+    if (featIndex !== -1) {
+      setFeats((previous) =>
+        previous.filter((_, current) => current !== featIndex),
+      );
+    }
+    setAsiAllocations((previous) =>
+      previous.filter((_, current) => current !== index),
+    );
+  }
+
+  function setAsiMode(index: number, mode: AsiAllocation["mode"]) {
+    setAsiAllocations((previous) =>
+      previous.map((entry, current) => {
+        if (current !== index) {
+          return entry;
+        }
+        if (mode === "single") {
+          const ability =
+            entry.mode === "single" ? entry.ability : entry.abilities[0];
+          return { mode: "single", ability };
+        }
+        if (entry.mode === "split") {
+          return entry;
+        }
+        const first = entry.ability;
+        const second = ABILITIES.find((item) => item !== first) ?? "dexterity";
+        return {
+          mode: "split",
+          abilities: [first, second] as [AbilityKey, AbilityKey],
+        };
+      }),
+    );
+  }
+
+  function setAsiSingleAbility(index: number, ability: AbilityKey) {
+    setAsiAllocations((previous) =>
+      previous.map((entry, current) =>
+        current === index && entry.mode === "single"
+          ? { mode: "single", ability }
+          : entry,
+      ),
+    );
+  }
+
+  function setAsiSplitAbility(
+    index: number,
+    slot: 0 | 1,
+    ability: AbilityKey,
+  ) {
+    setAsiAllocations((previous) =>
+      previous.map((entry, current) => {
+        if (current !== index || entry.mode !== "split") {
+          return entry;
+        }
+        let [first, second] = entry.abilities;
+        if (slot === 0) {
+          first = ability;
+          if (second === first) {
+            second =
+              ABILITIES.find((item) => item !== first) ?? second;
+          }
+        } else {
+          second = ability;
+        }
+        return {
+          mode: "split",
+          abilities: [first, second] as [AbilityKey, AbilityKey],
+        };
+      }),
+    );
   }
 
   function toggleLanguage(language: string) {
@@ -873,7 +1084,32 @@ export function CharacterForm({
 
     const baseStatsForSubmit =
       method === "standard_array" ? standardPickedStats(standardPicks) : stats;
-    const selectableFeatKeys = new Set(featOptions.map((item) => item.key));
+    const finalStats = statsWithBonus(allocation, baseStatsForSubmit);
+    const maxScore = options.background_ability_bonus.max_score;
+    if (ABILITIES.some((ability) => finalStats[ability] > maxScore)) {
+      setFormError(
+        `Итоговая характеристика не может быть выше ${maxScore}`,
+      );
+      return;
+    }
+    if (asiAllocations.length > availableAsiSlots) {
+      setFormError(
+        "Выбрано больше Ability Score Improvement, чем доступно слотов класса",
+      );
+      return;
+    }
+    const selectableFeatKeys = new Set(
+      featOptions
+        .filter((item) => item.mechanics_status !== "deferred")
+        .map((item) => item.key),
+    );
+    const submittedFeats = feats.filter(
+      (key) => key === ASI_FEAT_KEY || selectableFeatKeys.has(key),
+    );
+    const submittedAsiCount = submittedFeats.filter(
+      (key) => key === ASI_FEAT_KEY,
+    ).length;
+    const submittedAllocations = asiAllocations.slice(0, submittedAsiCount);
     const submittedLanguages = reconcileLanguages(
       languages,
       options,
@@ -889,14 +1125,15 @@ export function CharacterForm({
       background,
       ability_score_method: method,
       background_ability_bonus: allocation,
-      ...statsWithBonus(allocation, baseStatsForSubmit),
+      ...finalStats,
       notes: notes.trim() ? notes.trim() : null,
       data: {
         skill_proficiencies: selectedSkills,
         rule_selections: {
           subspecies: subspecies || null,
           subclass: subclass || null,
-          feats: feats.filter((key) => selectableFeatKeys.has(key)),
+          feats: submittedFeats,
+          asi_allocations: submittedAllocations,
           languages: submittedLanguages,
         },
       },
@@ -916,6 +1153,10 @@ export function CharacterForm({
     method === "point_buy"
       ? pointBuyMax
       : options.ability_generation.score_range.max;
+  const totalOverMax = ABILITIES.some(
+    (ability) =>
+      totalStats[ability] > options.background_ability_bonus.max_score,
+  );
 
   return (
     <form className="stack" onSubmit={handleSubmit}>
@@ -1056,10 +1297,21 @@ export function CharacterForm({
           </label>
         </div>
 
-        <p className="muted small">
-          Черта происхождения от предыстории {background}:{" "}
-          {backgroundOption?.feat ?? "нет"}
-        </p>
+        <div className="field">
+          <span>Фиксированная черта предыстории</span>
+          <p className="muted small">
+            {backgroundOption?.feat ?? "нет"}
+          </p>
+          {backgroundFeatOption && (
+            <p className="muted small">
+              {backgroundFeatOption.name} —{" "}
+              {FEAT_MECHANICS_LABELS[backgroundFeatOption.mechanics_status]}
+              {backgroundFeatOption.deferred_features.length > 0
+                ? ` · ограничения: ${backgroundFeatOption.deferred_features.join(", ")}`
+                : ""}
+            </p>
+          )}
+        </div>
 
         <div className="field">
           <span>Дополнительные черты (доступны с текущего уровня)</span>
@@ -1075,27 +1327,162 @@ export function CharacterForm({
             </p>
           ) : (
             <div className="skill-grid">
-              {featOptions.map((feat) => (
-                <label key={feat.key} className="check">
-                  <input
-                    type="checkbox"
-                    checked={feats.includes(feat.key)}
-                    onChange={() => toggleFeat(feat.key)}
-                  />
-                  <span>{feat.name}</span>
-                  <small className="muted">
-                    {[
-                      feat.category ?? "черта",
-                      feat.prerequisites,
-                      feat.repeatable ? "повторяемая" : null,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </small>
-                </label>
+              {featOptions.map((feat) => {
+                const deferred = feat.mechanics_status === "deferred";
+                return (
+                  <label key={feat.key} className="check">
+                    <input
+                      type="checkbox"
+                      checked={feats.includes(feat.key)}
+                      disabled={deferred}
+                      onChange={() => toggleFeat(feat.key)}
+                    />
+                    <span>{feat.name}</span>
+                    <small className="muted">
+                      {[
+                        feat.category ?? "черта",
+                        feat.prerequisites,
+                        feat.repeatable ? "повторяемая" : null,
+                        deferred
+                          ? "механика пока не поддерживается"
+                          : feat.mechanics_status === "partial"
+                            ? FEAT_MECHANICS_LABELS.partial
+                            : null,
+                        feat.deferred_features.length > 0
+                          ? `ограничения: ${feat.deferred_features.join(", ")}`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </small>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="field">
+          <span>
+            Ability Score Improvement (слоты: {asiAllocations.length}/
+            {availableAsiSlots})
+          </span>
+          <p className="muted small">
+            Слоты открываются по таблице класса на текущем уровне. Заполнять
+            все слоты необязательно.
+          </p>
+          {asiAllocations.length === 0 ? (
+            <p className="muted small">
+              {availableAsiSlots > 0
+                ? "Слоты ASI открыты, но ещё не использованы."
+                : "На этом уровне слотов ASI нет."}
+            </p>
+          ) : (
+            <div className="stack">
+              {asiAllocations.map((entry, index) => (
+                <div key={index} className="form-grid">
+                  <label className="field compact-field">
+                    <span>Слот ASI {index + 1}</span>
+                    <select
+                      value={entry.mode}
+                      onChange={(event) =>
+                        setAsiMode(
+                          index,
+                          event.target.value as AsiAllocation["mode"],
+                        )
+                      }
+                    >
+                      <option value="single">+2 к одной</option>
+                      <option value="split">+1 к двум разным</option>
+                    </select>
+                  </label>
+                  {entry.mode === "single" ? (
+                    <label className="field compact-field">
+                      <span>Характеристика +2</span>
+                      <select
+                        value={entry.ability}
+                        onChange={(event) =>
+                          setAsiSingleAbility(
+                            index,
+                            event.target.value as AbilityKey,
+                          )
+                        }
+                      >
+                        {ABILITIES.map((ability) => (
+                          <option key={ability} value={ability}>
+                            {abilityLabel(ability)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : (
+                    <>
+                      <label className="field compact-field">
+                        <span>Первая +1</span>
+                        <select
+                          value={entry.abilities[0]}
+                          onChange={(event) =>
+                            setAsiSplitAbility(
+                              index,
+                              0,
+                              event.target.value as AbilityKey,
+                            )
+                          }
+                        >
+                          {ABILITIES.map((ability) => (
+                            <option key={ability} value={ability}>
+                              {abilityLabel(ability)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field compact-field">
+                        <span>Вторая +1</span>
+                        <select
+                          value={entry.abilities[1]}
+                          onChange={(event) =>
+                            setAsiSplitAbility(
+                              index,
+                              1,
+                              event.target.value as AbilityKey,
+                            )
+                          }
+                        >
+                          {ABILITIES.filter(
+                            (ability) => ability !== entry.abilities[0],
+                          ).map((ability) => (
+                            <option key={ability} value={ability}>
+                              {abilityLabel(ability)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  <div className="field compact-field">
+                    <span>&nbsp;</span>
+                    <button
+                      className="button ghost"
+                      type="button"
+                      onClick={() => removeAsiAllocation(index)}
+                    >
+                      Убрать ASI
+                    </button>
+                  </div>
+                </div>
               ))}
             </div>
           )}
+          <div className="button-row">
+            <button
+              className="button ghost"
+              type="button"
+              onClick={addAsiAllocation}
+              disabled={asiAllocations.length >= availableAsiSlots}
+            >
+              Добавить ASI
+            </button>
+          </div>
         </div>
 
         <div className="field">
@@ -1491,7 +1878,8 @@ export function CharacterForm({
             submitting ||
             method === null ||
             (method === "point_buy" && pointBuyLeft < 0) ||
-            (method === "roll_4d6" && !rolled)
+            (method === "roll_4d6" && !rolled) ||
+            totalOverMax
           }
         >
           {submitting ? pendingLabel : submitLabel}

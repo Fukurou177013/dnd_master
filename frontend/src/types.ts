@@ -42,6 +42,7 @@ export interface ClassOption {
   skill_choices: string[];
   skill_count: number;
   fighting_style_level: number | null;
+  asi_levels: number[];
   fixed_languages: LanguageGrant[];
   extra_language_choices: LanguageChoiceGrant[];
 }
@@ -84,6 +85,9 @@ export interface FeatOption {
   level_requirement: number;
   prerequisites: string | null;
   repeatable: boolean;
+  effects: Record<string, unknown>;
+  deferred_features: string[];
+  mechanics_status: "supported" | "partial" | "deferred";
 }
 
 export interface Currency {
@@ -102,11 +106,16 @@ export interface StartingEquipmentOptions {
   backgrounds: Record<string, StartingEquipmentEntry>;
 }
 
+export type AsiAllocation =
+  | { mode: "single"; ability: AbilityKey }
+  | { mode: "split"; abilities: [AbilityKey, AbilityKey] };
+
 export interface RuleSelections {
   subspecies?: string | null;
   subclass?: string | null;
   feats?: string[];
   languages?: string[];
+  asi_allocations?: AsiAllocation[];
 }
 
 export interface RuleOptions {
@@ -117,6 +126,7 @@ export interface RuleOptions {
   subclass: string | null;
   feats: string[];
   languages: string[];
+  asi_allocations: AsiAllocation[];
 }
 
 export interface PassiveEffects {
@@ -130,6 +140,7 @@ export interface PassiveEffects {
   background_feature?: string | null;
   subclass?: string | null;
   feats?: string[];
+  feat_effects?: Record<string, unknown>;
 }
 
 export type BackgroundBonusMode = "two_one" | "one_one_one";
@@ -275,6 +286,7 @@ export interface ConcentrationState {
 export interface CharacterData {
   ability_score_method?: AbilityScoreMethod;
   background_ability_bonus?: Partial<Record<AbilityKey, number>>;
+  feat_ability_bonuses?: Partial<Record<AbilityKey, number>>;
   ability_modifiers?: Record<AbilityKey, number>;
   proficiency_bonus?: number;
   initiative?: number;
@@ -408,6 +420,7 @@ export interface DerivedAttack {
   ability: DerivedAttackAbility;
   kind: "weapon" | "spell";
   catalog_item_id: string | null;
+  applied_feats?: string[];
 }
 
 export interface Character {
@@ -518,6 +531,8 @@ export interface CombatDamageRoll {
   amount: number;
   type: string | null;
   critical: boolean;
+  applied_feats?: string[];
+  alternate_amount?: number | null;
 }
 
 export interface CombatEvent {

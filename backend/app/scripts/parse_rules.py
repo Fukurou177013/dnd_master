@@ -150,6 +150,41 @@ CONDITION_EFFECTS = {
     },
 }
 
+FEAT_METADATA: dict[str, dict[str, Any]] = {
+    "Ability Score Improvement": {
+        "effects": {"ability_score_improvement": True},
+        "deferred_features": [],
+    },
+    "Alert": {
+        "effects": {"initiative_proficiency": True},
+        "deferred_features": ["Initiative Swap"],
+    },
+    "Archery": {
+        "effects": {"ranged_weapon_attack_bonus": 2},
+        "deferred_features": [],
+    },
+    "Boon of Combat Prowess": {"effects": {}, "deferred_features": []},
+    "Boon of Dimensional Travel": {"effects": {}, "deferred_features": []},
+    "Boon of Fate": {"effects": {}, "deferred_features": []},
+    "Boon of Irresistible Offense": {"effects": {}, "deferred_features": []},
+    "Boon of Spell Recall": {"effects": {}, "deferred_features": []},
+    "Boon of the Night Spirit": {"effects": {}, "deferred_features": []},
+    "Boon of Truesight": {"effects": {}, "deferred_features": []},
+    "Defense": {"effects": {}, "deferred_features": []},
+    "Grappler": {"effects": {}, "deferred_features": []},
+    "Great Weapon Fighting": {
+        "effects": {"weapon_damage_die_minimum": 3},
+        "deferred_features": [],
+    },
+    "Magic Initiate": {"effects": {}, "deferred_features": []},
+    "Savage Attacker": {
+        "effects": {"weapon_damage_reroll_once_per_turn": True},
+        "deferred_features": [],
+    },
+    "Skilled": {"effects": {}, "deferred_features": []},
+    "Two-Weapon Fighting": {"effects": {}, "deferred_features": []},
+}
+
 SKILL_GLITCH_FIXES = {
     "Na ture": "Nature",
     "Persua sion": "Persuasion",
@@ -715,12 +750,17 @@ def parse_feats(markdown: str, *, license: str = CATALOG_LICENSE) -> list[RuleRo
     for category_title, category_block in _blocks(text, 3):
         category = category_title.removesuffix(" Feats").strip()
         for name, block in _blocks(category_block, 4):
+            if name not in FEAT_METADATA:
+                raise ValueError(
+                    f"Черта {name} не описана в FEAT_METADATA"
+                )
             meta = re.search(r"^_([^_]+)_\s*$", block, re.MULTILINE)
             meta_text = meta.group(1).strip() if meta is not None else ""
             prerequisite = re.search(r"Prerequisite:\s*([^)]+)", meta_text)
             level = re.search(r"Level (\d+)\+", meta_text)
             benefit = re.sub(r"^_[^_]+_\s*$", "", block, count=1, flags=re.MULTILINE)
             benefit = re.sub(r"[*_]", "", benefit)
+            metadata = FEAT_METADATA[name]
             result.append(
                 _row(
                     "feat",
@@ -740,6 +780,10 @@ def parse_feats(markdown: str, *, license: str = CATALOG_LICENSE) -> list[RuleRo
                         )
                         is not None,
                         "benefit": _repair_glitches(benefit.strip())[:4000],
+                        "effects": dict(metadata["effects"]),
+                        "deferred_features": list(
+                            metadata["deferred_features"]
+                        ),
                     },
                     license=license,
                 )

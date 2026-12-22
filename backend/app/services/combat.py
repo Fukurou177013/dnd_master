@@ -68,6 +68,7 @@ from app.rules.conditions import (
     upsert_condition,
     validate_condition_key,
 )
+from app.rules.feats import feat_effects_from_data
 from app.rules.intent import TurnIntent
 from app.rules.rests import resolve_long_rest, resolve_short_rest
 from app.services.campaigns import next_sequence
@@ -131,6 +132,15 @@ class _TargetRef:
 class _PreparedAttack:
     attack: dict[str, Any]
     target: _TargetRef
+    damage_expr: str
+    damage_type: str | None
+    die_minimum: int | None = None
+    is_weapon: bool = False
+
+
+@dataclass
+class _TurnAttackState:
+    savage_attacker_used: bool = False
 
 
 @dataclass(frozen=True)
@@ -402,6 +412,10 @@ def attack_candidates(
                 "kind": "weapon",
                 "ranged": False,
                 "catalog_item_id": None,
+                "is_weapon": False,
+                "weapon_traits": [],
+                "versatile_damage": None,
+                "applied_feats": [],
             }
         )
     unarmed = _unarmed_attack(character)
@@ -444,6 +458,10 @@ def _unarmed_attack(character: Any) -> dict[str, Any] | None:
         "kind": "weapon",
         "ranged": False,
         "catalog_item_id": None,
+        "is_weapon": False,
+        "weapon_traits": [],
+        "versatile_damage": None,
+        "applied_feats": [],
     }
 
 
@@ -489,6 +507,9 @@ def _apply_character_state(character: Any, state: dict[str, Any]) -> None:
 
 def _character_initiative_bonus(character: Any) -> int:
     data = character.data if isinstance(character.data, dict) else {}
+    stored = data.get("initiative")
+    if isinstance(stored, int) and not isinstance(stored, bool):
+        return stored
     modifiers = data.get("ability_modifiers") or {}
     stored = modifiers.get("dexterity")
     if isinstance(stored, int) and not isinstance(stored, bool):
@@ -1615,7 +1636,12 @@ async def resolve_combat_turn(
             character, item_rows, spell_rows, manual_attacks
         )
         prepared_attack, reason = _prepare_attack(
-            normalized, attacks=attacks, state=state, monsters=monsters
+            normalized,
+            attacks=attacks,
+            state=state,
+            monsters=monsters,
+            character=character,
+            weapon_grip=intent.weapon_grip,
         )
         prepared_cast = None
     else:
@@ -1652,6 +1678,7 @@ async def resolve_combat_turn(
     events: list[Any] = []
     notes: list[str] = []
     initiative_entries: list[InitiativeEntry] = []
+    turn_state = _TurnAttackState()
     combat = state["combat"]
     materialized: dict[str, Any] | None = None
 
@@ -1779,6 +1806,7 @@ async def resolve_combat_turn(
                         notes=notes,
                         effects=effects,
                         character_flags=character_flags,
+                        turn_state=turn_state,
                     )
                     character_flags = _merge_dodge_flags(
                         base_flags, _character_data(character)
@@ -1802,6 +1830,11 @@ async def resolve_combat_turn(
                         stunning_strike=intent.stunning_strike,
                         round_now=round_now,
                         target_statblock=target_statblock,
+                        damage_expr=prepared_attack.damage_expr,
+                        damage_type=prepared_attack.damage_type,
+                        die_minimum=prepared_attack.die_minimum,
+                        is_weapon=prepared_attack.is_weapon,
+                        turn_state=turn_state,
                     )
                 elif prepared_cast is not None:
                     _execute_cast(
@@ -1883,6 +1916,8 @@ def _prepare_attack(
     attacks: list[dict[str, Any]],
     state: dict[str, Any],
     monsters: list[MonsterStatblock],
+    character: Any,
+    weapon_grip: str | None = None,
 ) -> tuple[_PreparedAttack | None, str | None]:
     """Чистая валидация атаки: без кубика и без изменения состояния."""
     creature_id, creature, statblock, ambiguous = match_creature(
@@ -1898,17 +1933,91 @@ def _prepare_attack(
     if attack is None:
         return None, "оружие атаки не распознано"
     raw_damage = str(attack.get("damage") or "")
-    dice_expr, _ = split_damage_expression(raw_damage)
+    dice_expr, damage_type = split_damage_expression(raw_damage)
     try:
         parse_dice_expression(dice_expr)
     except CharacterRulesError:
         return None, f"не удалось разобрать урон оружия: {raw_damage}"
+    is_weapon = attack.get("is_weapon") is True
+    raw_traits = attack.get("weapon_traits")
+    traits = [
+        str(trait).strip().casefold()
+        for trait in (raw_traits if isinstance(raw_traits, list) else [])
+        if isinstance(trait, str) and trait.strip()
+    ]
+    two_handed_trait = any(
+        trait.startswith("two-handed") for trait in traits
+    )
+    versatile_trait = any(
+        trait.startswith("versatile") for trait in traits
+    )
+    if weapon_grip not in (None, "one_handed", "two_handed"):
+        return None, "недопустимый хват оружия"
+    if weapon_grip is not None and not is_weapon:
+        return None, "хват оружия доступен только для оружия из каталога"
+    if weapon_grip == "one_handed" and two_handed_trait:
+        return None, (
+            f"оружие «{attack.get('name')}» требует хвата двумя руками"
+        )
+    if weapon_grip == "two_handed" and not (
+        two_handed_trait or versatile_trait
+    ):
+        return None, (
+            f"оружие «{attack.get('name')}» нельзя удержать двумя руками"
+        )
+    damage_expr = dice_expr
+    if (
+        weapon_grip == "two_handed"
+        and versatile_trait
+        and not two_handed_trait
+    ):
+        versatile_damage = attack.get("versatile_damage")
+        if not isinstance(versatile_damage, str) or not versatile_damage.strip():
+            return None, (
+                "не удалось разобрать урон оружия двумя руками: "
+                f"{raw_damage}"
+            )
+        versatile_expr = versatile_damage.strip()
+        try:
+            parse_dice_expression(versatile_expr)
+        except CharacterRulesError:
+            return None, (
+                "не удалось разобрать урон оружия двумя руками: "
+                f"{versatile_damage}"
+            )
+        damage_expr = versatile_expr
+    actual_two_handed = two_handed_trait or weapon_grip == "two_handed"
+    feat_effects = feat_effects_from_data(
+        character.data if isinstance(character.data, dict) else {}
+    )
+    die_minimum_raw = feat_effects.get("weapon_damage_die_minimum")
+    die_minimum: int | None = None
+    if (
+        is_weapon
+        and not attack.get("ranged")
+        and actual_two_handed
+        and (two_handed_trait or versatile_trait)
+        and isinstance(die_minimum_raw, int)
+        and not isinstance(die_minimum_raw, bool)
+        and die_minimum_raw >= 1
+    ):
+        die_minimum = die_minimum_raw
     target = _TargetRef(
         creature_id=creature_id,
         creature=creature,
         statblock=statblock,
     )
-    return _PreparedAttack(attack=attack, target=target), None
+    return (
+        _PreparedAttack(
+            attack=attack,
+            target=target,
+            damage_expr=damage_expr,
+            damage_type=damage_type,
+            die_minimum=die_minimum,
+            is_weapon=is_weapon,
+        ),
+        None,
+    )
 
 
 def _resource_entry(data: dict[str, Any], key: str) -> dict[str, Any] | None:
@@ -2335,6 +2444,7 @@ async def _execute_ability(
     notes: list[str],
     effects: dict[str, dict[str, Any]],
     character_flags: dict[str, Any] | None = None,
+    turn_state: _TurnAttackState | None = None,
 ) -> None:
     del db, campaign_id
     key = prepared.key
@@ -2638,6 +2748,7 @@ async def _execute_ability(
                 events=events,
                 character_flags=character_flags,
                 effects=effects,
+                turn_state=turn_state,
             )
             updated_creature = state["creatures"].get(creature_id)
             if updated_creature is None or int(
@@ -3082,8 +3193,16 @@ def _execute_attack(
     stunning_strike: bool = False,
     round_now: int | None = None,
     target_statblock: MonsterStatblock | None = None,
+    damage_expr: str | None = None,
+    damage_type: str | None = None,
+    die_minimum: int | None = None,
+    is_weapon: bool | None = None,
+    turn_state: _TurnAttackState | None = None,
 ) -> None:
     attack_kind = "ranged" if attack.get("ranged") else "melee"
+    effective_is_weapon = (
+        bool(attack.get("is_weapon")) if is_weapon is None else is_weapon
+    )
     creature_flags = aggregate_flags(
         creature.get("conditions") or {}, effects or {}
     )
@@ -3107,14 +3226,54 @@ def _execute_attack(
     damage_rolls: tuple[DamageRoll, ...] = ()
     damage_event = None
     if outcome["hit"]:
-        raw_damage = str(attack.get("damage") or "")
-        dice_expr, damage_type = split_damage_expression(raw_damage)
-        roll = roll_damage(generator, dice_expr, critical=outcome["critical"])
-        roll = DamageRoll(
-            dice=roll.dice,
-            amount=roll.amount,
-            damage_type=damage_type,
-            critical=roll.critical,
+        if damage_expr is None:
+            raw_damage = str(attack.get("damage") or "")
+            expr_to_roll, resolved_damage_type = split_damage_expression(
+                raw_damage
+            )
+        else:
+            expr_to_roll = damage_expr
+            resolved_damage_type = damage_type
+        critical = bool(outcome["critical"])
+        roll = roll_damage(
+            generator,
+            expr_to_roll,
+            critical=critical,
+            die_minimum=die_minimum,
+        )
+        applied_feats: list[str] = []
+        if die_minimum is not None:
+            applied_feats.append("Great Weapon Fighting")
+        feat_effects = feat_effects_from_data(_character_data(character))
+        savage_enabled = (
+            feat_effects.get("weapon_damage_reroll_once_per_turn") is True
+        )
+        chosen_roll = roll
+        alternate_amount: int | None = None
+        if (
+            savage_enabled
+            and effective_is_weapon
+            and turn_state is not None
+            and not turn_state.savage_attacker_used
+        ):
+            second_roll = roll_damage(
+                generator,
+                expr_to_roll,
+                critical=critical,
+                die_minimum=die_minimum,
+            )
+            turn_state.savage_attacker_used = True
+            if second_roll.amount > chosen_roll.amount:
+                alternate_amount = chosen_roll.amount
+                chosen_roll = second_roll
+            else:
+                alternate_amount = second_roll.amount
+            applied_feats.append("Savage Attacker")
+        roll = replace(
+            chosen_roll,
+            damage_type=resolved_damage_type,
+            applied_feats=applied_feats,
+            alternate_amount=alternate_amount,
         )
         damage_rolls = (roll,)
         rage_bonus = _rage_damage_bonus(character, attack=attack)
@@ -3130,7 +3289,7 @@ def _execute_attack(
         creature, damage_event = apply_damage(
             creature,
             sum(item.amount for item in damage_rolls),
-            damage_type=damage_type,
+            damage_type=resolved_damage_type,
         )
         if sum(item.amount for item in damage_rolls) > 0:
             creature = _remove_creature_until_damage(

@@ -459,3 +459,35 @@ def test_sorcery_conversion_modes_and_levels() -> None:
     too_high = detect_turn_intent("Трачу ячейку 6 уровня на очки.")
     assert too_high.kind == "ambiguous"
     assert "1–5" in (too_high.ambiguous_reason or "")
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Атакую гоблина мечом одной рукой.", "one_handed"),
+        ("Бью гоблина мечом в одной руке.", "one_handed"),
+        ("Атакую гоблина мечом двумя руками.", "two_handed"),
+        ("Бью гоблина обеими руками.", "two_handed"),
+        ("Атакую гоблина двуручным хватом.", "two_handed"),
+        ("Атакую гоблина мечом одноручным хватом.", "one_handed"),
+    ],
+)
+def test_weapon_grip_detection(text: str, expected: str) -> None:
+    intent = detect_turn_intent(text)
+    assert intent.kind == "attack"
+    assert intent.weapon_grip == expected
+
+
+def test_conflicting_weapon_grip_is_ambiguous() -> None:
+    intent = detect_turn_intent(
+        "Атакую гоблина мечом одной рукой, а затем двумя руками."
+    )
+    assert intent.kind == "ambiguous"
+    assert intent.category == "combat"
+    assert intent.weapon_grip is None
+    assert "хват" in (intent.ambiguous_reason or "")
+
+
+def test_attack_without_grip_keeps_none() -> None:
+    intent = detect_turn_intent("Атакую гоблина мечом.")
+    assert intent.kind == "attack"
+    assert intent.weapon_grip is None

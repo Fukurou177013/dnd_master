@@ -9,6 +9,18 @@ from app.rules.class_resources import (
     validate_dodge,
     validate_rage,
 )
+from app.rules.errors import CharacterRulesError
+from app.rules.feats import (
+    ASI_FEAT_KEY,
+    aggregate_asi_bonuses,
+    aggregate_feat_effects,
+    asi_levels,
+    available_asi_slots,
+    effective_feat_keys,
+    feat_api_details,
+    feat_mechanics_status,
+    normalize_asi_allocations,
+)
 from app.rules.rules_catalog import (
     LANGUAGE_KEYS,
     RARE_LANGUAGE_KEYS,
@@ -109,10 +121,6 @@ SPELL_SLOT_PROGRESSIONS: dict[str, str] = {
     "Ranger": "half",
     "Warlock": "warlock",
 }
-
-
-class CharacterRulesError(ValueError):
-    pass
 
 
 def ability_modifier(score: int) -> int:
@@ -250,6 +258,7 @@ def character_options(rules: RulesIndex) -> dict[str, Any]:
                 "fighting_style_level": _class_feature_level(
                     rules, row.key, "Fighting Style"
                 ),
+                "asi_levels": asi_levels(rules, row.key),
                 **_class_language_grants(row.key),
             }
             for row in class_rows
@@ -296,6 +305,7 @@ def character_options(rules: RulesIndex) -> dict[str, Any]:
                 "level_requirement": row.properties.get("level_requirement", 1),
                 "prerequisites": row.properties.get("prerequisites"),
                 "repeatable": row.properties.get("repeatable", False),
+                **feat_api_details(row),
             }
             for row in rules.list("feat")
         ],
@@ -547,6 +557,7 @@ def _stored_selections(existing_data: Any) -> dict[str, Any]:
         "languages": _string_list(
             stored.get("languages"), "Языки персонажа должны быть списком строк"
         ),
+        "asi_allocations": stored.get("asi_allocations"),
     }
 
 
@@ -782,32 +793,6 @@ def build_character_values(
             background, existing_bonus, rules
         )
 
-    scores: dict[str, int] = {}
-    base_scores: dict[str, int] = {}
-    for ability in ABILITIES:
-        if ability in values:
-            final_score = values[ability]
-        elif existing is not None:
-            final_score = getattr(existing, ability)
-        else:
-            final_score = base[ability]
-        if (
-            not isinstance(final_score, int)
-            or not 3 <= final_score <= BACKGROUND_BONUS_MAX_SCORE
-        ):
-            raise CharacterRulesError(
-                f"Характеристика {ABILITY_LABELS[ability]} с бонусом предыстории "
-                f"должна быть от 3 до {BACKGROUND_BONUS_MAX_SCORE}"
-            )
-        base_score = final_score - background_bonus[ability]
-        if not 3 <= base_score <= 18:
-            raise CharacterRulesError(
-                f"Характеристика {ABILITY_LABELS[ability]} до бонуса предыстории "
-                "должна быть от 3 до 18"
-            )
-        scores[ability] = final_score
-        base_scores[ability] = base_score
-
     incoming_data = base.get("data")
     if incoming_data is None:
         incoming = {}
@@ -820,21 +805,6 @@ def build_character_values(
         data.update(incoming)
     else:
         data = incoming
-    ability_score_method = _resolve_ability_score_method(
-        values,
-        existing=existing,
-        existing_method=existing_method,
-        scores=base_scores,
-    )
-    data.pop("ability_score_method", None)
-    if ability_score_method is not None:
-        data["ability_score_method"] = ability_score_method
-    data["background_ability_bonus"] = background_bonus
-
-    skill_proficiencies = _validate_skills(
-        character_class, background, data, rules
-    )
-
     selections = _read_rule_selections(
         data, existing_data=existing_data
     )
@@ -898,6 +868,8 @@ def build_character_values(
     origin_feats_selected = 0
     background_feat_matched = False
     fighting_styles_selected = 0
+    general_feats_selected = 0
+    asi_selected = 0
     for feat_key, feat in parsed_feats:
         category = feat.properties.get("feat_category")
         if category == "Origin":
@@ -923,11 +895,83 @@ def build_character_values(
                 raise CharacterRulesError(
                     "Можно выбрать только один боевой стиль"
                 )
+        if category == "General":
+            general_feats_selected += 1
+        if feat_key == ASI_FEAT_KEY:
+            asi_selected += 1
         required_level = feat.properties.get("level_requirement", 1)
         if level < required_level:
             raise CharacterRulesError(
                 f"Черта {feat_key} доступна с уровня {required_level}"
             )
+        feat_keys.append(feat_key)
+
+    general_feat_slots = available_asi_slots(
+        rules,
+        character_class=character_class,
+        level=level,
+    )
+    if general_feats_selected > general_feat_slots:
+        raise CharacterRulesError(
+            f"Количество общих черт ({general_feats_selected}) превышает "
+            "число слотов Ability Score Improvement класса "
+            f"{character_class} на уровне {level} "
+            f"({general_feat_slots})"
+        )
+
+    allocations = normalize_asi_allocations(
+        selections.get("asi_allocations"),
+        expected_count=asi_selected,
+    )
+    feat_ability_bonus = aggregate_asi_bonuses(allocations)
+
+    scores: dict[str, int] = {}
+    base_scores: dict[str, int] = {}
+    for ability in ABILITIES:
+        if ability in values:
+            final_score = values[ability]
+        elif existing is not None:
+            final_score = getattr(existing, ability)
+        else:
+            final_score = base[ability]
+        if (
+            not isinstance(final_score, int)
+            or isinstance(final_score, bool)
+            or not 3 <= final_score <= BACKGROUND_BONUS_MAX_SCORE
+        ):
+            raise CharacterRulesError(
+                f"Характеристика {ABILITY_LABELS[ability]} с бонусами "
+                f"должна быть от 3 до {BACKGROUND_BONUS_MAX_SCORE}"
+            )
+        base_score = (
+            final_score
+            - background_bonus[ability]
+            - feat_ability_bonus[ability]
+        )
+        if not 3 <= base_score <= 18:
+            raise CharacterRulesError(
+                f"Характеристика {ABILITY_LABELS[ability]} до бонусов "
+                "предыстории и черт должна быть от 3 до 18"
+            )
+        scores[ability] = final_score
+        base_scores[ability] = base_score
+
+    ability_score_method = _resolve_ability_score_method(
+        values,
+        existing=existing,
+        existing_method=existing_method,
+        scores=base_scores,
+    )
+    data.pop("ability_score_method", None)
+    if ability_score_method is not None:
+        data["ability_score_method"] = ability_score_method
+    data["background_ability_bonus"] = background_bonus
+
+    skill_proficiencies = _validate_skills(
+        character_class, background, data, rules
+    )
+
+    for feat_key, feat in parsed_feats:
         _check_feat_prerequisites(
             feat_key,
             feat.properties.get("prerequisites"),
@@ -936,7 +980,10 @@ def build_character_values(
             character_class=character_class,
             level=level,
         )
-        feat_keys.append(feat_key)
+        if feat_mechanics_status(feat.properties) == "deferred":
+            raise CharacterRulesError(
+                f"Черта {feat_key} пока не поддерживается механикой"
+            )
 
     languages = _validate_languages(
         selections.get("languages"),
@@ -996,6 +1043,9 @@ def build_character_values(
         if tool and tool not in tool_proficiencies:
             tool_proficiencies.append(tool)
 
+    effective_feats = effective_feat_keys(feat_keys, background_feat_key)
+    feat_effects = aggregate_feat_effects(rules, effective_feats)
+
     passive_effects = {
         "speed": speed,
         "darkvision": darkvision,
@@ -1006,7 +1056,8 @@ def build_character_values(
         "tool_proficiencies": tool_proficiencies,
         "background_feature": background_props.get("feat"),
         "subclass": subclass_key,
-        "feats": feat_keys,
+        "feats": effective_feats,
+        "feat_effects": feat_effects,
     }
 
     passive_skills = {
@@ -1026,6 +1077,8 @@ def build_character_values(
     data.pop("dodge", None)
     data.pop("concentration", None)
     data.pop("death_saves", None)
+    data.pop("feat_ability_bonuses", None)
+    data.pop("asi_allocations", None)
 
     previous_data = existing_data if isinstance(existing_data, dict) else {}
     class_changed = (
@@ -1197,14 +1250,19 @@ def build_character_values(
         "subclass": subclass_key,
         "feats": feat_keys,
         "languages": languages,
+        "asi_allocations": allocations,
     }
+    data["feat_ability_bonuses"] = feat_ability_bonus
     data["currency"] = currency
     data["passive_effects"] = passive_effects
+    initiative_bonus = modifiers["dexterity"]
+    if feat_effects.get("initiative_proficiency") is True:
+        initiative_bonus += proficiency
     data.update(
         {
             "ability_modifiers": modifiers,
             "proficiency_bonus": proficiency,
-            "initiative": modifiers["dexterity"],
+            "initiative": initiative_bonus,
             "passive_perception": passive_skills["Perception"],
             "passive_skills": passive_skills,
             "skill_proficiencies": skill_proficiencies,

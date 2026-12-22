@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 COMBAT_EVENT_VERSION = 1
@@ -12,14 +12,21 @@ class DamageRoll:
     amount: int
     damage_type: str | None
     critical: bool = False
+    applied_feats: list[str] = field(default_factory=list)
+    alternate_amount: int | None = None
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "dice": self.dice,
             "amount": self.amount,
             "type": self.damage_type,
             "critical": self.critical,
         }
+        if self.applied_feats:
+            payload["applied_feats"] = list(self.applied_feats)
+        if self.alternate_amount is not None:
+            payload["alternate_amount"] = self.alternate_amount
+        return payload
 
 
 @dataclass(frozen=True)

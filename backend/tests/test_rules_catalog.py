@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from app.core.config import settings
 from app.models import Character, RuleOption
+from app.rules.feats import feat_mechanics_status
 from app.rules.rules_catalog import RULES_FILE
 from app.scripts.import_catalog import load_catalog
 from app.scripts.import_rules import load_rules
@@ -223,6 +224,28 @@ async def test_character_options_exposes_rules_catalog(
     assert classes["Fighter"]["fighting_style_level"] == 1
     assert classes["Paladin"]["fighting_style_level"] == 2
     assert classes["Wizard"]["fighting_style_level"] is None
+    assert classes["Fighter"]["asi_levels"] == [4, 6, 8, 12, 14, 16]
+    assert classes["Rogue"]["asi_levels"] == [4, 8, 10, 12, 16]
+    assert classes["Wizard"]["asi_levels"] == [4, 8, 12, 16]
+    feats = {item["key"]: item for item in options["feats"]}
+    assert feats["Ability Score Improvement"]["mechanics_status"] == "supported"
+    assert feats["Ability Score Improvement"]["effects"] == {
+        "ability_score_improvement": True
+    }
+    assert feats["Alert"]["mechanics_status"] == "partial"
+    assert feats["Alert"]["effects"] == {"initiative_proficiency": True}
+    assert feats["Alert"]["deferred_features"] == ["Initiative Swap"]
+    assert feats["Archery"]["effects"] == {
+        "ranged_weapon_attack_bonus": 2
+    }
+    assert feats["Great Weapon Fighting"]["effects"] == {
+        "weapon_damage_die_minimum": 3
+    }
+    assert feats["Savage Attacker"]["effects"] == {
+        "weapon_damage_reroll_once_per_turn": True
+    }
+    assert feats["Skilled"]["mechanics_status"] == "deferred"
+    assert feats["Defense"]["mechanics_status"] == "deferred"
     assert classes["Rogue"]["extra_language_choices"] == [
         {"count": 1, "level": 1}
     ]
@@ -431,6 +454,9 @@ async def test_create_stores_valid_selections(client: AsyncClient) -> None:
                 "subspecies": "Wood Elf",
                 "subclass": "Evoker",
                 "feats": ["Ability Score Improvement"],
+                "asi_allocations": [
+                    {"mode": "single", "ability": "intelligence"}
+                ],
                 "languages": ["Elvish"],
             },
         },
@@ -444,11 +470,29 @@ async def test_create_stores_valid_selections(client: AsyncClient) -> None:
     assert options["class"] == "Wizard"
     assert options["subclass"] == "Evoker"
     assert options["feats"] == ["Ability Score Improvement"]
+    assert options["asi_allocations"] == [
+        {"mode": "single", "ability": "intelligence"}
+    ]
+    assert character["data"]["feat_ability_bonuses"] == {
+        "strength": 0,
+        "dexterity": 0,
+        "constitution": 0,
+        "intelligence": 2,
+        "wisdom": 0,
+        "charisma": 0,
+    }
     assert options["languages"] == ["Common", "Elvish"]
     assert (
         character["data"]["passive_effects"]["background_feature"]
         == "Magic Initiate (Wizard)"
     )
+    assert character["data"]["passive_effects"]["feats"] == [
+        "Magic Initiate",
+        "Ability Score Improvement",
+    ]
+    assert character["data"]["passive_effects"]["feat_effects"] == {
+        "ability_score_improvement": True
+    }
     assert character["data"]["passive_effects"]["speed"] == 35
     assert character["speed"] == 35
 
@@ -464,6 +508,9 @@ async def test_patch_partial_data_preserves_rule_selections(
                 "subspecies": "Wood Elf",
                 "subclass": "Evoker",
                 "feats": ["Ability Score Improvement"],
+                "asi_allocations": [
+                    {"mode": "single", "ability": "intelligence"}
+                ],
                 "languages": ["Elvish"],
             },
         },
@@ -480,6 +527,9 @@ async def test_patch_partial_data_preserves_rule_selections(
     assert data["rule_options"]["subspecies"] == "Wood Elf"
     assert data["rule_options"]["subclass"] == "Evoker"
     assert data["rule_options"]["feats"] == ["Ability Score Improvement"]
+    assert data["rule_options"]["asi_allocations"] == [
+        {"mode": "single", "ability": "intelligence"}
+    ]
     assert data["rule_options"]["languages"] == ["Common", "Elvish"]
     assert data["skill_proficiencies"] == ["Arcana", "History"]
     assert data["passive_effects"]["speed"] == 35
@@ -497,6 +547,9 @@ async def test_patch_partial_data_preserves_rule_selections(
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     assert data["rule_options"]["subspecies"] == "Wood Elf"
+    assert data["rule_options"]["asi_allocations"] == [
+        {"mode": "single", "ability": "intelligence"}
+    ]
     assert data["rule_options"]["languages"] == ["Common", "Elvish"]
     assert data["skill_proficiencies"] == ["Arcana", "History"]
 
@@ -519,14 +572,18 @@ async def test_client_rule_options_are_ignored_not_fatal(
 async def test_repeatable_feat_can_be_selected_twice(client: AsyncClient) -> None:
     await register_and_login(client, "repeatable@example.com")
     payload = character_payload(
-        level=4,
+        level=8,
         data={
             "skill_proficiencies": ["Arcana", "History"],
             "rule_selections": {
                 "feats": [
                     "Ability Score Improvement",
                     "Ability Score Improvement",
-                ]
+                ],
+                "asi_allocations": [
+                    {"mode": "single", "ability": "strength"},
+                    {"mode": "split", "abilities": ["dexterity", "constitution"]},
+                ],
             },
         },
     )
@@ -535,6 +592,10 @@ async def test_repeatable_feat_can_be_selected_twice(client: AsyncClient) -> Non
     assert response.json()["data"]["rule_options"]["feats"] == [
         "Ability Score Improvement",
         "Ability Score Improvement",
+    ]
+    assert response.json()["data"]["rule_options"]["asi_allocations"] == [
+        {"mode": "single", "ability": "strength"},
+        {"mode": "split", "abilities": ["dexterity", "constitution"]},
     ]
 
 
@@ -608,7 +669,8 @@ async def test_feature_prerequisites_are_enforced(client: AsyncClient) -> None:
         },
     )
     response = await client.post("/api/v1/characters", json=caster)
-    assert response.status_code == 201, response.text
+    assert response.status_code == 422
+    assert "не поддерживается" in response.json()["detail"]
 
 
 async def test_origin_feats_follow_background_and_species(
@@ -698,7 +760,9 @@ async def test_fighting_style_requires_class_feature_at_level(
         background_ability_bonus={"strength": 2, "dexterity": 1},
         data={
             "skill_proficiencies": ["Athletics", "Intimidation"],
-            "rule_selections": {"feats": ["Archery", "Defense"]},
+            "rule_selections": {
+                "feats": ["Archery", "Great Weapon Fighting"]
+            },
         },
     )
     response = await client.post("/api/v1/characters", json=two_styles)
@@ -1043,3 +1107,569 @@ async def test_deeply_nested_data_rejected(client: AsyncClient) -> None:
     )
     response = await client.post("/api/v1/characters", json=payload)
     assert response.status_code == 422
+
+
+def test_committed_feat_metadata_and_jsonl_is_lf() -> None:
+    rows = load_rules_file(RULES_FILE)
+    feats = {row.key: row for row in rows if row.category == "feat"}
+    assert len(feats) == 17
+    assert feats["Ability Score Improvement"].properties["effects"] == {
+        "ability_score_improvement": True
+    }
+    assert feats["Alert"].properties["effects"] == {
+        "initiative_proficiency": True
+    }
+    assert feats["Alert"].properties["deferred_features"] == [
+        "Initiative Swap"
+    ]
+    assert feats["Archery"].properties["effects"] == {
+        "ranged_weapon_attack_bonus": 2
+    }
+    assert feats["Great Weapon Fighting"].properties["effects"] == {
+        "weapon_damage_die_minimum": 3
+    }
+    assert feats["Savage Attacker"].properties["effects"] == {
+        "weapon_damage_reroll_once_per_turn": True
+    }
+    assert feats["Skilled"].properties["effects"] == {}
+    assert feat_mechanics_status(feats["Alert"].properties) == "partial"
+    assert (
+        feat_mechanics_status(feats["Ability Score Improvement"].properties)
+        == "supported"
+    )
+    assert feat_mechanics_status(feats["Defense"].properties) == "deferred"
+    raw = RULES_FILE.read_bytes()
+    assert b"\r" not in raw
+    assert raw.endswith(b"\n")
+
+
+async def test_asi_single_updates_derived_values(client: AsyncClient) -> None:
+    await register_and_login(client, "asi-single@example.com")
+    payload = character_payload(
+        level=4,
+        constitution=14,
+        intelligence=18,
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {
+                "feats": ["Ability Score Improvement"],
+                "asi_allocations": [
+                    {"mode": "single", "ability": "intelligence"}
+                ],
+            },
+        },
+    )
+    response = await client.post("/api/v1/characters", json=payload)
+    assert response.status_code == 201, response.text
+    character = response.json()
+    data = character["data"]
+    assert character["intelligence"] == 18
+    assert data["feat_ability_bonuses"]["intelligence"] == 2
+    assert data["ability_modifiers"]["intelligence"] == 4
+    assert data["saving_throws"]["intelligence"] == 6
+    assert data["skill_modifiers"]["Arcana"] == 6
+    assert data["passive_perception"] == 10
+    assert character["max_hp"] == 26
+    assert character["armor_class"] == 12
+    assert data["initiative"] == 2
+    assert data["passive_effects"]["feats"] == [
+        "Magic Initiate",
+        "Ability Score Improvement",
+    ]
+    assert data["passive_effects"]["feat_effects"] == {
+        "ability_score_improvement": True
+    }
+
+
+async def test_asi_split_validates_standard_array_after_bonuses(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "asi-split@example.com")
+    payload = character_payload(
+        level=4,
+        ability_score_method="standard_array",
+        strength=10,
+        dexterity=14,
+        constitution=17,
+        intelligence=16,
+        wisdom=12,
+        charisma=8,
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {
+                "feats": ["Ability Score Improvement"],
+                "asi_allocations": [
+                    {
+                        "mode": "split",
+                        "abilities": ["dexterity", "constitution"],
+                    }
+                ],
+            },
+        },
+    )
+    response = await client.post("/api/v1/characters", json=payload)
+    assert response.status_code == 201, response.text
+    data = response.json()["data"]
+    assert data["feat_ability_bonuses"]["dexterity"] == 1
+    assert data["feat_ability_bonuses"]["constitution"] == 1
+    assert data["ability_modifiers"]["constitution"] == 3
+
+
+async def test_asi_invalid_allocations_are_rejected(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "asi-invalid@example.com")
+    base_data = {"skill_proficiencies": ["Arcana", "History"]}
+
+    def with_selections(selections: dict, **overrides: object) -> dict:
+        return character_payload(
+            level=overrides.pop("level", 4),
+            data={**base_data, "rule_selections": selections},
+            **overrides,
+        )
+
+    cases = [
+        (
+            with_selections({"feats": ["Ability Score Improvement"]}),
+            "распределений",
+        ),
+        (
+            with_selections(
+                {
+                    "feats": ["Ability Score Improvement"],
+                    "asi_allocations": [
+                        {"mode": "single", "ability": "strength"},
+                        {"mode": "single", "ability": "dexterity"},
+                    ],
+                }
+            ),
+            "распределений",
+        ),
+        (
+            with_selections(
+                {
+                    "feats": [
+                        "Ability Score Improvement",
+                        "Ability Score Improvement",
+                    ],
+                    "asi_allocations": [
+                        {"mode": "single", "ability": "strength"},
+                        {"mode": "single", "ability": "dexterity"},
+                    ],
+                }
+            ),
+            "Ability Score Improvement",
+        ),
+        (
+            with_selections(
+                {
+                    "feats": ["Ability Score Improvement"],
+                    "asi_allocations": [
+                        {
+                            "mode": "split",
+                            "abilities": ["dexterity", "dexterity"],
+                        }
+                    ],
+                }
+            ),
+            "две разные",
+        ),
+        (
+            with_selections(
+                {
+                    "feats": ["Ability Score Improvement"],
+                    "asi_allocations": [
+                        {"mode": "single", "ability": "luck"}
+                    ],
+                }
+            ),
+            "Неизвестная характеристика",
+        ),
+        (
+            with_selections(
+                {
+                    "feats": ["Ability Score Improvement"],
+                    "asi_allocations": [
+                        {
+                            "mode": "single",
+                            "ability": "strength",
+                            "extra": True,
+                        }
+                    ],
+                }
+            ),
+            "только mode",
+        ),
+        (
+            with_selections(
+                {
+                    "feats": ["Ability Score Improvement"],
+                    "asi_allocations": [
+                        {"mode": "double", "ability": "strength"}
+                    ],
+                }
+            ),
+            "Недопустимый режим",
+        ),
+        (
+            with_selections(
+                {
+                    "feats": ["Ability Score Improvement"],
+                    "asi_allocations": [
+                        {"mode": "single", "ability": "intelligence"}
+                    ],
+                },
+                intelligence=21,
+            ),
+            "от 3 до 20",
+        ),
+        (
+            with_selections({}, strength=20),
+            "до бонусов",
+        ),
+    ]
+    for payload, expected in cases:
+        response = await client.post("/api/v1/characters", json=payload)
+        assert response.status_code == 422, response.text
+        assert expected in response.json()["detail"]
+
+
+async def test_asi_patch_preserves_and_rejects_stale_allocations(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    await register_and_login(client, "asi-patch@example.com")
+    payload = character_payload(
+        level=4,
+        data={
+            "skill_proficiencies": ["Arcana", "History"],
+            "rule_selections": {
+                "feats": ["Ability Score Improvement"],
+                "asi_allocations": [
+                    {"mode": "single", "ability": "intelligence"}
+                ],
+            },
+        },
+    )
+    created = await client.post("/api/v1/characters", json=payload)
+    assert created.status_code == 201, created.text
+    character_id = created.json()["id"]
+    url = f"/api/v1/characters/{character_id}"
+
+    response = await client.patch(url, json={"notes": "Changed"})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["rule_options"]["asi_allocations"] == [
+        {"mode": "single", "ability": "intelligence"}
+    ]
+
+    response = await client.patch(
+        url,
+        json={
+            "data": {
+                "rule_selections": {"asi_allocations": []}
+            }
+        },
+    )
+    assert response.status_code == 422
+
+    response = await client.patch(
+        url,
+        json={
+            "level": 8,
+            "data": {
+                "rule_selections": {
+                    "feats": [
+                        "Ability Score Improvement",
+                        "Ability Score Improvement",
+                    ]
+                }
+            },
+        },
+    )
+    assert response.status_code == 422
+
+    response = await client.patch(
+        url,
+        json={
+            "level": 8,
+            "data": {
+                "rule_selections": {
+                    "feats": [
+                        "Ability Score Improvement",
+                        "Ability Score Improvement",
+                    ],
+                    "asi_allocations": [
+                        {"mode": "single", "ability": "intelligence"},
+                        {"mode": "single", "ability": "dexterity"},
+                    ],
+                }
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    character = await db_session.get(Character, uuid.UUID(character_id))
+    assert character is not None
+    data = dict(character.data)
+    rule_options = dict(data["rule_options"])
+    rule_options.pop("asi_allocations")
+    data["rule_options"] = rule_options
+    character.data = data
+    await db_session.commit()
+
+    response = await client.patch(url, json={"notes": "Legacy"})
+    assert response.status_code == 422
+
+
+async def test_background_fixed_feats_apply_without_manual_duplication(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "fixed-feats@example.com")
+    rogue_payload = {
+        "name": "Rogue",
+        "level": 1,
+        "species": "Elf",
+        "character_class": "Rogue",
+        "background": "Criminal",
+        "ability_score_method": "manual",
+        "background_ability_bonus": {"dexterity": 2, "constitution": 1},
+        "strength": 8,
+        "dexterity": 16,
+        "constitution": 14,
+        "intelligence": 12,
+        "wisdom": 10,
+        "charisma": 10,
+        "data": {"skill_proficiencies": ["Deception", "Stealth"]},
+    }
+    response = await client.post("/api/v1/characters", json=rogue_payload)
+    assert response.status_code == 201, response.text
+    data = response.json()["data"]
+    assert data["passive_effects"]["feats"] == ["Alert"]
+    assert data["passive_effects"]["feat_effects"] == {
+        "initiative_proficiency": True
+    }
+    assert data["initiative"] == 5
+
+    duplicated = {
+        **rogue_payload,
+        "data": {
+            "skill_proficiencies": ["Deception", "Stealth"],
+            "rule_selections": {"feats": ["Alert"]},
+        },
+    }
+    response = await client.post("/api/v1/characters", json=duplicated)
+    assert response.status_code == 201, response.text
+    data = response.json()["data"]
+    assert data["rule_options"]["feats"] == ["Alert"]
+    assert data["passive_effects"]["feats"] == ["Alert"]
+    assert data["passive_effects"]["feat_effects"] == {
+        "initiative_proficiency": True
+    }
+    assert data["initiative"] == 5
+
+    soldier = barbarian_payload(
+        data={
+            "skill_proficiencies": ["Athletics", "Intimidation"],
+            "rule_selections": {"feats": ["Savage Attacker"]},
+        }
+    )
+    response = await client.post("/api/v1/characters", json=soldier)
+    assert response.status_code == 201, response.text
+    data = response.json()["data"]
+    assert data["passive_effects"]["feats"] == ["Savage Attacker"]
+    assert data["passive_effects"]["feat_effects"] == {
+        "weapon_damage_reroll_once_per_turn": True
+    }
+
+    sage = character_payload()
+    response = await client.post("/api/v1/characters", json=sage)
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["passive_effects"]["feats"] == [
+        "Magic Initiate"
+    ]
+    acolyte = character_payload(
+        background="Acolyte",
+        background_ability_bonus={"intelligence": 2, "wisdom": 1},
+    )
+    response = await client.post("/api/v1/characters", json=acolyte)
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["passive_effects"]["feats"] == [
+        "Magic Initiate"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("feat", "overrides"),
+    [
+        ("Skilled", {"species": "Human"}),
+        (
+            "Defense",
+            {
+                "character_class": "Fighter",
+                "background": "Soldier",
+                "background_ability_bonus": {
+                    "strength": 2,
+                    "dexterity": 1,
+                },
+                "strength": 16,
+                "dexterity": 14,
+                "constitution": 14,
+                "intelligence": 8,
+                "wisdom": 10,
+                "charisma": 8,
+                "data": {
+                    "skill_proficiencies": ["Athletics", "Intimidation"]
+                },
+            },
+        ),
+        (
+            "Grappler",
+            {
+                "level": 4,
+                "character_class": "Barbarian",
+                "background": "Soldier",
+                "background_ability_bonus": {
+                    "strength": 2,
+                    "dexterity": 1,
+                },
+                "strength": 14,
+                "dexterity": 14,
+                "constitution": 14,
+                "intelligence": 8,
+                "wisdom": 10,
+                "charisma": 8,
+                "data": {
+                    "skill_proficiencies": ["Athletics", "Intimidation"]
+                },
+            },
+        ),
+        ("Magic Initiate", {"species": "Human"}),
+        (
+            "Two-Weapon Fighting",
+            {
+                "character_class": "Fighter",
+                "background": "Soldier",
+                "background_ability_bonus": {
+                    "strength": 2,
+                    "dexterity": 1,
+                },
+                "strength": 16,
+                "dexterity": 14,
+                "constitution": 14,
+                "intelligence": 8,
+                "wisdom": 10,
+                "charisma": 8,
+                "data": {
+                    "skill_proficiencies": ["Athletics", "Intimidation"]
+                },
+            },
+        ),
+        ("Boon of Spell Recall", {"level": 19}),
+    ],
+)
+async def test_deferred_manual_feats_are_rejected(
+    client: AsyncClient,
+    feat: str,
+    overrides: dict,
+) -> None:
+    email = f"deferred-{feat.lower().replace(' ', '-')}@example.com"
+    await register_and_login(client, email)
+    base_data = dict(
+        overrides.get(
+            "data",
+            {"skill_proficiencies": ["Arcana", "History"]},
+        )
+    )
+    base_data["rule_selections"] = {"feats": [feat]}
+    payload = character_payload(**{**overrides, "data": base_data})
+    response = await client.post("/api/v1/characters", json=payload)
+    assert response.status_code == 422, response.text
+    assert "не поддерживается" in response.json()["detail"]
+
+
+async def test_client_feat_bonus_keys_are_recomputed(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "client-feats@example.com")
+    created = (
+        await client.post("/api/v1/characters", json=character_payload())
+    ).json()
+    response = await client.patch(
+        f"/api/v1/characters/{created['id']}",
+        json={
+            "data": {
+                "feat_ability_bonuses": {"intelligence": 2},
+                "asi_allocations": [
+                    {"mode": "single", "ability": "intelligence"}
+                ],
+            }
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["feat_ability_bonuses"] == {
+        "strength": 0,
+        "dexterity": 0,
+        "constitution": 0,
+        "intelligence": 0,
+        "wisdom": 0,
+        "charisma": 0,
+    }
+    assert data["rule_options"]["asi_allocations"] == []
+
+
+async def test_asi_keeps_bardic_inspiration_spending(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    await register_and_login(client, "bard-asi@example.com")
+    payload = {
+        "name": "Bard",
+        "level": 4,
+        "species": "Elf",
+        "character_class": "Bard",
+        "background": "Sage",
+        "ability_score_method": "manual",
+        "background_ability_bonus": {"constitution": 2, "intelligence": 1},
+        "strength": 8,
+        "dexterity": 14,
+        "constitution": 14,
+        "intelligence": 12,
+        "wisdom": 10,
+        "charisma": 16,
+        "data": {"skill_proficiencies": ["Arcana", "History"]},
+    }
+    response = await client.post("/api/v1/characters", json=payload)
+    assert response.status_code == 201, response.text
+    character_id = response.json()["id"]
+    character = await db_session.get(Character, uuid.UUID(character_id))
+    assert character is not None
+    data = dict(character.data)
+    resources = dict(data["class_resources"])
+    resources["bardic_inspiration"] = {
+        **resources["bardic_inspiration"],
+        "remaining": 1,
+    }
+    data["class_resources"] = resources
+    character.data = data
+    await db_session.commit()
+
+    response = await client.patch(
+        f"/api/v1/characters/{character_id}",
+        json={
+            "charisma": 18,
+            "data": {
+                "rule_selections": {
+                    "feats": ["Ability Score Improvement"],
+                    "asi_allocations": [
+                        {"mode": "single", "ability": "charisma"}
+                    ],
+                }
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    inspiration = response.json()["data"]["class_resources"][
+        "bardic_inspiration"
+    ]
+    assert inspiration == {"total": 4, "remaining": 2, "die": "d6"}

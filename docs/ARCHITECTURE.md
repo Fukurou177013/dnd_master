@@ -55,6 +55,7 @@ backend/
     rules/rules_catalog.py  категории каталога правил, пути JSONL, список языков
     rules/intent.py     детерминированное распознавание намерения хода в свободном тексте
     rules/checks.py     уровни сложности SRD, CheckDecision и decide_check (без БД/LLM)
+    rules/feats.py      чистые правила черт: эффекты, статусы, слоты ASI, allocations
     rules/catalog.py    категории каталога SRD и ошибки ссылок
     rules/attacks.py    derived_attacks из связанного оружия и заклинаний каталога
     rules/combat_events.py  типизированные события боя (dataclass-ы + to_payload)
@@ -90,8 +91,9 @@ backend/
     scripts/import_monsters.py идемпотентный импорт JSONL в monster_statblocks
     scripts/parse_rules.py     dev-time разбор SRD в JSONL каталога правил
                                (виды, подвиды, предыстории, классы, подклассы,
-                               черты, состояния (+эффекты/name_ru), наборы,
-                               таблицы ресурсов и таблицы ячеек заклинаний)
+                               черты (+effects/deferred_features), состояния
+                               (+эффекты/name_ru), наборы, таблицы ресурсов и
+                               таблицы ячеек заклинаний)
     scripts/import_rules.py    идемпотентный импорт JSONL в rule_options
     scripts/_markdown.py       общие разборщики markdown-таблиц для парсеров SRD
     scripts/_upsert.py         общий идемпотентный upsert/prune для импортёров
@@ -171,7 +173,24 @@ OPENCODE_GO_POLICY.md      политика провайдера
      валидируется целиком до бросков: нераспознанные цель/оружие/заклинание, нет
      ячеек, нет эффектов в каталоге — ход деградирует в `mechanic_deferred`-поведение
      (кубик не бросается, раунд не продвигается, мастер повествует без чисел,
-     fail-closed), причина сохраняется в `metadata.combat_deferred_reason`.
+      fail-closed), причина сохраняется в `metadata.combat_deferred_reason`.
+      Черты применяются из серверного `data.passive_effects.feat_effects`:
+      Alert добавляет PB к инициативе персонажа (`data.initiative`), Archery —
+      +2 к атаке связанного дальнобойного оружия (не к заклинаниям, ручным
+      атакам и безоружному удару); хват оружия из намерения (`weapon_grip`:
+      «одной рукой»/«двумя руками», конфликт — `ambiguous`) проверяется
+      fail-closed: явный `one_handed` с Two-Handed и `two_handed` без
+      Two-Handed/Versatile дают deferred без бросков; Versatile при хвате двумя
+      руками берёт кость из `properties.traits` (`Versatile (1d10)`); Great Weapon
+      Fighting применяет минимум 3 к каждой кости урона только ближним оружием
+      каталога с Two-Handed/Versatile при фактическом хвате двумя руками (не
+      дальнобойным и не безоружным); Savage Attacker один раз за ход при первом
+      попадании настоящим оружием каталога (включая дальнобойное) бросает кости
+      урона дважды и выбирает больший итог (`alternate_amount` — второй,
+      `applied_feats` — применённые черты), промах и не-оружие не расходуют
+      попытку; `DamageRoll` хранит опциональные `applied_feats` и
+      `alternate_amount` (старые события без них читаются), а промпт и карточка
+      показывают выбранный/отброшенный итог и русские названия черт.
       Атака оружием или заклинанием с `requires_attack_roll` бросает d20 против AC
       цели, 20 — автоматическое попадание и критическое удвоение костей урона, 1 —
       автоматический промах; заговор масштабирует кости по уровню персонажа
@@ -483,7 +502,7 @@ OPENCODE_GO_POLICY.md      политика провайдера
 | `GET/POST /characters` | список персонажей без списков листа и создание персонажа |
 | `GET/PATCH/DELETE /characters/{id}` | чтение, изменение, удаление |
 | `PATCH /characters/{id}/sheet` | вдохновение, инвентарь, заклинания и атаки листа |
-| `GET /rules/character-options` | каталог выборов из `rule_options`: виды (включая бонусную черту происхождения), подвиды, классы (уровень Fighting Style и языковые особенности), подклассы, предыстории (включая черту происхождения), черты, состояния (`name_ru` и структурированные `effects`), таблицы ячеек заклинаний (`spell_slot_tables`) и правила выбора языков, стартовое снаряжение |
+| `GET /rules/character-options` | каталог выборов из `rule_options`: виды (включая бонусную черту происхождения), подвиды, классы (уровень Fighting Style, `asi_levels` и языковые особенности), подклассы, предыстории (включая черту происхождения), черты (включая `effects`, `deferred_features` и `mechanics_status`), состояния (`name_ru` и структурированные `effects`), таблицы ячеек заклинаний (`spell_slot_tables`) и правила выбора языков, стартовое снаряжение |
 | `GET /rules/catalog?category=&q=&limit=` | каталог SRD: оружие, доспехи, снаряжение, заклинания (без полного описания) |
 | `GET /rules/catalog/{item_id}` | полная карточка каталога, включая описание заклинания |
 | `GET /rules/monsters?q=&limit=` | облегчённый список статблоков из `monster_statblocks`; `q` ищет по имени, ключу и русским алиасам |
@@ -531,9 +550,25 @@ endpoint'ов: состояние `campaign_scene_states` читается и п
 проверяет сервер.
 
 `POST /characters` принимает `data.rule_selections` (`subspecies`, `subclass`, `feats`,
-`languages`) — как сегодня `data.skill_proficiencies`. Сервер валидирует ключи по
+`asi_allocations`, `languages`) — как сегодня `data.skill_proficiencies`. Сервер валидирует ключи по
 `rule_options`: подвид принадлежит виду, подкласс — классу и доступен по уровню, черта
-проходит уровень и предварительные условия. Черты происхождения привязаны к
+проходит уровень и предварительные условия. ASI (`Ability Score Improvement`) занимает
+слоты из всех строк `Ability Score Improvement` в `resource_table` текущего класса и
+уровня (Fighter/Rogue имеют несколько строк, не только кратные четырём); каждая ASI
+требует распределения `{mode: "single", ability}` (+2) или `{mode: "split", abilities}`
+(+1/+1 двум разным), число и форма allocations сверяются с числом выбранных ASI;
+общие (General) черты ограничены числом таких слотов. Сервер вычитает из итоговых
+характеристик и бонус предыстории, и агрегированный `data.feat_ability_bonuses`, затем
+проверяет метод генерации по базовым значениям; агрегированные ASI сохраняются в
+`data.rule_options.asi_allocations`, а серверные бонусы/эффекты — в
+`data.feat_ability_bonuses` и `data.passive_effects.feat_effects`. `passive_effects.feats`
+содержит эффективный набор «каноническая Origin-черта предыстории + ручные черты» без
+дублей, а `rule_options.feats` — только ручной список; ручное повторение поддержанной
+черты предыстории (Alert/Savage Attacker) не удваивает эффект. Ручной выбор черты с
+неподдержанной механикой (`mechanics_status="deferred"`: Skilled, Defense, Grappler,
+Magic Initiate, Two-Weapon Fighting, эпические дары) отклоняется `422`; фиксированная
+Magic Initiate от Acolyte/Sage остаётся допустимой как фоновая. Alert — частично
+поддержанная черта (PB к инициативе, Initiative Swap отложен). Черты происхождения привязаны к
 предыстории: предыстория автоматически даёт свою Origin-черту
 (`passive_effects.background_feature`, например Acolyte → Magic Initiate (Cleric));
 произвольно выбирать Origin-черту можно только виду с бонусной чертой происхождения
@@ -543,9 +578,12 @@ endpoint'ов: состояние `campaign_scene_states` читается и п
 двух; редкие языки закрыты, кроме языковых особенностей класса (Druidic у Druid,
 Thieves' Cant и один дополнительный язык у Rogue, два языка у Ranger со 2 уровня).
 Нарушение даёт `422` с русским текстом. Серверные ключи `data.rule_options`,
-`data.currency`, `data.passive_effects` и все производные значения вычищаются из
+`data.currency`, `data.passive_effects`, `data.feat_ability_bonuses` и
+`data.asi_allocations` (вне `rule_selections`) и все производные значения вычищаются из
 клиентского `data` и перезаписываются сервером; валюта и стартовые предметы не
-принимаются от клиента.
+принимаются от клиента. При частичном `PATCH` сохранённые `asi_allocations` остаются,
+если список черт не менялся; изменение числа ASI требует согласованных allocations в том
+же запросе, а старая ASI без allocations при пересчёте даёт `422`.
 
 `PATCH /characters/{id}/sheet` меняет только поля листа: `inspiration` (bool),
 `inventory[]`, `spells[]`, `attacks[]`. Для инвентаря принимаются только ручные
@@ -579,7 +617,9 @@ Endpoint не вызывает embeddings.
 `PATCH /sheet`) дополнительно отдаёт вычисляемое поле `derived_attacks` (его нет в БД):
 для строк инвентаря, связанных с оружием каталога, сервер считает
 `attack_bonus = proficiency_bonus + modifier` (DEX для дальнобойного оружия, большее
-из STR/DEX для `finesse`, иначе STR) и берёт `damage` из каталога. Заклинание листа
+из STR/DEX для `finesse`, иначе STR), добавляет бонус Archery +2 к связанному
+дальнобойному оружию и берёт `damage` из каталога; `applied_feats` показывает
+применённые к атаке черты. Заклинание листа
 может ссылаться на запись каталога через `catalog_item_id`: сервер принимает только
 категорию `spell` и подставляет канонические `name`/`level` и `school`. Вложенный
 `catalog` с `level`, `school`, `classes`, `casting_time`, `range`, `components`,
@@ -592,7 +632,7 @@ Endpoint не вызывает embeddings.
 заклинательной характеристики класса (INT/WIS/CHA), `damage` — первый кость-урон из
 описания SRD или «см. описание». Каждый элемент `derived_attacks` содержит `name`,
 `attack_bonus`, `damage`, `ability` (`strength`/`dexterity`/`intelligence`/`wisdom`/
-`charisma`), `kind` (`weapon`/`spell`) и `catalog_item_id`. Строки с `quantity = 0`
+`charisma`), `kind` (`weapon`/`spell`), `catalog_item_id` и `applied_feats`. Строки с `quantity = 0`
 пропускаются. `character_attacks` остаётся описательным и не меняется;
 `GET /characters` сводку не расширяет.
 
@@ -602,14 +642,17 @@ Endpoint не вызывает embeddings.
 - `sessions` — хранится только хеш токена, срок жизни и метаданные.
 - `characters` — характеристики хранятся в диапазоне 1..30, но приложение валидирует
   базовые значения 3..18 (для `manual` и `roll_4d6`) или правила выбранного метода,
-  а итог с бонусом предыстории — не выше 20; уровень 1..20, вычисляемые
+  а итог с бонусами предыстории и черт — не выше 20; уровень 1..20, вычисляемые
   HP/AC/speed проверяются сервером (`current_hp` — только сервер, клиентское поле
   отклоняется; `temp_hp` ≥ 0 — отдельная колонка, сбрасывается долгим отдыхом);
   метод генерации (`data.ability_score_method`),
-  бонус предыстории (`data.background_ability_bonus`), канонические ключи выборов
-  (`data.rule_options`: вид, подвид, предыстория, класс, подкласс, черты, языки),
+  бонус предыстории (`data.background_ability_bonus`), бонусы черт
+  (`data.feat_ability_bonuses`), канонические ключи выборов
+  (`data.rule_options`: вид, подвид, предыстория, класс, подкласс, черты, языки,
+  `asi_allocations`),
   серверные `data.currency` (`gp`/`sp`/`cp`) и `data.passive_effects` (скорость,
-  тёмное зрение, сопротивления, языки, владения, черта предыстории),
+  тёмное зрение, сопротивления, языки, владения, черта предыстории, эффективные
+  `feats` и `feat_effects`),
    производные значения (`ability_modifiers`, `saving_throws`, `initiative`,
    `passive_perception`, `passive_skills` = `{навык: 10 + skill_modifier}`,
    `species_speed`, `darkvision`, `skill_proficiencies`, `skill_modifiers`), боевые
@@ -627,6 +670,7 @@ Endpoint не вызывает embeddings.
    `data.concentration` (`{catalog_item_id, name}` или `null`) — в `data`
    (JSONB); все они вычищаются из клиентского `data` и пересчитываются сервером
    (для `class_resources` remaining сохраняется при неизменных классе/уровне,
+   включая изменение total от ASI по delta/clamp-политике, как у ячеек;
    `rage`/`dodge` сохраняются после валидации формы).
   `passive_perception` согласован с `passive_skills["Perception"]`.
   Отдельной колонки метода нет; строки без `data.ability_score_method` считаются
@@ -769,8 +813,11 @@ Endpoint не вызывает embeddings.
    Бонус предыстории проверяется по её трём характеристикам и одной из форм
    +2/+1 или +1/+1/+1; итоговое значение не выше 20. Подвид, подкласс и черты
    проверяются по `rule_options` (связь с родителем, уровень, prerequisites, в том
-   числе классовые особенности Fighting Style/Spellcasting), языки — по серверному
-   списку `LANGUAGES`. Неподдерживаемое условие черты отклоняется (fail-closed).
+   числе классовые особенности Fighting Style/Spellcasting), ASI — по точным слотам
+   класса и согласованным `asi_allocations`, языки — по серверному
+   списку `LANGUAGES`. Неподдерживаемая механика черты отклоняется (fail-closed),
+   кроме фиксированной Origin-черты предыстории; клиент не задаёт итоговые бонусы
+   черт — сервер вычитает их для проверки метода и пересчитывает сам.
    Стартовая валюта и выданные предметы — серверные: клиент не задаёт
    `data.currency` и не может стереть строки инвентаря с `source = granted`.
 4. Любой доступ к персонажу/кампании фильтруется по `user_id`.
@@ -1000,15 +1047,22 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
 агрегация дублей, пропуск отсутствующих предметов, сохранение `granted` при
 `PATCH /sheet` и серверная валюта, частичный `PATCH` без потери выборов и навыков,
 повторяемые и неповторяемые черты, prerequisites Fighting Style/Spellcasting,
+структурированные `feat.properties.effects`/`deferred_features` и `mechanics_status`,
+точные `asi_levels` классов из всех строк `resource_table`, единичные и split-ASI
+allocations, вычитание обоих бонусов при проверке standard array, пересчёт
+`feat_ability_bonuses`/`passive_effects.feats`/`feat_effects`, сохранение spending
+Bardic Inspiration при росте total от ASI, `422` на отложенные ручные черты и
+устаревшие/legacy allocations, отсутствие дублей фиксированной черты предыстории,
 серверная выдача фоновых навыков, Tiefling без базовых сопротивлений, лимит тела
 (`413`) и размера `data`, лимит `/auth`, отказ загрузчика на неполном JSONL и
  детерминизм JSONL.
  Боевой движок покрыт `tests/test_combat_engine.py` (чистые функции: выражения
- урона и критическое удвоение, исходы атак 20/1, временные хиты, лечение,
+ урона и критическое удвоение, минимум кости GWF, исходы атак 20/1, временные хиты, лечение,
  масштабирование заговоров по уровню (`scaled_cantrip_dice`) и upcast-кости
  (`upcast_bonus_expression`), спасброски от смерти по канону 5.2.1, DC
  концентрации, лучшая атака монстра, состояния и истощение, короткий/долгий
- отдых) и `tests/test_combat_turn.py`
+ отдых, Savage Attacker один раз за ход и промах без расхода, небоевое
+ происхождение ручных/безоружных атак) и `tests/test_combat_turn.py`
  (интеграция через API: атака кинжалом по гоблину из каталога с инициативой при
  входе и HP в сцене, каст `Fire Bolt` по алиасу, спасброски заклинаний
  (провал — полный урон, успех — половина, `none` — без урона), upcast лечения
@@ -1016,7 +1070,12 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
  ячеек, масштабирование заговора по уровню персонажа, короткий отдых с N
  костями и восстановлением pact-ячеек, долгий отдых полного канон-пакета
  (кости хитов, ячейки, `death_saves`, концентрация, истощение −1/снятие),
- спасбросок от смерти с nat 20, деградация при
+ спасбросок от смерти с nat 20, хват оружия (one/two-handed, конфликт —
+ ambiguous, запрещённый хват без бросков), Versatile-кость, Great Weapon
+ Fighting (только ближнее оружие с Two-Handed/Versatile при двух руках),
+ Savage Attacker (два броска костей, больший итог, `alternate_amount`, replay
+ без новых бросков, сброс между ходами), Archery только на связанном
+ дальнобойном оружии, деградация при
  нераспознанных цели/заклинании без бросков, идемпотентный replay без
  переброса (атака, отдых, upcast-лечение), событийно-зависимая проверка
  выдуманной механики и строки промпта для новых полей событий). Монстры покрыты
@@ -1073,7 +1132,8 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
   атаки и структурированные `saving_throw`/`save_effect`/`damage_structured`/
   `healing_structured`/`conditions_on_fail`, но Magic Items A–Z
   (`requires_attunement`, редкость, цены)
-  отложены. `derived_attacks` считает бонус атаки и урон из оружия и описательные
+  отложены. `derived_attacks` считает бонус атаки (включая Archery для
+  связанного дальнобойного оружия) и урон из оружия и описательные
   атаки заклинаний. Боевой движок v2/v3 реализован: атаки оружием и атакующими
   заклинаниями против AC существ из `monster_statblocks`, спасброски монстров
   против DC заклинателя (провал — полный урон, успех — половина при
@@ -1155,12 +1215,23 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
   навыков, 6 характеристик, 6 спасбросков, инструменты, пассивные значения,
   уровни сложности SRD, преимущество/помеха и временный контест. Боевой движок
   v2/v3 (ROADMAP §4.4 и срезы §4.5) реализован в описанном выше объёме.
-  Механика черт по-прежнему только валидируется при выборе и не применяется
-  в бою; арбитр вдохновения по-прежнему не получает контекста персонажа.
+  Черты и ASI (ROADMAP §4.5 срез 3) реализованы для ASI, Alert (без Initiative
+  Swap), Archery, Great Weapon Fighting и Savage Attacker; остальные ручные
+  черты (Skilled, Defense, Grappler, Magic Initiate, Two-Weapon Fighting,
+  эпические дары) отклоняются как отложенные, а фиксированная Magic Initiate
+  предыстории Acolyte/Sage работает только как фон. Арбитр вдохновения
+  по-прежнему не получает контекста персонажа.
   Порядок крупных фаз и границы этого направления — в `docs/ROADMAP.md`.
-- Точный лимит слотов черт/ASI по уровням (в SRD 5.2.1 — кратные четырём) ещё не
-  считается: сейчас есть общий предел 20 выбранных черт, проверка уровня,
-  prerequisites, повторяемости и классовых особенностей Fighting Style/Spellcasting.
+- Упрощения среза 3 черт/ASI: Alert не реализует Initiative Swap; Skilled не
+  реализован из-за неполного каталога инструментов (названы только Thieves'
+  Tools, Herbalism Kit, Calligrapher's Supplies); Defense/Grappler/Magic
+  Initiate/Two-Weapon Fighting и эпические дары не имеют структурированных
+  эффектов; Savage Attacker и Great Weapon Fighting применяются только к
+  связанному с каталогом оружию (ручные строки атак и безоружный удар монаха
+  явно помечены `is_weapon=false` и их не получают); Savage Attacker хранит
+  признак использования только внутри одного хода `resolve_combat_turn` и не
+  влияет на урон заклинаний/монстров; `DamageRoll.applied_feats`/`alternate_amount`
+  добавлены опционально, старые события без них читаются.
 - Защита от перебора и DoS — базовая: лимит `/auth` и лимит тела запроса живут в памяти
   процесса и не разделяются между воркерами; chunked-тело без `Content-Length` не
   проверяется; `/docs` и `/openapi.json` открыты; регистрация отвечает `409` на занятый
@@ -1179,6 +1250,7 @@ legacy fallback профишнси), сохранение `catalog_item_id` пр
 | Уровни сложности, `decide_check`, режимы и контест | `backend/app/rules/checks.py`, `backend/app/services/dice.py`, `backend/tests/test_check_layer.py` |
 | Боевой движок: события, атака/урон/смерть/концентрация, состояния, отдых | `backend/app/rules/combat_events.py`, `backend/app/rules/combat.py`, `backend/app/rules/conditions.py`, `backend/app/rules/rests.py`, `backend/app/services/combat.py`, `backend/tests/test_combat_engine.py`, `backend/tests/test_combat_turn.py` |
 | Классовые ресурсы, длительности и transient-состояния | `backend/app/rules/class_resources.py`, `backend/app/rules/character_options.py`, `backend/app/services/conditions.py`, `backend/tests/test_character_sheet.py` |
+| Черты и ASI: эффекты, слоты, хват оружия, GWF/Archery/Savage | `backend/app/rules/feats.py`, `backend/app/rules/character_options.py`, `backend/app/rules/attacks.py`, `backend/app/rules/combat.py`, `backend/app/rules/intent.py`, `backend/app/services/combat.py`, `backend/tests/test_rules_catalog.py`, `backend/tests/test_combat_turn.py`, `backend/tests/test_combat_engine.py` |
 | Монстры: парсер, JSONL, импорт, поиск и API | `backend/app/scripts/parse_monsters.py`, `backend/app/scripts/import_monsters.py`, `backend/app/services/monsters.py`, `backend/app/schemas/monster.py`, `backend/tests/test_monsters.py` |
 | Состояние сцены и эффекты хода | `backend/app/services/scene_state.py`, `backend/app/models/campaign.py`, миграции `a9c4e7d2b3f5`, `b2f7d8a3c6e1` |
 | Политика контента и безопасный отказ | `backend/app/services/content_policy.py` |

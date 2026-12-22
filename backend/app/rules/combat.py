@@ -59,7 +59,14 @@ def roll_damage(
     expression: str,
     *,
     critical: bool = False,
+    die_minimum: int | None = None,
 ) -> DamageRoll:
+    if die_minimum is not None and (
+        not isinstance(die_minimum, int)
+        or isinstance(die_minimum, bool)
+        or die_minimum < 1
+    ):
+        raise CharacterRulesError("Некорректный минимум кости урона")
     count, sides, flat = parse_dice_expression(expression)
     if critical:
         count *= 2
@@ -70,6 +77,8 @@ def roll_damage(
             raise CharacterRulesError(
                 "Генератор броска вернул недопустимое значение"
             )
+        if die_minimum is not None and value < die_minimum:
+            value = min(die_minimum, sides)
         rolls.append(value)
     amount = sum(rolls) + flat
     return DamageRoll(
