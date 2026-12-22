@@ -369,6 +369,14 @@ prompt вдохновения учитывает это событие, но `in
 новых JSONB-полей/миграций нет; переброс Heroic Inspiration и Human
 Skillful/Versatile отложены.
 
+Пассивные сопротивления урону (ROADMAP §4.5 срез 8): `_apply_character_damage`
+читает серверный `data.passive_effects.resistances` (канонические типы вроде
+`Poison`) и делит подходящий `DamageRoll` пополам с округлением вниз один раз
+(вместе с яростью — без двойного деления) до временных хитов, концентрации и
+правил 0 хитов; нулевой effective-ролл не создаёт `DamageEvent`. Применяется
+только к урону по персонажу, не к существам; Dwarven Resilience против Poisoned,
+иммунитеты и сопротивления существ отложены.
+
 Известные пробелы: ручные Skilled (нет полного каталога инструментов), Defense,
 Grappler, Magic Initiate, Two-Weapon Fighting и эпические дары отложены и
 отклоняются как ручной выбор; фиксированная Magic Initiate от Acolyte/Sage
