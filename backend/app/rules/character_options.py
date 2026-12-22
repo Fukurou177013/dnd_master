@@ -428,10 +428,23 @@ def _validate_skills(
     return result
 
 
-def _derive_max_hp(level: int, hit_die: int, constitution_modifier: int) -> int:
+def _derive_max_hp(
+    level: int,
+    hit_die: int,
+    constitution_modifier: int,
+    *,
+    bonus_per_level: int = 0,
+) -> int:
     level_one = max(1, hit_die + constitution_modifier)
     per_level = max(1, hit_die // 2 + 1 + constitution_modifier)
-    return level_one + per_level * (level - 1)
+    return level_one + per_level * (level - 1) + bonus_per_level * level
+
+
+def _species_hp_bonus_per_level(species_props: dict[str, Any]) -> int:
+    traits = species_props.get("traits")
+    if isinstance(traits, list) and "Dwarven Toughness" in traits:
+        return 2
+    return 0
 
 
 def _canonical_ability_score_method(value: str) -> str:
@@ -1007,7 +1020,12 @@ def build_character_values(
 
     modifiers = {ability: ability_modifier(score) for ability, score in scores.items()}
     proficiency = proficiency_bonus(level)
-    max_hp = _derive_max_hp(level, class_props["hit_die"], modifiers["constitution"])
+    max_hp = _derive_max_hp(
+        level,
+        class_props["hit_die"],
+        modifiers["constitution"],
+        bonus_per_level=_species_hp_bonus_per_level(species_props),
+    )
     armor_class = 10 + modifiers["dexterity"]
 
     skill_modifiers = {}
