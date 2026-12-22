@@ -648,6 +648,85 @@ async def test_length_truncated_response_retries_with_larger_budget() -> None:
     assert transport.requests[1]["max_tokens"] == 1600
 
 
+async def test_empty_content_on_length_retries_with_larger_budget() -> None:
+    transport = _SequenceTransport(
+        [
+            _completion("", "length"),
+            _completion("Полный ответ мастера.", "stop"),
+        ]
+    )
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.55,
+            max_tokens=800,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == "Полный ответ мастера."
+    assert len(transport.requests) == 2
+    assert transport.requests[0]["max_tokens"] == 800
+    assert transport.requests[1]["max_tokens"] == 1600
+
+
+async def test_empty_content_retries_once() -> None:
+    transport = _SequenceTransport(
+        [
+            _completion("   ", "stop"),
+            _completion("Полный ответ мастера.", "stop"),
+        ]
+    )
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.55,
+            max_tokens=800,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == "Полный ответ мастера."
+    assert len(transport.requests) == 2
+    assert transport.requests[1]["max_tokens"] == 800
+
+
+async def test_empty_content_raises_after_retry() -> None:
+    transport = _SequenceTransport(
+        [
+            _completion("", "length"),
+            _completion("", "length"),
+        ]
+    )
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        with pytest.raises(ProviderUnavailableError, match="пустой"):
+            await OpenAIChatProvider().complete(
+                [ChatMessage(role="user", content="hi")],
+                temperature=0.55,
+                max_tokens=800,
+            )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert len(transport.requests) == 2
+    assert transport.requests[1]["max_tokens"] == 1600
+
+
 async def test_truncated_response_raises_after_retry() -> None:
     transport = _SequenceTransport(
         [
