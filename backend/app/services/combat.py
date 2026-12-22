@@ -4309,6 +4309,15 @@ async def _resolve_rest(
             death_saves_reset=True if death_saves_reset else None,
             resources_restored=long_resources_restored,
         )
+        if str(getattr(character, "species", "") or "") == "Human":
+            character.inspiration = True
+            rest_events.append(
+                AbilityEvent(
+                    actor=character.name,
+                    ability="resourceful",
+                    detail="героическое вдохновение получено",
+                )
+            )
         return CombatTurnResult(
             combat=CombatEvent(events=(event, *rest_events)).to_payload(),
             deferred_reason=None,

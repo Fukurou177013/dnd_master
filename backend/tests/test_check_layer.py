@@ -1779,6 +1779,8 @@ def test_canonical_gnome_has_gnomish_cunning_trait() -> None:
     rows = load_rules_file(RULES_FILE)
     gnome = next(row for row in rows if row.category == "species" and row.key == "Gnome")
     assert "Gnomish Cunning" in gnome.properties["traits"]
+    human = next(row for row in rows if row.category == "species" and row.key == "Human")
+    assert "Resourceful" in human.properties["traits"]
 
 
 async def test_gnomish_cunning_explicit_save_uses_two_dice_and_replays(

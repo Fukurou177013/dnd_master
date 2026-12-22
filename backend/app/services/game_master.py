@@ -268,6 +268,24 @@ _FEATURE_LABELS_RU = {
     "Sneak Attack": "Скрытая атака",
 }
 
+_ABILITY_LABELS_RU = {
+    "resourceful": "Находчивость",
+}
+
+
+def _has_resourceful_award(combat: dict[str, Any] | None) -> bool:
+    if not isinstance(combat, dict):
+        return False
+    events = combat.get("events")
+    if not isinstance(events, list):
+        return False
+    return any(
+        isinstance(event, dict)
+        and event.get("type") == "ability"
+        and event.get("ability") == "resourceful"
+        for event in events
+    )
+
 
 def _format_damage_roll(roll: dict[str, Any]) -> str:
     parts = [f"{roll.get('amount', 0)}"]
@@ -437,7 +455,9 @@ def _format_combat_event(event: dict[str, Any]) -> str:
         )
         return text
     if event_type == "ability":
-        text = f"Способность {event.get('ability')} ({event.get('actor')})"
+        ability_key = str(event.get("ability") or "")
+        ability_label = _ABILITY_LABELS_RU.get(ability_key, ability_key)
+        text = f"Способность {ability_label} ({event.get('actor')})"
         if event.get("target"):
             text += f" → {event.get('target')}"
         if event.get("detail"):
@@ -773,7 +793,7 @@ def _chat_messages(
         f"{_format_intent(intent_kind, intent_reason, combat)}\n\n"
         f"Результат проверки:\n{_format_roll(roll)}\n\n"
         f"Боевые события:\n{_format_combat(combat)}\n\n"
-        f"Вдохновение:\n{_format_inspiration(inspiration_awarded)}\n\n"
+        f"Вдохновение:\n{_format_inspiration(inspiration_awarded or _has_resourceful_award(combat))}\n\n"
         f"Фрагменты SRD:\n{_format_sources(chunks)}"
     )
     messages = [
@@ -1382,7 +1402,8 @@ async def run_turn(
         answer = SAFE_REDIRECT
         if inspiration_awarded:
             inspiration_awarded = False
-            character.inspiration = False
+            if not _has_resourceful_award(combat):
+                character.inspiration = False
             user_message.message_metadata = {
                 **user_message.message_metadata,
                 "inspiration_awarded": False,
