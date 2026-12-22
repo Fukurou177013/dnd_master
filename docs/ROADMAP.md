@@ -76,9 +76,12 @@ implementation-планом конкретной задачи (это файлы
 - слоты заклинаний «класс + уровень» есть (`data.spell_slots` из
   `spell_slot_table`) и восстанавливаются на отдыхе; классовые ресурсы
   (`data.class_resources` из `resource_table`) реализованы для восьми
-  ресурсных ключей с восстановлением на отдыхах; механика черт и ASI
-  реализована для явно поддержанных эффектов (ASI, Alert, Archery, Great
-  Weapon Fighting, Savage Attacker), остальные черты остаются отложенными;
+  расходуемых ключей с восстановлением на отдыхах плюс информационные
+  `martial_arts` и `sneak_attack`; механика черт и ASI реализована для явно
+  поддержанных эффектов (ASI, Alert, Archery, Great Weapon Fighting, Savage
+  Attacker), остальные черты остаются отложенными; Sneak Attack плута работает
+  автоматически при попадании с преимуществом настоящим оружием каталога
+  (Finesse или Ranged), путь через союзника в 5 футах отложен;
 - Magic Items A–Z, мультиклассирование и эпические дары отложены.
 
 ## 4. Следующее крупное направление: движок правил
@@ -239,9 +242,19 @@ implementation-планом конкретной задачи (это файлы
   `alternate_amount`); хват оружия («одной рукой»/«двумя руками», противоречие —
   ambiguous), Versatile-кость из каталога, отложенный ручной выбор Skilled,
   Defense, Grappler, Magic Initiate, Two-Weapon Fighting и эпических даров.
+- Срез 4 «Sneak Attack плута» — сделано (2026-12-22): каноническая прогрессия
+  `1d6`–`10d6` из колонки `Sneak Attack` таблицы `Rogue Features` в
+  `data.class_resources.sneak_attack` (`{"dice": "Nd6"}` без total/remaining,
+  ленивое дополнение legacy Rogue без потери остатков других ресурсов);
+  автоматический дополнительный урон один раз за ход при попадании с итоговым
+  преимуществом настоящим оружием каталога (Finesse или Ranged), крит удваивает
+  кости, тип урона как у оружия; отдельный `DamageRoll` с
+  `feature: "Sneak Attack"`, prompt и карточка показывают «Скрытая атака»;
+  Savage Attacker/GWF/ярость не изменяют кости способности; путь через союзника
+  в 5 футах от цели, Steady Aim, реакции и Extra Attack отложены.
 - Остальные ресурсы классов: Eldritch Invocations, подклассовые способности,
-  Sneak Attack Rogue, Wild Shape Druid, Favored Enemy Ranger, Action Surge —
-  арбитрские/отложены (в `data.class_resources` их нет).
+  Wild Shape Druid, Favored Enemy Ranger, Action Surge — арбитрские/отложены
+  (в `data.class_resources` их нет).
 - Подклассовые особенности, условия получения и перезарядка на отдыхе.
 - Известные/подготовленные заклинания, ритуалы; слоты заклинаний «класс + уровень»
   уже есть (`spell_slot_table` + `data.spell_slots` с расходом при касте и

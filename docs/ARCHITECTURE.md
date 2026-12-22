@@ -191,6 +191,18 @@ OPENCODE_GO_POLICY.md      политика провайдера
       попытку; `DamageRoll` хранит опциональные `applied_feats` и
       `alternate_amount` (старые события без них читаются), а промпт и карточка
       показывают выбранный/отброшенный итог и русские названия черт.
+      Sneak Attack плута применяется из `data.class_resources.sneak_attack`
+      (прогрессия `Nd6` из колонки `Sneak Attack` таблицы `Rogue Features`;
+      информационная запись без `total/remaining`, legacy Rogue дополняется
+      лениво): один раз за ход (`_TurnAttackState.sneak_attack_used`) при
+      попадании с итоговым `mode="advantage"` настоящим оружием каталога
+      (`is_weapon=True`) с `ranged=True` или trait `Finesse`; ручные атаки,
+      заклинания и безоружный удар исключены, `hidden_total` и текст о союзнике
+      преимущество не дают. Дополнительный урон — отдельный `DamageRoll` с
+      `feature="Sneak Attack"` и типом оружия, крит удваивает его кости;
+      Savage Attacker/GWF не перебрасывают и не меняют кости способности,
+      бонус ярости добавляется отдельным плоским роллом; промпт и карточка
+      показывают «особенность: Скрытая атака».
       Атака оружием или заклинанием с `requires_attack_roll` бросает d20 против AC
       цели, 20 — автоматическое попадание и критическое удвоение костей урона, 1 —
       автоматический промах; заговор масштабирует кости по уровню персонажа
@@ -663,8 +675,8 @@ Endpoint не вызывает embeddings.
    `resource_table`: `{rages: {total, remaining, damage_bonus},
    bardic_inspiration: {total, remaining, die}, channel_divinity, second_wind,
    focus_points, lay_on_hands, sorcery_points, magical_cunning: {total, remaining},
-   martial_arts: {die}}`; Rogue/Druid/Ranger/Wizard — пустой словарь,
-   отложенные ресурсы не моделируются), transient-ключи `data.rage`
+   martial_arts: {die}, sneak_attack: {dice}}`; Druid/Ranger/Wizard — пустой
+   словарь, отложенные ресурсы не моделируются), transient-ключи `data.rage`
    (`{rounds_left, damage_bonus, attacked, damaged}` или `null`) и `data.dodge`
    (`{until: "start_of_next_turn", round}` или `null`), `data.death_saves` (`{successes, failures, stable, dead}`) и
    `data.concentration` (`{catalog_item_id, name}` или `null`) — в `data`
@@ -1196,10 +1208,12 @@ Bardic Inspiration при росте total от ASI, `422` на отложенн
   бросается в конце раунда, а не их хода; Bardic Inspiration/Channel Divinity
   применяются к персонажу без расхода кубика воздействия на союзников;
   Lay on Hands и лечение Divine Spark — только себя (названное существо —
-  deferred). Отложенные ресурсы: Rogue Sneak Attack,
-  Druid Wild Shape, Ranger Favored Enemy, Fighter Action Surge, Eldritch
-  Invocations, подклассовые особенности, а также неклассовые способности —
-  арбитрские, в `data.class_resources` их нет.
+  deferred). Отложенные ресурсы: Druid Wild Shape, Ranger Favored Enemy,
+  Fighter Action Surge, Eldritch Invocations, подклассовые особенности, а также
+  неклассовые способности — арбитрские, в `data.class_resources` их нет.
+  Упрощения Sneak Attack: реализован только триггер преимуществом; союзник в
+  5 футах от цели, позиции/дистанции, Steady Aim, реакции и Extra Attack не
+  моделируются.
 - Прочие известные упрощения (проверено общим review): выбор классовых навыков
   валидируется как «не больше `skill_count`» (меньше — допустимо), стартовое
   снаряжение берётся только вариантом A; парсер заклинаний не извлекает урон у
@@ -1219,7 +1233,9 @@ Bardic Inspiration при росте total от ASI, `422` на отложенн
   Swap), Archery, Great Weapon Fighting и Savage Attacker; остальные ручные
   черты (Skilled, Defense, Grappler, Magic Initiate, Two-Weapon Fighting,
   эпические дары) отклоняются как отложенные, а фиксированная Magic Initiate
-  предыстории Acolyte/Sage работает только как фон. Арбитр вдохновения
+  предыстории Acolyte/Sage работает только как фон. Sneak Attack плута
+  (ROADMAP §4.5 срез 4) работает при преимуществе настоящим оружием каталога
+  (Finesse/Ranged), путь через союзника в 5 футах отложен. Арбитр вдохновения
   по-прежнему не получает контекста персонажа.
   Порядок крупных фаз и границы этого направления — в `docs/ROADMAP.md`.
 - Упрощения среза 3 черт/ASI: Alert не реализует Initiative Swap; Skilled не

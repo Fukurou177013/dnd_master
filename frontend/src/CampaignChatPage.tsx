@@ -126,6 +126,10 @@ const FEAT_LABELS: Record<string, string> = {
   "Savage Attacker": "Беспощадный атакующий",
 };
 
+const FEATURE_LABELS: Record<string, string> = {
+  "Sneak Attack": "Скрытая атака",
+};
+
 function damageRollText(roll: CombatEvent["damage"]): string {
   return (roll ?? [])
     .map((entry) => {
@@ -151,6 +155,11 @@ function damageRollText(roll: CombatEvent["damage"]): string {
         entry.alternate_amount !== undefined
       ) {
         parts.push(`выбран ${entry.amount}, отброшен ${entry.alternate_amount}`);
+      }
+      if (entry.feature) {
+        parts.push(
+          `особенность: ${FEATURE_LABELS[entry.feature] ?? entry.feature}`,
+        );
       }
       return parts.join(" ");
     })

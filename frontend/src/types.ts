@@ -237,6 +237,7 @@ export interface ClassResourcesState {
   sorcery_points?: ClassResourceEntry;
   magical_cunning?: ClassResourceEntry;
   martial_arts?: { die: string };
+  sneak_attack?: { dice: string };
   [key: string]: unknown;
 }
 
@@ -533,6 +534,7 @@ export interface CombatDamageRoll {
   critical: boolean;
   applied_feats?: string[];
   alternate_amount?: number | null;
+  feature?: string | null;
 }
 
 export interface CombatEvent {

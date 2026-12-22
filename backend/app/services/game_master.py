@@ -264,6 +264,10 @@ _FEAT_LABELS_RU = {
     "Savage Attacker": "Беспощадный атакующий",
 }
 
+_FEATURE_LABELS_RU = {
+    "Sneak Attack": "Скрытая атака",
+}
+
 
 def _format_damage_roll(roll: dict[str, Any]) -> str:
     parts = [f"{roll.get('amount', 0)}"]
@@ -290,6 +294,11 @@ def _format_damage_roll(roll: dict[str, Any]) -> str:
     ):
         parts.append(
             f"выбран {roll.get('amount', 0)}, отброшен {alternate_amount}"
+        )
+    feature = roll.get("feature")
+    if isinstance(feature, str) and feature:
+        parts.append(
+            f"особенность: {_FEATURE_LABELS_RU.get(feature, feature)}"
         )
     return " ".join(parts)
 
