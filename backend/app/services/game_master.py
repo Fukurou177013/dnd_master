@@ -155,6 +155,50 @@ _UNTRANSLATED_TERMS_RE = re.compile(
     r"\b(?:pact|patron|warlock)\b|\bпатрон\w*",
     re.IGNORECASE,
 )
+_MIXED_SCRIPT_RE = re.compile(
+    r"(?:[A-Za-z]+[А-Яа-яЁё]+|[А-Яа-яЁё]+[A-Za-z]+)"
+)
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]+")
+_CYRILLIC_LETTER_RE = re.compile(r"[А-Яа-яЁё]")
+_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+_ENGLISH_STOPWORDS = frozenset(
+    {
+        "the",
+        "you",
+        "your",
+        "this",
+        "that",
+        "what",
+        "how",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "she",
+        "they",
+        "them",
+        "their",
+        "there",
+        "here",
+        "will",
+        "would",
+        "could",
+        "should",
+        "when",
+        "where",
+        "who",
+        "why",
+        "just",
+        "very",
+        "wait",
+        "please",
+        "sorry",
+        "hello",
+        "yes",
+    }
+)
 
 CONTENT_POLICY_PROMPT = """Допустимы мрачное взрослое фэнтези, уместная грубая лексика,
 повествовательное насилие и конфликты между вымышленными группами.
@@ -165,16 +209,21 @@ CONTENT_POLICY_PROMPT = """Допустимы мрачное взрослое ф
 При запрещённом сюжете кратко и безопасно перенаправь игрока, не развивая его."""
 
 LANGUAGE_RULES = """Пиши только по-русски. Латиница допустима только в канонических
-названиях заклинаний и предметов SRD. Переводи классы, роли, состояния и термины:
+названиях заклинаний и предметов SRD. Никогда не переходи на английский и не
+вставляй английские слова, обрывки слов или латинские буквы внутрь русских слов.
+Не повторяй фразы, предложения и абзацы. Переводи классы, роли, состояния и термины:
 Warlock — колдун, patron — покровитель, pact — договор, Pact Magic — магия договора.
 Не используй «патрон» и не дублируй термин переводом и оригиналом: один термин —
 один русский вариант во всём ответе."""
 
 TERMINOLOGY_REMINDER = (
-    "Предыдущий ответ оставил английские термины или кальку «патрон». "
-    "Перепиши ответ по-русски: Warlock — колдун, patron — покровитель, "
-    "pact — договор, Pact Magic — магия договора. Не используй «патрон» "
-    "и не дублируй термин переводом и оригиналом."
+    "Предыдущий ответ нарушил языковые правила: в нём есть английские термины, "
+    "латинские фрагменты, обрывки внутри русских слов или калька «патрон». "
+    "Перепиши ответ полностью по-русски: Warlock — колдун, patron — покровитель, "
+    "pact — договор, Pact Magic — магия договора. Латиница допустима только в "
+    "канонических названиях заклинаний и предметов SRD. Не вставляй английские "
+    "слова и латинские буквы в русские слова, не повторяй фразы. Не используй "
+    "«патрон» и не дублируй термин переводом и оригиналом."
 )
 
 SYSTEM_PROMPT = f"""Ты — ведущий настольной ролевой игры D&D 5e (SRD 5.2.1).
@@ -822,7 +871,7 @@ def _chat_messages(
         if message.role == "user":
             pending_user = ChatMessage(role="user", content=content)
             continue
-        if _is_degenerate(content, "stop"):
+        if not _is_usable_assistant_reply(content):
             continue
         if pending_user is not None:
             messages.append(pending_user)
@@ -870,9 +919,9 @@ async def generate_intro_scene(
         max_tokens=max_tokens,
     )
     scene = raw.strip()
-    if _has_untranslated_terms(scene):
+    if _has_language_problems(scene):
         logger.warning(
-            "Вступительная сцена содержала непереведённые термины, повторяю запрос"
+            "Вступительная сцена нарушила языковые правила, повторяю запрос"
         )
         corrected = [
             ChatMessage(
@@ -887,11 +936,12 @@ async def generate_intro_scene(
             corrected,
             temperature=settings.llm_temperature,
             max_tokens=max_tokens,
+            frequency_penalty=0.0,
         )
         scene = raw.strip()
-        if _has_untranslated_terms(scene):
+        if _has_language_problems(scene):
             raise ProviderUnavailableError(
-                "Мастер не смог начать кампанию: ответ не прошёл проверку терминов"
+                "Мастер не смог начать кампанию: ответ не прошёл языковую проверку"
             )
     if len(scene) < INTRO_MIN_LENGTH:
         raise ProviderUnavailableError(
@@ -927,6 +977,7 @@ async def _summarize(
         ],
         temperature=0.2,
         max_tokens=1500,
+        frequency_penalty=0.0,
     )
     parsed = extract_json_object(raw)
     return CampaignSummary.model_validate(parsed).model_dump()
@@ -934,6 +985,50 @@ async def _summarize(
 
 def _has_untranslated_terms(content: str) -> bool:
     return _UNTRANSLATED_TERMS_RE.search(content) is not None
+
+
+def _is_capitalized_latin(token: str) -> bool:
+    return (
+        token[0].isupper()
+        and _LATIN_WORD_RE.fullmatch(token) is not None
+    )
+
+
+def _has_language_corruption(content: str) -> bool:
+    if _MIXED_SCRIPT_RE.search(content):
+        return True
+    latin_letters = len(_LATIN_LETTER_RE.findall(content))
+    cyrillic_letters = len(_CYRILLIC_LETTER_RE.findall(content))
+    if latin_letters >= 20 and latin_letters > cyrillic_letters * 2:
+        return True
+    tokens = re.findall(r"[A-Za-zА-Яа-яЁё]+", content)
+    for index, token in enumerate(tokens):
+        if _LATIN_WORD_RE.fullmatch(token) is None:
+            continue
+        if len(token) < 3:
+            continue
+        is_lower = token.islower()
+        if is_lower:
+            previous = tokens[index - 1] if index > 0 else ""
+            following = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if _is_capitalized_latin(previous) and _is_capitalized_latin(
+                following
+            ):
+                continue
+            return True
+        if token.casefold() in _ENGLISH_STOPWORDS:
+            return True
+    return False
+
+
+def _has_language_problems(content: str) -> bool:
+    return _has_untranslated_terms(content) or _has_language_corruption(content)
+
+
+def _is_usable_assistant_reply(content: str) -> bool:
+    return not _is_degenerate(content, "stop") and not _has_language_problems(
+        content
+    )
 
 
 def _has_fabricated_mechanics(
@@ -979,14 +1074,14 @@ async def _complete_master(
         max_tokens=max_tokens,
     )
     fabricated = _has_fabricated_mechanics(answer, roll, combat)
-    untranslated = _has_untranslated_terms(answer)
-    if not fabricated and not untranslated:
+    language_bad = _has_language_problems(answer)
+    if not fabricated and not language_bad:
         return answer
     logger.warning(
         "Ответ мастера требует повтора: fabricated_mechanics=%s "
-        "untranslated_terms=%s",
+        "language_problems=%s",
         fabricated,
-        untranslated,
+        language_bad,
     )
     reminders: list[str] = []
     if fabricated:
@@ -995,7 +1090,7 @@ async def _complete_master(
             "механики: не называй d20, DC, AC, инициативу, урон, попадание или "
             "промах, если сервер не передал результат. Опиши только действие и сцену."
         )
-    if untranslated:
+    if language_bad:
         reminders.append(TERMINOLOGY_REMINDER)
     corrected_prompt = [
         ChatMessage(
@@ -1008,10 +1103,11 @@ async def _complete_master(
         corrected_prompt,
         temperature=min(settings.llm_temperature + 0.2, 1.0),
         max_tokens=max_tokens,
+        frequency_penalty=0.0,
     )
     if _has_fabricated_mechanics(
         answer, roll, combat
-    ) or _has_untranslated_terms(answer):
+    ) or _has_language_problems(answer):
         raise ProviderUnavailableError(
             "Мастер дал сбойный ответ, попробуйте ещё раз"
         )
@@ -1242,6 +1338,10 @@ async def _update_campaign_summary(
                 message
                 for message in history
                 if not message.message_metadata.get("policy_blocked")
+                and (
+                    message.role != "assistant"
+                    or _is_usable_assistant_reply(message.content)
+                )
             ]
             await db.commit()
             summary = await _summarize(chat, current_summary, history)

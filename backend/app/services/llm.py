@@ -167,6 +167,7 @@ def _has_repeated_ngram(
     *,
     size: int,
     min_repeats: int,
+    min_chars: int = 0,
 ) -> bool:
     if len(tokens) < size * min_repeats:
         return False
@@ -174,7 +175,10 @@ def _has_repeated_ngram(
         tuple(tokens[index : index + size])
         for index in range(len(tokens) - size + 1)
     )
-    return any(count >= min_repeats for count in counts.values())
+    return any(
+        count >= min_repeats and sum(len(token) for token in gram) >= min_chars
+        for gram, count in counts.items()
+    )
 
 
 def _is_degenerate(content: str, finish_reason: str | None) -> bool:
@@ -214,7 +218,11 @@ def _is_degenerate(content: str, finish_reason: str | None) -> bool:
     ):
         return True
     words = _WORD_RE.findall(content.casefold())
-    return _has_repeated_ngram(words, size=10, min_repeats=2)
+    return _has_repeated_ngram(
+        words, size=10, min_repeats=2
+    ) or _has_repeated_ngram(
+        words, size=4, min_repeats=2, min_chars=25
+    )
 
 
 @dataclass(frozen=True)
@@ -231,6 +239,7 @@ class ChatProvider(Protocol):
         temperature: float,
         max_tokens: int,
         timeout: float | None = None,
+        frequency_penalty: float | None = None,
     ) -> str: ...
 
 
@@ -249,6 +258,7 @@ class OpenAIChatProvider:
         temperature: float,
         max_tokens: int,
         timeout: float | None = None,
+        frequency_penalty: float | None = None,
     ) -> str:
         if not settings.llm_api_key:
             raise ProviderUnavailableError("LLM-провайдер не настроен")
@@ -257,6 +267,11 @@ class OpenAIChatProvider:
         if timeout is not None:
             request_kwargs["timeout"] = timeout
 
+        base_penalty = (
+            settings.llm_frequency_penalty
+            if frequency_penalty is None
+            else frequency_penalty
+        )
         attempts = 2
         attempt_max_tokens = max_tokens
         for attempt in range(attempts):
@@ -271,8 +286,8 @@ class OpenAIChatProvider:
             }
             if settings.llm_disable_thinking:
                 payload["thinking"] = {"type": "disabled"}
-            if settings.llm_frequency_penalty:
-                payload["frequency_penalty"] = settings.llm_frequency_penalty
+            if base_penalty and attempt == 0:
+                payload["frequency_penalty"] = base_penalty
             if attempt:
                 payload["temperature"] = min(temperature + 0.2, 1.0)
 

@@ -250,7 +250,33 @@ async def test_degenerate_repetition_is_retried(
     assert len(transport.requests) == 2
     assert transport.requests[0]["frequency_penalty"] == 0.4
     assert transport.requests[0]["temperature"] == 0.5
+    assert "frequency_penalty" not in transport.requests[1]
     assert transport.requests[1]["temperature"] == 0.7
+
+
+async def test_explicit_zero_frequency_penalty_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "llm_frequency_penalty", 0.4)
+    transport = _SequenceTransport([_completion("Чистый ответ мастера.")])
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.5,
+            max_tokens=800,
+            frequency_penalty=0.0,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == "Чистый ответ мастера."
+    assert len(transport.requests) == 1
+    assert "frequency_penalty" not in transport.requests[0]
 
 
 async def test_replacement_character_is_retried() -> None:
@@ -388,6 +414,22 @@ def test_duplicated_footer_line_is_degenerate() -> None:
         "Багор — это длинный шест с крюком.\n\n"
         "**Твоё действие?****\n\n"
         "**Твоё действие?**"
+    )
+    assert _is_degenerate(answer, "stop") is True
+
+
+def test_repeated_phrase_loop_inside_sentence_is_degenerate() -> None:
+    answer = (
+        "Ты обыскиваешь сторожку. Снаружи раз обыск сторожки продолжается "
+        "обыск сторожки продолжается обыск сторожки продолжается обыск."
+    )
+    assert _is_degenerate(answer, "stop") is True
+
+
+def test_repeated_short_sentence_loop_is_degenerate() -> None:
+    answer = (
+        "Голос сказал: «Двенадцать лет солдатской службы... "
+        "Двенадцать лет солдатской службы...»"
     )
     assert _is_degenerate(answer, "stop") is True
 
