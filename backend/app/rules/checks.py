@@ -42,6 +42,21 @@ DIFFICULTY_LABELS_RU: dict[str, str] = {
 
 CHECK_MODES = ("normal", "advantage", "disadvantage")
 
+GNOMISH_CUNNING_ABILITIES = frozenset({
+    "intelligence",
+    "wisdom",
+    "charisma",
+})
+
+
+def has_gnomish_cunning_save(species: Any, ability: str) -> bool:
+    return (
+        isinstance(species, str)
+        and species == "Gnome"
+        and isinstance(ability, str)
+        and ability in GNOMISH_CUNNING_ABILITIES
+    )
+
 SKILL_LABELS_RU: dict[str, str] = {
     "Acrobatics": "Акробатика",
     "Animal Handling": "Уход за животными",
@@ -498,6 +513,7 @@ def decide_check(
     condition_flags: dict[str, Any] | None = None,
     raging: bool = False,
     dodging: bool = False,
+    species: str | None = None,
 ) -> CheckDecision | None:
     if intent.kind != "check":
         return None
@@ -623,6 +639,9 @@ def decide_check(
         advantage_sources.append("condition")
     elif condition_mode == "disadvantage":
         disadvantage_sources.append("condition")
+
+    if kind == "saving_throw" and has_gnomish_cunning_save(species, ability):
+        advantage_sources.append("gnomish_cunning")
 
     if raging and ability == "strength":
         advantage_sources.append("rage")

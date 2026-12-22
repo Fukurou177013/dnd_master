@@ -259,6 +259,14 @@ implementation-планом конкретной задачи (это файлы
   ограничивается при снижении; без новых полей API/JSONB, миграций и backfill
   (старые Dwarf обновляются при следующем `PATCH`). Dwarven Resilience и
   Stonecunning отложены.
+- Срез 6 «Gnomish Cunning» — сделано (2026-12-22): Gnome получает преимущество
+  на спасброски Intelligence/Wisdom/Charisma в явных спасбросках (`decide_check`
+  с `species=character.species`, `mode_source="gnomish_cunning"`), save-действиях
+  монстров и спасбросках персонажа с длительностью `save_ends`; помеха отменяет
+  преимущество в `normal`, спасброски существ/физические/смертельные/концентрация
+  и проверки не затрагиваются; боевой `SaveEvent` по-прежнему хранит один
+  выбранный d20; новых полей API/JSONB и backfill нет. Gnomish Lineage и
+  остальные видовые особенности отложены.
 - Остальные ресурсы классов: Eldritch Invocations, подклассовые способности,
   Wild Shape Druid, Favored Enemy Ranger, Action Surge — арбитрские/отложены
   (в `data.class_resources` их нет).

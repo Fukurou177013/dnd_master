@@ -15,10 +15,13 @@ from app.rules.checks import (
     DIFFICULTY_CLASSES,
     CheckDecision,
     decide_check,
+    has_gnomish_cunning_save,
     normalize_scene_state,
     passive_value,
 )
 from app.rules.intent import TurnIntent, detect_turn_intent
+from app.rules.rules_catalog import RULES_FILE
+from app.scripts.parse_rules import load_rules_file
 from app.services.campaigns import list_messages
 from app.services.dice import resolve_check, resolve_contest
 from app.services.game_master import _format_roll
@@ -1655,3 +1658,170 @@ def test_scene_state_validates_creature_condition_durations() -> None:
         "duration": {"kind": "rounds", "rounds": 10},
         "applied_sequence": None,
     }
+
+
+def _save_intent(ability: str) -> TurnIntent:
+    from app.rules.intent import ABILITY_CATEGORIES
+
+    return TurnIntent(
+        kind="check",
+        ability=ability,
+        category=ABILITY_CATEGORIES[ability],
+        check_key=f"save:{ability}",
+    )
+
+
+@pytest.mark.parametrize("ability", ["intelligence", "wisdom", "charisma"])
+def test_gnomish_cunning_grants_advantage_on_mental_saves(
+    ability: str,
+) -> None:
+    decision = decide_check(
+        _save_intent(ability),
+        default_scene_state(),
+        {},
+        species="Gnome",
+    )
+    assert decision is not None
+    assert decision.mode == "advantage"
+    assert decision.mode_source == "gnomish_cunning"
+    assert has_gnomish_cunning_save("Gnome", ability) is True
+
+
+@pytest.mark.parametrize("ability", ["strength", "dexterity", "constitution"])
+def test_gnomish_cunning_does_not_affect_physical_saves(ability: str) -> None:
+    decision = decide_check(
+        _save_intent(ability),
+        default_scene_state(),
+        {},
+        species="Gnome",
+    )
+    assert decision is not None
+    assert decision.mode == "normal"
+    assert decision.mode_source is None
+
+
+@pytest.mark.parametrize("ability", ["intelligence", "wisdom", "charisma"])
+def test_gnomish_cunning_requires_gnome_and_saving_throw(ability: str) -> None:
+    non_gnome = decide_check(
+        _save_intent(ability),
+        default_scene_state(),
+        {},
+        species="Elf",
+    )
+    assert non_gnome is not None
+    assert non_gnome.mode == "normal"
+    assert non_gnome.mode_source is None
+    check = TurnIntent(
+        kind="check",
+        ability=ability,
+        category="investigative",
+        check_key=f"ability:{ability}",
+    )
+    plain_check = decide_check(check, default_scene_state(), {}, species="Gnome")
+    assert plain_check is not None
+    assert plain_check.mode == "normal"
+    assert plain_check.mode_source is None
+    skill = TurnIntent(
+        kind="check",
+        ability="intelligence",
+        skill="Arcana",
+        category="investigative",
+        check_key="skill:Arcana",
+    )
+    skill_decision = decide_check(
+        skill, default_scene_state(), {}, species="Gnome"
+    )
+    assert skill_decision is not None
+    assert skill_decision.mode == "normal"
+    assert skill_decision.mode_source is None
+    unknown = decide_check(
+        _save_intent(ability),
+        default_scene_state(),
+        {},
+        species=None,
+    )
+    assert unknown is not None
+    assert unknown.mode == "normal"
+
+
+def test_gnomish_cunning_cancels_with_disadvantage_and_stacks_once() -> None:
+    cancelled = decide_check(
+        _save_intent("wisdom"),
+        {"dc_overrides": {"save:wisdom": {"mode": "disadvantage"}}},
+        {},
+        species="Gnome",
+    )
+    assert cancelled is not None
+    assert cancelled.mode == "normal"
+    assert cancelled.mode_source == "cancelled"
+
+    stacked = decide_check(
+        _save_intent("wisdom"),
+        {"dc_overrides": {"save:wisdom": {"mode": "advantage"}}},
+        {},
+        species="Gnome",
+    )
+    assert stacked is not None
+    assert stacked.mode == "advantage"
+    assert stacked.mode_source == "scene"
+
+    penalized = decide_check(
+        _save_intent("wisdom"),
+        {"dc_overrides": {"save:wisdom": {"mode": "disadvantage"}}},
+        {},
+        species="Elf",
+    )
+    assert penalized is not None
+    assert penalized.mode == "disadvantage"
+
+
+def test_canonical_gnome_has_gnomish_cunning_trait() -> None:
+    rows = load_rules_file(RULES_FILE)
+    gnome = next(row for row in rows if row.category == "species" and row.key == "Gnome")
+    assert "Gnomish Cunning" in gnome.properties["traits"]
+
+
+async def test_gnomish_cunning_explicit_save_uses_two_dice_and_replays(
+    client,
+    roll_generator,
+) -> None:
+    await register_and_login(client, "gnome-save@example.com")
+    payload = character_payload()
+    payload["species"] = "Gnome"
+    created = await client.post("/api/v1/characters", json=payload)
+    assert created.status_code == 201, created.text
+    character_id = created.json()["id"]
+    campaign = await client.post(
+        "/api/v1/campaigns",
+        json={"name": "Gnome Trial", "character_id": character_id},
+    )
+    assert campaign.status_code == 201, campaign.text
+    campaign_id = campaign.json()["id"]
+
+    roll_generator.d20_sequence = [4, 17]
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я бросаю спасбросок мудрости.",
+            "client_message_id": "gnome-save-turn",
+        },
+    )
+    assert response.status_code == 200, response.text
+    roll = response.json()["assistant_message"]["roll"]
+    assert roll["kind"] == "saving_throw"
+    assert roll["ability"] == "wisdom"
+    assert roll["mode"] == "advantage"
+    assert roll["mode_source"] == "gnomish_cunning"
+    assert roll["dice"] == [4, 17]
+    calls_after = roll_generator.calls
+
+    replay = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я бросаю спасбросок мудрости.",
+            "client_message_id": "gnome-save-turn",
+        },
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["assistant_message"]["roll"] == roll
+    assert roll_generator.calls == calls_after

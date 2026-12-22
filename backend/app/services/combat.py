@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import CharacterCondition, MonsterStatblock
 from app.rules.attacks import derive_attacks
 from app.rules.character_options import CharacterRulesError
+from app.rules.checks import has_gnomish_cunning_save
 from app.rules.class_resources import (
     SORCERY_SLOT_COST,
     SORCERY_SLOT_MAX_LEVEL,
@@ -913,6 +914,20 @@ async def _remove_character_conditions_by_kind(
             await db.delete(row)
 
 
+def _with_gnomish_cunning_save(
+    species: Any,
+    ability: str,
+    current_mode: str | None,
+) -> str | None:
+    if not has_gnomish_cunning_save(species, ability):
+        return current_mode
+    if current_mode in (None, "advantage"):
+        return "advantage"
+    if current_mode in ("disadvantage", "normal"):
+        return "normal"
+    return current_mode
+
+
 async def _tick_condition_durations(
     db: AsyncSession,
     character: Any,
@@ -939,7 +954,7 @@ async def _tick_condition_durations(
     modifiers = data.get("ability_modifiers") or {}
     for key in save_ends_keys:
         duration = active[key]["duration"]
-        ability = str(duration.get("ability") or "constitution")
+        ability = str(duration.get("ability") or "constitution").casefold()
         dc = int(duration.get("dc") or 10)
         stored = saves.get(ability)
         modifier = (
@@ -947,7 +962,19 @@ async def _tick_condition_durations(
             if isinstance(stored, int) and not isinstance(stored, bool)
             else int(modifiers.get(ability, 0))
         )
-        d20 = generator.roll_d20()
+        save_mode = _with_gnomish_cunning_save(
+            getattr(character, "species", None), ability, None
+        )
+        if save_mode == "advantage":
+            first = generator.roll_d20()
+            second = generator.roll_d20()
+            d20 = max(first, second)
+        elif save_mode == "disadvantage":
+            first = generator.roll_d20()
+            second = generator.roll_d20()
+            d20 = min(first, second)
+        else:
+            d20 = generator.roll_d20()
         success = d20 + modifier >= dc
         events.append(
             SaveEvent(
@@ -1342,7 +1369,11 @@ async def _monster_save_action(
     exhaustion_penalty = int(flags.get("d20_penalty", 0))
     modifier = _character_save_modifier(character, ability) - exhaustion_penalty
     auto_fail = save_auto_fail(flags, ability)
-    save_mode = condition_roll_mode(flags, kind="save", ability=ability)
+    save_mode = _with_gnomish_cunning_save(
+        getattr(character, "species", None),
+        ability,
+        condition_roll_mode(flags, kind="save", ability=ability),
+    )
     if save_mode in ("advantage", "disadvantage"):
         first = generator.roll_d20()
         second = generator.roll_d20()

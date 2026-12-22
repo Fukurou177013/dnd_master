@@ -1064,6 +1064,7 @@ async def _ensure_user_message(
                 condition_flags=condition_flags,
                 raging=raging,
                 dodging=dodging,
+                species=getattr(character, "species", None),
             )
             if decision is not None:
                 roll = resolve_check(

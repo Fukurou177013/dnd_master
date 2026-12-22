@@ -19,6 +19,10 @@ from app.scripts.import_catalog import load_catalog
 from app.scripts.import_monsters import load_monsters
 from app.scripts.parse_catalog import CatalogRow
 from app.scripts.parse_monsters import MONSTERS_FILE, load_monsters_file
+from app.services.combat import (
+    _monster_save_action,
+    _tick_condition_durations,
+)
 from app.services.game_master import _has_fabricated_mechanics
 from tests.fakes import FixedRollGenerator
 
@@ -5384,3 +5388,177 @@ async def test_dwarf_long_rest_restores_to_updated_max_hp(
     character = await get_character_row(db_session, character_id)
     assert character.max_hp == 23
     assert character.current_hp == 23
+
+
+async def test_gnomish_cunning_applies_to_monster_save_action(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    gnome_id, gnome_campaign = await setup_campaign(
+        client, "gnome-monster@example.com", species="Gnome"
+    )
+    gnome = await get_character_row(db_session, gnome_id)
+    action = {"name": "Mind Probe", "ability": "wisdom", "dc": 10}
+
+    events: list = []
+    roll_generator.d20_sequence = [4, 17]
+    await _monster_save_action(
+        db_session,
+        gnome,
+        campaign_id=UUID(str(gnome_campaign)),
+        creature={"name": "Сфинкс"},
+        action=action,
+        generator=roll_generator,
+        events=events,
+        character_flags={},
+        effects={},
+    )
+    assert events[0].d20 == 17
+    assert events[0].success is True
+    assert roll_generator.d20_sequence == []
+
+    events = []
+    roll_generator.d20_sequence = [8]
+    await _monster_save_action(
+        db_session,
+        gnome,
+        campaign_id=UUID(str(gnome_campaign)),
+        creature={"name": "Сфинкс"},
+        action=action,
+        generator=roll_generator,
+        events=events,
+        character_flags={"disadvantage_on": ["saves_wisdom"]},
+        effects={},
+    )
+    assert events[0].d20 == 8
+    assert roll_generator.d20_sequence == []
+
+    events = []
+    roll_generator.d20_sequence = [9]
+    await _monster_save_action(
+        db_session,
+        gnome,
+        campaign_id=UUID(str(gnome_campaign)),
+        creature={"name": "Сфинкс"},
+        action={"name": "Venom", "ability": "constitution", "dc": 10},
+        generator=roll_generator,
+        events=events,
+        character_flags={},
+        effects={},
+    )
+    assert events[0].d20 == 9
+    assert roll_generator.d20_sequence == []
+
+    elf_id, elf_campaign = await setup_campaign(
+        client, "elf-monster@example.com"
+    )
+    elf = await get_character_row(db_session, elf_id)
+    events = []
+    roll_generator.d20_sequence = [9]
+    await _monster_save_action(
+        db_session,
+        elf,
+        campaign_id=UUID(str(elf_campaign)),
+        creature={"name": "Сфинкс"},
+        action=action,
+        generator=roll_generator,
+        events=events,
+        character_flags={},
+        effects={},
+    )
+    assert events[0].d20 == 9
+    assert roll_generator.d20_sequence == []
+
+
+async def test_gnomish_cunning_save_ends_only_for_gnome_character(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    gnome_id, _ = await setup_campaign(
+        client, "gnome-saveends@example.com", species="Gnome"
+    )
+    await add_character_condition(
+        db_session,
+        gnome_id,
+        condition_key="Frightened",
+        duration={"kind": "save_ends", "ability": "wisdom", "dc": 10},
+    )
+    gnome = await get_character_row(db_session, gnome_id)
+    generator = FixedRollGenerator(d20_sequence=[3, 18])
+    events: list = []
+    await _tick_condition_durations(
+        db_session,
+        gnome,
+        state={"creatures": {}},
+        monsters_by_key={},
+        effects={},
+        generator=generator,
+        events=events,
+        round_now=1,
+    )
+    assert events[0].d20 == 18
+    assert events[0].success is True
+    assert generator.d20_sequence == []
+
+    elf_id, _ = await setup_campaign(
+        client, "elf-saveends@example.com"
+    )
+    await add_character_condition(
+        db_session,
+        elf_id,
+        condition_key="Frightened",
+        duration={"kind": "save_ends", "ability": "wisdom", "dc": 10},
+    )
+    elf = await get_character_row(db_session, elf_id)
+    generator = FixedRollGenerator(d20_sequence=[18])
+    events = []
+    await _tick_condition_durations(
+        db_session,
+        elf,
+        state={"creatures": {}},
+        monsters_by_key={},
+        effects={},
+        generator=generator,
+        events=events,
+        round_now=1,
+    )
+    assert events[0].d20 == 18
+    assert generator.d20_sequence == []
+
+    creature_state = {
+        "creatures": {
+            "c-1": {
+                "name": "Гоблин",
+                "key": "Goblin Warrior",
+                "conditions": {
+                    "Frightened": {
+                        "source": "тест",
+                        "duration": {
+                            "kind": "save_ends",
+                            "ability": "wisdom",
+                            "dc": 10,
+                        },
+                        "level": None,
+                        "applied_sequence": 1,
+                    }
+                },
+            }
+        }
+    }
+    generator = FixedRollGenerator(d20_sequence=[18])
+    events = []
+    await _tick_condition_durations(
+        db_session,
+        gnome,
+        state=creature_state,
+        monsters_by_key={},
+        effects={},
+        generator=generator,
+        events=events,
+        round_now=1,
+    )
+    assert events[0].actor == "Гоблин"
+    assert events[0].d20 == 18
+    assert generator.d20_sequence == []

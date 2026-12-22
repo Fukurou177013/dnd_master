@@ -1763,6 +1763,7 @@ async def test_dwarven_toughness_adds_two_hp_per_level(
 
 async def test_dwarven_toughness_recalculates_and_keeps_current_hp_policy(
     client: AsyncClient,
+    db_session,
 ) -> None:
     await register_and_login(client, "dwarf-patch@example.com")
     created = await client.post(
@@ -1774,8 +1775,13 @@ async def test_dwarven_toughness_recalculates_and_keeps_current_hp_policy(
     url = f"/api/v1/characters/{character_id}"
     assert created.json()["max_hp"] == 7
 
-    response = await client.patch(url, json={"current_hp": 4})
-    assert response.status_code == 200, response.text
+    async def set_current_hp(value: int) -> None:
+        row = await db_session.get(Character, uuid.UUID(character_id))
+        assert row is not None
+        row.current_hp = value
+        await db_session.commit()
+
+    await set_current_hp(4)
 
     response = await client.patch(url, json={"species": "Dwarf"})
     assert response.status_code == 200, response.text
@@ -1797,8 +1803,7 @@ async def test_dwarven_toughness_recalculates_and_keeps_current_hp_policy(
     assert response.json()["max_hp"] == 29
     assert response.json()["current_hp"] == 4
 
-    response = await client.patch(url, json={"current_hp": 29})
-    assert response.status_code == 200, response.text
+    await set_current_hp(29)
     response = await client.patch(url, json={"species": "Elf"})
     assert response.status_code == 200, response.text
     assert response.json()["max_hp"] == 23
