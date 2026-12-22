@@ -360,6 +360,15 @@ save-действия монстров и спасброски персонаж�
 по-прежнему хранит один выбранный d20, новых полей API/JSONB и backfill нет;
 `Gnomish Lineage` и остальные видовые особенности отложены.
 
+Human Resourceful (ROADMAP §4.5 срез 7) — успешный долгий отдых Human поднимает
+существующий флаг `characters.inspiration` и добавляет
+`AbilityEvent(ability="resourceful", detail="героическое вдохновение получено")`;
+prompt вдохновения учитывает это событие, но `inspiration_awarded` остаётся
+только вердиктом LLM-арбитра, а откат арбитрской награды при отклонённом ответе
+не снимает Resourceful. Короткий/отклонённый отдых награду не дают, стеков и
+новых JSONB-полей/миграций нет; переброс Heroic Inspiration и Human
+Skillful/Versatile отложены.
+
 Известные пробелы: ручные Skilled (нет полного каталога инструментов), Defense,
 Grappler, Magic Initiate, Two-Weapon Fighting и эпические дары отложены и
 отклоняются как ручной выбор; фиксированная Magic Initiate от Acolyte/Sage

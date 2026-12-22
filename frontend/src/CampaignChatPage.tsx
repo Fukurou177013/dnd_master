@@ -210,6 +210,7 @@ const ABILITY_LABELS: Record<string, string> = {
   stunning_strike: "оглушающий удар",
   magical_cunning: "магическая хитрость",
   sorcery_conversion: "конвертация чародейства",
+  resourceful: "находчивость",
 };
 
 function resourceLabel(resource: string | undefined): string {

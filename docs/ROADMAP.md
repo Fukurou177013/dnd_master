@@ -267,6 +267,14 @@ implementation-планом конкретной задачи (это файлы
   и проверки не затрагиваются; боевой `SaveEvent` по-прежнему хранит один
   выбранный d20; новых полей API/JSONB и backfill нет. Gnomish Lineage и
   остальные видовые особенности отложены.
+- Срез 7 «Human Resourceful» — сделано (2026-12-22): успешный долгий отдых
+  Human детерминированно поднимает существующий булев флаг
+  `characters.inspiration` и пишет `AbilityEvent(ability="resourceful")`; событие
+  учитывается в prompt вдохновения, но `inspiration_awarded` остаётся только
+  вердиктом LLM-арбитра; откат арбитрской награды при отклонённом ответе не
+  снимает Resourceful; короткий/отклонённый отдых награду не дают, стеков и
+  новых JSONB-полей/миграций нет. Heroic Inspiration как переброс d20, Human
+  Skillful/Versatile отложены.
 - Остальные ресурсы классов: Eldritch Invocations, подклассовые способности,
   Wild Shape Druid, Favored Enemy Ranger, Action Surge — арбитрские/отложены
   (в `data.class_resources` их нет).

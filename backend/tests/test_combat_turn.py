@@ -23,7 +23,10 @@ from app.services.combat import (
     _monster_save_action,
     _tick_condition_durations,
 )
-from app.services.game_master import _has_fabricated_mechanics
+from app.services.game_master import (
+    _format_combat_event,
+    _has_fabricated_mechanics,
+)
 from tests.fakes import FixedRollGenerator
 
 PASSWORD = "correct horse battery staple"
@@ -5562,3 +5565,158 @@ async def test_gnomish_cunning_save_ends_only_for_gnome_character(
     assert events[0].actor == "Гоблин"
     assert events[0].d20 == 18
     assert generator.d20_sequence == []
+
+
+def test_format_combat_event_resourceful_label() -> None:
+    text = _format_combat_event(
+        {
+            "type": "ability",
+            "actor": "Ariel",
+            "ability": "resourceful",
+            "detail": "героическое вдохновение получено",
+        }
+    )
+    assert "Находчивость" in text
+    assert "героическое вдохновение получено" in text
+
+
+async def test_human_resourceful_grants_inspiration_on_long_rest(
+    client: AsyncClient,
+    db_session,
+    fake_chat,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client, "human-rest@example.com", species="Human"
+    )
+    first = await send_turn(
+        client,
+        campaign_id,
+        "Устраиваем долгий отдых.",
+        client_message_id="human-long-rest",
+    )
+    combat = first["user_message"]["combat"]
+    assert combat is not None
+    events = combat["events"]
+    rest = events[0]
+    assert rest["type"] == "long_rest"
+    assert "resourceful" not in rest
+    abilities = [
+        event
+        for event in events
+        if event["type"] == "ability" and event["ability"] == "resourceful"
+    ]
+    assert len(abilities) == 1
+    assert abilities[0]["actor"] == "Ariel"
+    assert abilities[0]["detail"] == "героическое вдохновение получено"
+    assert first["inspiration_awarded"] is False
+    character = await get_character_row(db_session, character_id)
+    assert character.inspiration is True
+    prompt = fake_chat.answer_calls[-1][0].content
+    assert "Сервер выдал персонажу вдохновение" in prompt
+    assert "Сервер не выдавал вдохновение" not in prompt
+    calls_after = len(fake_chat.answer_calls)
+
+    replay = await send_turn(
+        client,
+        campaign_id,
+        "Устраиваем долгий отдых.",
+        client_message_id="human-long-rest",
+    )
+    assert replay["user_message"]["combat"] == combat
+    assert len(fake_chat.answer_calls) == calls_after
+    character = await get_character_row(db_session, character_id)
+    assert character.inspiration is True
+
+    second = await send_turn(
+        client,
+        campaign_id,
+        "Ещё один долгий отдых.",
+        client_message_id="human-long-rest-2",
+    )
+    second_combat = second["user_message"]["combat"]
+    assert second_combat is not None
+    second_abilities = [
+        event
+        for event in second_combat["events"]
+        if event["type"] == "ability" and event["ability"] == "resourceful"
+    ]
+    assert len(second_abilities) == 1
+    character = await get_character_row(db_session, character_id)
+    assert character.inspiration is True
+
+
+async def test_resourceful_short_rest_and_non_human_do_not_award(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    human_id, human_campaign = await setup_campaign(
+        client, "human-short@example.com", species="Human"
+    )
+    short = await send_turn(client, human_campaign, "Делаю короткий отдых.")
+    short_combat = short["user_message"]["combat"]
+    assert short_combat is not None
+    assert not any(
+        event.get("ability") == "resourceful"
+        for event in short_combat["events"]
+    )
+    human = await get_character_row(db_session, human_id)
+    assert human.inspiration is False
+
+    elf_id, elf_campaign = await setup_campaign(
+        client, "elf-long-resourceful@example.com", species="Elf"
+    )
+    long = await send_turn(
+        client, elf_campaign, "Устраиваем долгий отдых."
+    )
+    long_combat = long["user_message"]["combat"]
+    assert long_combat is not None
+    assert not any(
+        event.get("ability") == "resourceful"
+        for event in long_combat["events"]
+    )
+    elf = await get_character_row(db_session, elf_id)
+    assert elf.inspiration is False
+
+
+async def test_resourceful_not_awarded_for_deferred_long_rest(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client, "human-deferred@example.com", species="Human"
+    )
+    await _set_hp(db_session, character_id, 0, 7)
+    exchange = await send_turn(
+        client, campaign_id, "Устраиваем долгий отдых."
+    )
+    assert exchange["user_message"]["combat"] is None
+    character = await get_character_row(db_session, character_id)
+    assert character.inspiration is False
+
+
+async def test_resourceful_survives_moderation_answer_rollback(
+    client: AsyncClient,
+    db_session,
+    fake_moderation,
+    fake_inspiration,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client, "human-moderation@example.com", species="Human"
+    )
+    fake_inspiration.award_next = True
+    fake_moderation.block_on_calls = {3}
+    exchange = await send_turn(
+        client, campaign_id, "Устраиваем долгий отдых."
+    )
+    assert exchange["inspiration_awarded"] is False
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert any(
+        event.get("ability") == "resourceful" for event in combat["events"]
+    )
+    character = await get_character_row(db_session, character_id)
+    assert character.inspiration is True
+    message = await last_user_message(db_session, campaign_id)
+    metadata = message.message_metadata
+    assert metadata["inspiration_awarded"] is False
+    assert metadata["inspiration_applied"] is False

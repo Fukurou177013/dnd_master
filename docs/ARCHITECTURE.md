@@ -1274,6 +1274,13 @@ Bardic Inspiration при росте total от ASI, `422` на отложенн
   спасброски, смертельные спасброски и концентрация не меняются, боевой
   `SaveEvent` хранит один выбранный d20. Gnomish Lineage и остальные видовые
   особенности отложены; backfill не нужен — вид читается из модели персонажа.
+- Срез 7 §4.5 «Human Resourceful»: успешный долгий отдых Human поднимает
+  существующий `characters.inspiration` и добавляет
+  `AbilityEvent(ability="resourceful", detail=...)`; prompt вдохновения видит
+  событие Resourceful, но `inspiration_awarded`/`inspiration_applied` остаются
+  только про LLM-арбитра (откат при отклонённом ответе не снимает Resourceful);
+  короткий и отклонённый отдых награду не дают, стеков/новых JSONB-полей/миграций
+  нет. Heroic Inspiration как переброс d20 и Human Skillful/Versatile отложены.
 - Защита от перебора и DoS — базовая: лимит `/auth` и лимит тела запроса живут в памяти
   процесса и не разделяются между воркерами; chunked-тело без `Content-Length` не
   проверяется; `/docs` и `/openapi.json` открыты; регистрация отвечает `409` на занятый
