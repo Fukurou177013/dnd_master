@@ -10,6 +10,10 @@ from sqlalchemy import func, select
 
 from app.core.config import settings
 from app.models import Character, RuleOption
+from app.rules.character_options import (
+    _derive_max_hp,
+    _species_hp_bonus_per_level,
+)
 from app.rules.feats import feat_mechanics_status
 from app.rules.rules_catalog import RULES_FILE
 from app.scripts.import_catalog import load_catalog
@@ -1673,3 +1677,136 @@ async def test_asi_keeps_bardic_inspiration_spending(
         "bardic_inspiration"
     ]
     assert inspiration == {"total": 4, "remaining": 2, "die": "d6"}
+
+
+@pytest.mark.parametrize(
+    ("level", "hit_die", "constitution_modifier"),
+    [
+        (1, 10, 2),
+        (3, 10, 2),
+        (20, 10, 2),
+        (1, 6, -5),
+        (5, 8, 0),
+        (4, 12, 3),
+        (7, 6, -3),
+    ],
+)
+def test_derive_max_hp_dwarven_toughness_bonus_per_level(
+    level: int,
+    hit_die: int,
+    constitution_modifier: int,
+) -> None:
+    level_one = max(1, hit_die + constitution_modifier)
+    per_level = max(1, hit_die // 2 + 1 + constitution_modifier)
+    base = level_one + per_level * (level - 1)
+    assert _derive_max_hp(level, hit_die, constitution_modifier) == base
+    assert (
+        _derive_max_hp(
+            level,
+            hit_die,
+            constitution_modifier,
+            bonus_per_level=2,
+        )
+        == base + 2 * level
+    )
+
+
+def test_species_hp_bonus_requires_dwarven_toughness_trait() -> None:
+    assert _species_hp_bonus_per_level({"traits": ["Dwarven Toughness"]}) == 2
+    assert (
+        _species_hp_bonus_per_level(
+            {"traits": ["Darkvision", "Dwarven Toughness"]}
+        )
+        == 2
+    )
+    for properties in (
+        {},
+        {"traits": None},
+        {"traits": "Dwarven Toughness"},
+        {"traits": ["Darkvision", "Stonecunning"]},
+        {"traits": []},
+    ):
+        assert _species_hp_bonus_per_level(properties) == 0
+
+
+async def test_dwarven_toughness_adds_two_hp_per_level(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "dwarf-hp@example.com")
+    dwarf_one = await client.post(
+        "/api/v1/characters",
+        json=character_payload(species="Dwarf", level=1, max_hp=999),
+    )
+    assert dwarf_one.status_code == 201, dwarf_one.text
+    one = dwarf_one.json()
+    assert one["max_hp"] == 9
+    assert one["current_hp"] == 9
+    assert "species_hp_bonus" not in one["data"]
+    assert "dwarven_toughness" not in one["data"]
+
+    dwarf_three = await client.post(
+        "/api/v1/characters",
+        json=character_payload(species="Dwarf", level=3, name="Thorin"),
+    )
+    assert dwarf_three.status_code == 201, dwarf_three.text
+    three = dwarf_three.json()
+    assert three["max_hp"] == 23
+    assert three["current_hp"] == 23
+
+    elf = await client.post(
+        "/api/v1/characters",
+        json=character_payload(species="Elf", level=3, name="Legolas"),
+    )
+    assert elf.status_code == 201, elf.text
+    assert elf.json()["max_hp"] == 17
+
+
+async def test_dwarven_toughness_recalculates_and_keeps_current_hp_policy(
+    client: AsyncClient,
+) -> None:
+    await register_and_login(client, "dwarf-patch@example.com")
+    created = await client.post(
+        "/api/v1/characters",
+        json=character_payload(species="Elf", level=1),
+    )
+    assert created.status_code == 201, created.text
+    character_id = created.json()["id"]
+    url = f"/api/v1/characters/{character_id}"
+    assert created.json()["max_hp"] == 7
+
+    response = await client.patch(url, json={"current_hp": 4})
+    assert response.status_code == 200, response.text
+
+    response = await client.patch(url, json={"species": "Dwarf"})
+    assert response.status_code == 200, response.text
+    assert response.json()["max_hp"] == 9
+    assert response.json()["current_hp"] == 4
+
+    response = await client.patch(url, json={"level": 3})
+    assert response.status_code == 200, response.text
+    assert response.json()["max_hp"] == 23
+    assert response.json()["current_hp"] == 4
+
+    response = await client.patch(url, json={"notes": "same"})
+    assert response.status_code == 200, response.text
+    assert response.json()["max_hp"] == 23
+    assert response.json()["current_hp"] == 4
+
+    response = await client.patch(url, json={"constitution": 16})
+    assert response.status_code == 200, response.text
+    assert response.json()["max_hp"] == 29
+    assert response.json()["current_hp"] == 4
+
+    response = await client.patch(url, json={"current_hp": 29})
+    assert response.status_code == 200, response.text
+    response = await client.patch(url, json={"species": "Elf"})
+    assert response.status_code == 200, response.text
+    assert response.json()["max_hp"] == 23
+    assert response.json()["current_hp"] == 23
+
+    detail = await client.get(url)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["max_hp"] == 23
+    listing = await client.get("/api/v1/characters")
+    assert listing.status_code == 200, listing.text
+    assert listing.json()[0]["max_hp"] == 23

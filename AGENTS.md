@@ -342,6 +342,15 @@ Sneak Attack плута (ROADMAP §4.5 срез 4) реализована: пр�
 5 футах от цели, Steady Aim, реакции и Extra Attack отложены; `hidden_total`
 сам по себе преимущество не даёт.
 
+Dwarven Toughness (ROADMAP §4.5 срез 5) — видовая пассивная механика: при точном
+trait `Dwarven Toughness` в `species.traits` (у Dwarf он есть в JSONL) сервер
+добавляет `+2 × level` к `max_hp` при создании и `PATCH` персонажа; базовая
+формула класса и `current_hp`-политика не меняются (рост максимума не лечит,
+снижение ограничивает текущие хиты), новых полей API/JSONB и миграций нет.
+Dwarven Resilience (сопротивление Poison и преимущество спасбросков против
+Poisoned), Stonecunning и остальные видовые особенности отложены; массового
+backfill нет — старые Dwarf пересчитываются при следующем `PATCH`.
+
 Известные пробелы: ручные Skilled (нет полного каталога инструментов), Defense,
 Grappler, Magic Initiate, Two-Weapon Fighting и эпические дары отложены и
 отклоняются как ручной выбор; фиксированная Magic Initiate от Acolyte/Sage

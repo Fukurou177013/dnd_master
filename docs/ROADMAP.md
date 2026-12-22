@@ -252,6 +252,13 @@ implementation-планом конкретной задачи (это файлы
   `feature: "Sneak Attack"`, prompt и карточка показывают «Скрытая атака»;
   Savage Attacker/GWF/ярость не изменяют кости способности; путь через союзника
   в 5 футах от цели, Steady Aim, реакции и Extra Attack отложены.
+- Срез 5 «Dwarven Toughness» — сделано (2026-12-22): видовая пассивная
+  особенность Dwarf даёт `+2 × level` к `max_hp` (проверяется точный trait
+  `Dwarven Toughness` в `species.traits`); пересчёт при создании и `PATCH`
+  уровня/Constitution/вида, `current_hp` не лечится при росте максимума и
+  ограничивается при снижении; без новых полей API/JSONB, миграций и backfill
+  (старые Dwarf обновляются при следующем `PATCH`). Dwarven Resilience и
+  Stonecunning отложены.
 - Остальные ресурсы классов: Eldritch Invocations, подклассовые способности,
   Wild Shape Druid, Favored Enemy Ranger, Action Surge — арбитрские/отложены
   (в `data.class_resources` их нет).

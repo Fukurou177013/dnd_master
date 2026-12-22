@@ -5358,3 +5358,29 @@ def test_guard_accepts_sneak_attack_feature_amount() -> None:
     assert _has_fabricated_mechanics(
         "Урон составил 99.", None, combat
     )
+
+
+async def test_dwarf_long_rest_restores_to_updated_max_hp(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "dwarf-rest@example.com",
+        species="Dwarf",
+        level=3,
+    )
+    character = await get_character_row(db_session, character_id)
+    assert character.max_hp == 23
+    await _set_hp(db_session, character_id, 3, 23)
+    exchange = await send_turn(
+        client, campaign_id, "Устраиваем долгий отдых."
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    event = combat["events"][0]
+    assert event["type"] == "long_rest"
+    assert event["hp_after"] == 23
+    character = await get_character_row(db_session, character_id)
+    assert character.max_hp == 23
+    assert character.current_hp == 23
