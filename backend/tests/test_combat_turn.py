@@ -5846,3 +5846,265 @@ async def test_passive_resistance_concentration_uses_reduced_damage(
     assert save.damage_amount == 4
     assert character.current_hp == 16
     assert character.data["concentration"] is None
+
+
+async def test_dwarven_resilience_advantage_against_poisoned_save_action(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    dwarf_id, dwarf_campaign = await setup_campaign(
+        client, "dwarf-save-action@example.com", species="Dwarf"
+    )
+    dwarf = await get_character_row(db_session, dwarf_id)
+    poison_action = {
+        "name": "Venom",
+        "ability": "constitution",
+        "dc": 10,
+        "conditions_on_fail": ["Poisoned"],
+    }
+
+    async def run(
+        action: dict,
+        d20s: list[int],
+        *,
+        flags: dict | None = None,
+    ) -> tuple[list, FixedRollGenerator]:
+        events: list = []
+        generator = FixedRollGenerator(d20_sequence=list(d20s))
+        await _monster_save_action(
+            db_session,
+            dwarf,
+            campaign_id=UUID(str(dwarf_campaign)),
+            creature={"name": "Змея"},
+            action=action,
+            generator=generator,
+            events=events,
+            character_flags=flags or {},
+            effects={},
+        )
+        return events, generator
+
+    events, generator = await run(poison_action, [5, 17])
+    assert events[0].d20 == 17
+    assert generator.d20_sequence == []
+
+    events, generator = await run(
+        {**poison_action, "conditions_on_fail": ["poisoned"]}, [4, 16]
+    )
+    assert events[0].d20 == 16
+    assert generator.d20_sequence == []
+
+    events, generator = await run(
+        poison_action,
+        [8],
+        flags={"disadvantage_on": ["saves_constitution"]},
+    )
+    assert events[0].d20 == 8
+    assert generator.d20_sequence == []
+
+    events, generator = await run(
+        poison_action,
+        [2, 15],
+        flags={"advantage_on": ["saves_constitution"]},
+    )
+    assert events[0].d20 == 15
+    assert generator.d20_sequence == []
+
+    events, generator = await run(
+        {**poison_action, "conditions_on_fail": ["Frightened"]}, [9]
+    )
+    assert events[0].d20 == 9
+    assert generator.d20_sequence == []
+
+    events, generator = await run(
+        {
+            "name": "Venom",
+            "ability": "constitution",
+            "dc": 10,
+            "conditions_on_save": ["Poisoned"],
+        },
+        [9],
+    )
+    assert events[0].d20 == 9
+    assert generator.d20_sequence == []
+
+    events, generator = await run(
+        {
+            "name": "Venom",
+            "ability": "constitution",
+            "dc": 10,
+            "damage": [{"dice": "1d6", "type": "Poison"}],
+        },
+        [9],
+    )
+    assert events[0].d20 == 9
+
+    elf_id, elf_campaign = await setup_campaign(
+        client, "elf-save-action@example.com", species="Elf"
+    )
+    elf = await get_character_row(db_session, elf_id)
+    events = []
+    generator = FixedRollGenerator(d20_sequence=[9])
+    await _monster_save_action(
+        db_session,
+        elf,
+        campaign_id=UUID(str(elf_campaign)),
+        creature={"name": "Змея"},
+        action={"name": "Venom", "ability": "constitution", "dc": 10},
+        generator=generator,
+        events=events,
+        character_flags={},
+        effects={},
+    )
+    assert events[0].d20 == 9
+
+
+async def test_dwarven_resilience_save_ends_for_poisoned_only(
+    client: AsyncClient,
+    db_session,
+) -> None:
+    dwarf_id, _ = await setup_campaign(
+        client, "dwarf-save-ends@example.com", species="Dwarf"
+    )
+    await add_character_condition(
+        db_session,
+        dwarf_id,
+        condition_key="Poisoned",
+        duration={"kind": "save_ends", "ability": "constitution", "dc": 10},
+    )
+    dwarf = await get_character_row(db_session, dwarf_id)
+    generator = FixedRollGenerator(d20_sequence=[2, 18])
+    events: list = []
+    await _tick_condition_durations(
+        db_session,
+        dwarf,
+        state={"creatures": {}},
+        monsters_by_key={},
+        effects={},
+        generator=generator,
+        events=events,
+        round_now=1,
+    )
+    assert events[0].d20 == 18
+    assert events[0].success is True
+    assert any(getattr(event, "type", None) == "condition" for event in events)
+    assert generator.d20_sequence == []
+
+    await add_character_condition(
+        db_session,
+        dwarf_id,
+        condition_key="Frightened",
+        duration={"kind": "save_ends", "ability": "wisdom", "dc": 10},
+    )
+    generator = FixedRollGenerator(d20_sequence=[18])
+    events = []
+    await _tick_condition_durations(
+        db_session,
+        dwarf,
+        state={"creatures": {}},
+        monsters_by_key={},
+        effects={},
+        generator=generator,
+        events=events,
+        round_now=1,
+    )
+    assert events[0].d20 == 18
+    assert generator.d20_sequence == []
+
+    await add_character_condition(
+        db_session,
+        dwarf_id,
+        condition_key="Poisoned",
+        duration={"kind": "save_ends", "ability": "constitution", "dc": 30},
+    )
+    generator = FixedRollGenerator(d20_sequence=[2, 3])
+    events = []
+    await _tick_condition_durations(
+        db_session,
+        dwarf,
+        state={"creatures": {}},
+        monsters_by_key={},
+        effects={},
+        generator=generator,
+        events=events,
+        round_now=2,
+    )
+    assert events[0].d20 == 3
+    assert events[0].success is False
+    assert not any(
+        getattr(event, "type", None) == "condition" for event in events
+    )
+    row = await db_session.scalar(
+        select(CharacterCondition).where(
+            CharacterCondition.character_id == UUID(str(dwarf_id)),
+            CharacterCondition.condition_key == "Poisoned",
+        )
+    )
+    assert row is not None
+
+    elf_id, _ = await setup_campaign(
+        client, "elf-save-ends-poison@example.com", species="Elf"
+    )
+    await add_character_condition(
+        db_session,
+        elf_id,
+        condition_key="Poisoned",
+        duration={"kind": "save_ends", "ability": "constitution", "dc": 10},
+    )
+    elf = await get_character_row(db_session, elf_id)
+    generator = FixedRollGenerator(d20_sequence=[18])
+    events = []
+    await _tick_condition_durations(
+        db_session,
+        elf,
+        state={"creatures": {}},
+        monsters_by_key={},
+        effects={},
+        generator=generator,
+        events=events,
+        round_now=1,
+    )
+    assert events[0].d20 == 18
+    assert generator.d20_sequence == []
+
+    creature_state = {
+        "creatures": {
+            "c-1": {
+                "name": "Гоблин",
+                "key": "Goblin Warrior",
+                "conditions": {
+                    "Poisoned": {
+                        "source": "тест",
+                        "duration": {
+                            "kind": "save_ends",
+                            "ability": "constitution",
+                            "dc": 10,
+                        },
+                        "level": None,
+                        "applied_sequence": 1,
+                    }
+                },
+            }
+        }
+    }
+    _dwarf2_id, _ = await setup_campaign(
+        client, "dwarf-creature-save-ends@example.com", species="Dwarf"
+    )
+    dwarf2 = await get_character_row(db_session, _dwarf2_id)
+    generator = FixedRollGenerator(d20_sequence=[18])
+    events = []
+    await _tick_condition_durations(
+        db_session,
+        dwarf2,
+        state=creature_state,
+        monsters_by_key={},
+        effects={},
+        generator=generator,
+        events=events,
+        round_now=3,
+    )
+    assert events[0].actor == "Гоблин"
+    assert events[0].d20 == 18
+    assert generator.d20_sequence == []
