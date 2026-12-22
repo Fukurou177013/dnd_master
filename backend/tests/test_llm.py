@@ -465,6 +465,14 @@ def test_unexpected_finish_reason_is_degenerate() -> None:
     assert _is_degenerate("Связный ответ мастера.", "content_filter") is True
 
 
+def test_code_artifact_tail_is_degenerate() -> None:
+    answer = (
+        "Твой конь рвётся из стреножения, и ты слышишь шум в низине "
+        "rel==[\"\"]"
+    )
+    assert _is_degenerate(answer, "stop") is True
+
+
 def test_coherent_meta_answer_is_not_degenerate() -> None:
     answer = (
         "«Ихний» — простонародная форма, которую я дал Козлу для его речи. "
@@ -537,6 +545,33 @@ async def test_provider_error_logs_model_status_and_details(
     assert "inference_failed" in caplog.text
 
 
+async def test_length_truncated_response_retries_with_larger_budget() -> None:
+    transport = _SequenceTransport(
+        [
+            _completion("История обрывается на полуслове", "length"),
+            _completion("Полный ответ мастера.", "stop"),
+        ]
+    )
+    client = httpx.AsyncClient(
+        base_url="https://example.test/v1", transport=transport
+    )
+    set_http_client(client)
+    try:
+        result = await OpenAIChatProvider().complete(
+            [ChatMessage(role="user", content="hi")],
+            temperature=0.55,
+            max_tokens=800,
+        )
+    finally:
+        set_http_client(None)
+        await client.aclose()
+
+    assert result == "Полный ответ мастера."
+    assert len(transport.requests) == 2
+    assert transport.requests[0]["max_tokens"] == 800
+    assert transport.requests[1]["max_tokens"] == 1600
+
+
 async def test_truncated_response_raises_after_retry() -> None:
     transport = _SequenceTransport(
         [
@@ -560,3 +595,4 @@ async def test_truncated_response_raises_after_retry() -> None:
         await client.aclose()
 
     assert len(transport.requests) == 2
+    assert transport.requests[1]["max_tokens"] == 1600

@@ -1231,6 +1231,105 @@ async def test_chat_saves_user_message_when_provider_fails(
     assert messages[1]["id"] == user_message_id
 
 
+async def test_chat_retry_with_new_client_id_reuses_unanswered_message(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_chat.fail_next = ProviderUnavailableError("down")
+
+    first = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я открываю дверь.",
+            "client_message_id": "first-attempt",
+        },
+    )
+    assert first.status_code == 503
+
+    messages = (
+        await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
+    ).json()
+    assert [message["role"] for message in messages] == ["assistant", "user"]
+    user_message_id = messages[1]["id"]
+
+    retry = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я открываю дверь.",
+            "client_message_id": "second-attempt",
+        },
+    )
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["user_message"]["id"] == user_message_id
+
+    messages = (
+        await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
+    ).json()
+    assert [message["role"] for message in messages] == [
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    history_users = [
+        message.content
+        for message in fake_chat.answer_calls[-1]
+        if message.role == "user" and message.content == "Я открываю дверь."
+    ]
+    assert history_users == ["Я открываю дверь."]
+
+
+async def test_history_drops_orphans_duplicates_and_degenerate_replies(
+    client: AsyncClient,
+    db_session,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    me = await client.get("/api/v1/auth/me")
+    campaign = await get_campaign(
+        db_session, UUID(me.json()["id"]), UUID(campaign_id)
+    )
+    assert campaign is not None
+    await add_message(
+        db_session,
+        campaign_id=campaign.id,
+        role="user",
+        content="Пойти ближе",
+        metadata={},
+    )
+    await add_message(
+        db_session,
+        campaign_id=campaign.id,
+        role="user",
+        content="Пойти ближе",
+        metadata={},
+    )
+    await add_message(
+        db_session,
+        campaign_id=campaign.id,
+        role="assistant",
+        content="Конь рвётся из стреножения огн rel==[\"\"]",
+        metadata={"reply_to": "broken"},
+    )
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={"content": "Я иду вперёд.", "client_message_id": "clean-history"},
+    )
+    assert response.status_code == 200, response.text
+
+    contents = [message.content for message in fake_chat.answer_calls[-1]]
+    assert "Пойти ближе" not in contents
+    assert all("rel==" not in content for content in contents)
+    assert (
+        sum(
+            message.role == "user" and message.content == "Я иду вперёд."
+            for message in fake_chat.answer_calls[-1]
+        )
+        == 1
+    )
+
+
 async def test_chat_without_retrieval_or_check_still_answers(
     client: AsyncClient,
     fake_chat: FakeChatProvider,

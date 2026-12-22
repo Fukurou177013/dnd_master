@@ -24,6 +24,8 @@ _TRUNCATION_RE = re.compile(
     r"\b[A-Za-zА-Яа-яЁё]{1,4}\.{2,}\s*\Z",
     re.IGNORECASE,
 )
+_CODE_ARTIFACT_RE = re.compile(r'(?:==\s*[\[\{]|\[\s*""\s*\]|```)')
+_LENGTH_RETRY_MAX_TOKENS = 4000
 
 
 def create_http_client() -> httpx.AsyncClient:
@@ -180,7 +182,11 @@ def _is_degenerate(content: str, finish_reason: str | None) -> bool:
         return True
     if finish_reason not in (None, "stop", "length"):
         return True
-    if _STUTTER_RE.search(content) or _TRUNCATION_RE.search(content):
+    if (
+        _STUTTER_RE.search(content)
+        or _TRUNCATION_RE.search(content)
+        or _CODE_ARTIFACT_RE.search(content)
+    ):
         return True
     lines = [line.strip() for line in content.splitlines() if line.strip()]
     if not lines:
@@ -252,6 +258,7 @@ class OpenAIChatProvider:
             request_kwargs["timeout"] = timeout
 
         attempts = 2
+        attempt_max_tokens = max_tokens
         for attempt in range(attempts):
             payload: dict[str, Any] = {
                 "model": self._model or settings.llm_chat_model,
@@ -260,7 +267,7 @@ class OpenAIChatProvider:
                     for message in messages
                 ],
                 "temperature": temperature,
-                "max_tokens": max_tokens,
+                "max_tokens": attempt_max_tokens,
             }
             if settings.llm_disable_thinking:
                 payload["thinking"] = {"type": "disabled"}
@@ -363,7 +370,11 @@ class OpenAIChatProvider:
                 len(content),
                 attempt + 1,
             )
-            if _STUTTER_RE.search(content) or _TRUNCATION_RE.search(content):
+            if (
+                _STUTTER_RE.search(content)
+                or _TRUNCATION_RE.search(content)
+                or _CODE_ARTIFACT_RE.search(content)
+            ):
                 logger.warning(
                     "LLM suspicious prose (stutter/truncation): model=%s "
                     "finish_reason=%s attempt=%d/%d",
@@ -377,16 +388,21 @@ class OpenAIChatProvider:
 
             logger.warning(
                 "LLM-провайдер вернул вырожденный ответ: model=%s "
-                "finish_reason=%s content_chars=%d attempt=%d/%d",
+                "finish_reason=%s content_chars=%d max_tokens=%d attempt=%d/%d",
                 payload.get("model"),
                 finish_reason,
                 len(content),
+                attempt_max_tokens,
                 attempt + 1,
                 attempts,
             )
             if attempt + 1 == attempts:
                 raise ProviderUnavailableError(
                     "Мастер дал сбойный ответ, попробуйте ещё раз"
+                )
+            if finish_reason == "length":
+                attempt_max_tokens = min(
+                    attempt_max_tokens * 2, _LENGTH_RETRY_MAX_TOKENS
                 )
 
         raise ProviderUnavailableError("Мастер дал сбойный ответ, попробуйте ещё раз")
