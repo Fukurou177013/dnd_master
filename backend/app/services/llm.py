@@ -26,7 +26,7 @@ _TRUNCATION_RE = re.compile(
 )
 _CODE_ARTIFACT_RE = re.compile(r'(?:==\s*[\[\{]|\[\s*""\s*\]|```)')
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
-_LENGTH_RETRY_MAX_TOKENS = 4000
+_LENGTH_RETRY_MAX_TOKENS = 6000
 
 
 def create_http_client() -> httpx.AsyncClient:
@@ -341,9 +341,6 @@ class OpenAIChatProvider:
                     "LLM-провайдер вернул неожиданный ответ"
                 ) from exc
 
-            if not isinstance(content, str) or not content.strip():
-                raise ProviderUnavailableError("LLM-провайдер вернул пустой ответ")
-
             finish_reason = choice.get("finish_reason")
             usage = payload_data.get("usage")
             prompt_tokens = (
@@ -365,6 +362,27 @@ class OpenAIChatProvider:
                 if isinstance(details, dict)
                 else None
             )
+            if not isinstance(content, str) or not content.strip():
+                logger.warning(
+                    "LLM-провайдер вернул пустой ответ: model=%s "
+                    "finish_reason=%s max_tokens=%d reasoning_tokens=%s "
+                    "attempt=%d/%d",
+                    payload.get("model"),
+                    finish_reason,
+                    attempt_max_tokens,
+                    reasoning_tokens,
+                    attempt + 1,
+                    attempts,
+                )
+                if attempt + 1 == attempts:
+                    raise ProviderUnavailableError(
+                        "LLM-провайдер вернул пустой ответ"
+                    )
+                if finish_reason == "length":
+                    attempt_max_tokens = min(
+                        attempt_max_tokens * 2, _LENGTH_RETRY_MAX_TOKENS
+                    )
+                continue
             invalid_chars = _invalid_unicode_count(content)
             if invalid_chars:
                 logger.warning(
