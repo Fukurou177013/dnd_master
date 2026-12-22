@@ -25,6 +25,7 @@ _TRUNCATION_RE = re.compile(
     re.IGNORECASE,
 )
 _CODE_ARTIFACT_RE = re.compile(r'(?:==\s*[\[\{]|\[\s*""\s*\]|```)')
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 _LENGTH_RETRY_MAX_TOKENS = 4000
 
 
@@ -190,6 +191,7 @@ def _is_degenerate(content: str, finish_reason: str | None) -> bool:
         _STUTTER_RE.search(content)
         or _TRUNCATION_RE.search(content)
         or _CODE_ARTIFACT_RE.search(content)
+        or _THINK_TAG_RE.search(content)
     ):
         return True
     lines = [line.strip() for line in content.splitlines() if line.strip()]
@@ -240,6 +242,7 @@ class ChatProvider(Protocol):
         max_tokens: int,
         timeout: float | None = None,
         frequency_penalty: float | None = None,
+        disable_thinking: bool | None = None,
     ) -> str: ...
 
 
@@ -259,6 +262,7 @@ class OpenAIChatProvider:
         max_tokens: int,
         timeout: float | None = None,
         frequency_penalty: float | None = None,
+        disable_thinking: bool | None = None,
     ) -> str:
         if not settings.llm_api_key:
             raise ProviderUnavailableError("LLM-провайдер не настроен")
@@ -272,6 +276,11 @@ class OpenAIChatProvider:
             if frequency_penalty is None
             else frequency_penalty
         )
+        thinking_disabled = (
+            settings.llm_disable_thinking
+            if disable_thinking is None
+            else disable_thinking
+        )
         attempts = 2
         attempt_max_tokens = max_tokens
         for attempt in range(attempts):
@@ -284,7 +293,7 @@ class OpenAIChatProvider:
                 "temperature": temperature,
                 "max_tokens": attempt_max_tokens,
             }
-            if settings.llm_disable_thinking:
+            if thinking_disabled:
                 payload["thinking"] = {"type": "disabled"}
             if base_penalty and attempt == 0:
                 payload["frequency_penalty"] = base_penalty
@@ -389,6 +398,7 @@ class OpenAIChatProvider:
                 _STUTTER_RE.search(content)
                 or _TRUNCATION_RE.search(content)
                 or _CODE_ARTIFACT_RE.search(content)
+                or _THINK_TAG_RE.search(content)
             ):
                 logger.warning(
                     "LLM suspicious prose (stutter/truncation): model=%s "

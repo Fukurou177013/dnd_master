@@ -917,6 +917,7 @@ async def generate_intro_scene(
         messages,
         temperature=settings.llm_temperature,
         max_tokens=max_tokens,
+        disable_thinking=False,
     )
     scene = raw.strip()
     if _has_language_problems(scene):
@@ -937,6 +938,7 @@ async def generate_intro_scene(
             temperature=settings.llm_temperature,
             max_tokens=max_tokens,
             frequency_penalty=0.0,
+            disable_thinking=False,
         )
         scene = raw.strip()
         if _has_language_problems(scene):
@@ -978,6 +980,7 @@ async def _summarize(
         temperature=0.2,
         max_tokens=1500,
         frequency_penalty=0.0,
+        disable_thinking=False,
     )
     parsed = extract_json_object(raw)
     return CampaignSummary.model_validate(parsed).model_dump()
@@ -1072,6 +1075,7 @@ async def _complete_master(
         prompt,
         temperature=settings.llm_temperature,
         max_tokens=max_tokens,
+        disable_thinking=False,
     )
     fabricated = _has_fabricated_mechanics(answer, roll, combat)
     language_bad = _has_language_problems(answer)
@@ -1104,6 +1108,7 @@ async def _complete_master(
         temperature=min(settings.llm_temperature + 0.2, 1.0),
         max_tokens=max_tokens,
         frequency_penalty=0.0,
+        disable_thinking=False,
     )
     if _has_fabricated_mechanics(
         answer, roll, combat
