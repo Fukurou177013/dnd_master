@@ -928,6 +928,27 @@ def _with_gnomish_cunning_save(
     return current_mode
 
 
+def _with_dwarven_resilience_save(
+    species: Any,
+    condition_keys: Any,
+    current_mode: str | None,
+) -> str | None:
+    if str(species or "") != "Dwarf":
+        return current_mode
+    if not isinstance(condition_keys, (list, tuple, set, frozenset)):
+        return current_mode
+    if not any(
+        isinstance(key, str) and key.strip().casefold() == "poisoned"
+        for key in condition_keys
+    ):
+        return current_mode
+    if current_mode in (None, "advantage"):
+        return "advantage"
+    if current_mode in ("disadvantage", "normal"):
+        return "normal"
+    return current_mode
+
+
 async def _tick_condition_durations(
     db: AsyncSession,
     character: Any,
@@ -964,6 +985,9 @@ async def _tick_condition_durations(
         )
         save_mode = _with_gnomish_cunning_save(
             getattr(character, "species", None), ability, None
+        )
+        save_mode = _with_dwarven_resilience_save(
+            getattr(character, "species", None), [key], save_mode
         )
         if save_mode == "advantage":
             first = generator.roll_d20()
@@ -1390,6 +1414,11 @@ async def _monster_save_action(
         getattr(character, "species", None),
         ability,
         condition_roll_mode(flags, kind="save", ability=ability),
+    )
+    save_mode = _with_dwarven_resilience_save(
+        getattr(character, "species", None),
+        action.get("conditions_on_fail"),
+        save_mode,
     )
     if save_mode in ("advantage", "disadvantage"):
         first = generator.roll_d20()
