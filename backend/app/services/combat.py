@@ -17,6 +17,7 @@ from app.rules.class_resources import (
     compute_class_resources,
     restored_on_long_rest,
     restored_on_short_rest,
+    sneak_attack_dice_value,
 )
 from app.rules.combat import (
     action_available,
@@ -136,11 +137,13 @@ class _PreparedAttack:
     damage_type: str | None
     die_minimum: int | None = None
     is_weapon: bool = False
+    sneak_attack_dice: str | None = None
 
 
 @dataclass
 class _TurnAttackState:
     savage_attacker_used: bool = False
+    sneak_attack_used: bool = False
 
 
 @dataclass(frozen=True)
@@ -1834,6 +1837,7 @@ async def resolve_combat_turn(
                         damage_type=prepared_attack.damage_type,
                         die_minimum=prepared_attack.die_minimum,
                         is_weapon=prepared_attack.is_weapon,
+                        sneak_attack_dice=prepared_attack.sneak_attack_dice,
                         turn_state=turn_state,
                     )
                 elif prepared_cast is not None:
@@ -2002,6 +2006,21 @@ def _prepare_attack(
         and die_minimum_raw >= 1
     ):
         die_minimum = die_minimum_raw
+    sneak_attack_dice: str | None = None
+    if is_weapon and (
+        bool(attack.get("ranged"))
+        or any(trait.startswith("finesse") for trait in traits)
+    ):
+        character_class = str(getattr(character, "character_class", "") or "")
+        resources = (
+            character.data.get("class_resources")
+            if isinstance(character.data, dict)
+            else None
+        )
+        if character_class == "Rogue" and isinstance(resources, dict):
+            sneak_attack_dice = sneak_attack_dice_value(
+                resources.get("sneak_attack")
+            )
     target = _TargetRef(
         creature_id=creature_id,
         creature=creature,
@@ -2015,6 +2034,7 @@ def _prepare_attack(
             damage_type=damage_type,
             die_minimum=die_minimum,
             is_weapon=is_weapon,
+            sneak_attack_dice=sneak_attack_dice,
         ),
         None,
     )
@@ -2182,14 +2202,36 @@ def _creature_type(
 
 
 async def _ensure_class_resources(db: AsyncSession, character: Any) -> None:
-    """Ленивая инициализация legacy-персонажей без data.class_resources."""
+    """Ленивая инициализация legacy-персонажей без data.class_resources.
+
+    Для Rogue с существующим словарём дополняет только информационную
+    sneak_attack из канонической таблицы, не трогая остатки других ресурсов.
+    """
     data = _character_data(character)
-    if isinstance(data.get("class_resources"), dict):
-        return
-    rules = await get_rules_index(db, categories=("resource_table",))
     character_class = str(getattr(character, "character_class", "") or "")
+    resources = data.get("class_resources")
+    if isinstance(resources, dict):
+        if character_class != "Rogue":
+            return
+        if sneak_attack_dice_value(resources.get("sneak_attack")) is not None:
+            return
+        rules = await get_rules_index(db, categories=("resource_table",))
+        computed = compute_class_resources(
+            rules,
+            character_class=character_class,
+            level=int(getattr(character, "level", 1) or 1),
+            charisma_mod=0,
+        )
+        updated = dict(resources)
+        if "sneak_attack" in computed:
+            updated["sneak_attack"] = computed["sneak_attack"]
+        else:
+            updated.pop("sneak_attack", None)
+        character.data = {**data, "class_resources": updated}
+        return
     if not character_class:
         return
+    rules = await get_rules_index(db, categories=("resource_table",))
     modifiers = data.get("ability_modifiers") or {}
     charisma = modifiers.get("charisma")
     charisma_mod = (
@@ -3197,6 +3239,7 @@ def _execute_attack(
     damage_type: str | None = None,
     die_minimum: int | None = None,
     is_weapon: bool | None = None,
+    sneak_attack_dice: str | None = None,
     turn_state: _TurnAttackState | None = None,
 ) -> None:
     attack_kind = "ranged" if attack.get("ranged") else "melee"
@@ -3276,6 +3319,26 @@ def _execute_attack(
             alternate_amount=alternate_amount,
         )
         damage_rolls = (roll,)
+        valid_sneak_dice = sneak_attack_dice_value(sneak_attack_dice)
+        if (
+            valid_sneak_dice is not None
+            and effective_is_weapon
+            and mode == "advantage"
+            and turn_state is not None
+            and not turn_state.sneak_attack_used
+        ):
+            sneak_roll = roll_damage(
+                generator,
+                valid_sneak_dice,
+                critical=critical,
+            )
+            sneak_roll = replace(
+                sneak_roll,
+                damage_type=resolved_damage_type,
+                feature="Sneak Attack",
+            )
+            turn_state.sneak_attack_used = True
+            damage_rolls = damage_rolls + (sneak_roll,)
         rage_bonus = _rage_damage_bonus(character, attack=attack)
         if rage_bonus > 0:
             damage_rolls = damage_rolls + (

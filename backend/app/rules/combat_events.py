@@ -14,6 +14,7 @@ class DamageRoll:
     critical: bool = False
     applied_feats: list[str] = field(default_factory=list)
     alternate_amount: int | None = None
+    feature: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -26,6 +27,8 @@ class DamageRoll:
             payload["applied_feats"] = list(self.applied_feats)
         if self.alternate_amount is not None:
             payload["alternate_amount"] = self.alternate_amount
+        if self.feature is not None:
+            payload["feature"] = self.feature
         return payload
 
 

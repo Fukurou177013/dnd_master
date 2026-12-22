@@ -4879,3 +4879,482 @@ def test_guard_accepts_savage_attacker_alternate_amount() -> None:
     assert _has_fabricated_mechanics(
         "Урон составил 99, отброшен 2.", None, combat
     )
+
+
+async def _rogue_setup(
+    client: AsyncClient,
+    db_session,
+    email: str,
+    *,
+    level: int = 3,
+    weapon: str = "Dagger",
+    invisible: bool = True,
+) -> tuple[str, str, dict[str, CatalogItem]]:
+    await seed_monsters(db_session)
+    items = await load_catalog_rows(
+        db_session,
+        [
+            weapon_row(
+                "Dagger",
+                "1d4 Piercing",
+                finesse=True,
+                traits=["Finesse"],
+            ),
+            weapon_row(
+                "Shortbow",
+                "1d6 Piercing",
+                ranged=True,
+                traits=["Ammunition (Range 80/320; Arrow)", "Two-Handed"],
+            ),
+        ],
+    )
+    character_id, campaign_id = await setup_campaign(
+        client,
+        email,
+        level=level,
+        character_class="Rogue",
+        background="Criminal",
+        background_ability_bonus={"dexterity": 2, "constitution": 1},
+        strength=8,
+        dexterity=16,
+        constitution=14,
+        intelligence=12,
+        wisdom=10,
+        charisma=10,
+        max_hp=24,
+        armor_class=16,
+        data={"skill_proficiencies": ["Deception", "Stealth"]},
+    )
+    if invisible:
+        await add_character_condition(
+            db_session, character_id, condition_key="Invisible"
+        )
+    return character_id, campaign_id, items
+
+
+async def test_rogue_sneak_attack_with_advantage_and_replay(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+    fake_chat,
+) -> None:
+    _character_id, campaign_id, _items = await _rogue_setup(
+        client, db_session, "sneak-adv@example.com"
+    )
+    roll_generator.d20_sequence = [18, 2, 15, 5, 1, 2]
+    roll_generator.die_sequence = [2, 3, 4]
+
+    first = await send_turn(
+        client,
+        campaign_id,
+        "Атакую гоблина Dagger.",
+        client_message_id="sneak-replay",
+    )
+    combat = first["user_message"]["combat"]
+    assert combat is not None
+    attack = next(
+        event for event in combat["events"] if event["type"] == "attack"
+    )
+    assert attack["mode"] == "advantage"
+    assert attack["hit"] is True
+    assert attack["damage"] == [
+        {
+            "dice": "1d4",
+            "amount": 2,
+            "type": "Piercing",
+            "critical": False,
+        },
+        {
+            "dice": "2d6",
+            "amount": 7,
+            "type": "Piercing",
+            "critical": False,
+            "feature": "Sneak Attack",
+        },
+    ]
+    damage = next(
+        event for event in combat["events"] if event["type"] == "damage"
+    )
+    assert damage["hp_before"] == 10
+    assert damage["hp_after"] == 1
+    assert damage["dead"] is False
+    prompt = fake_chat.answer_calls[-1][0].content
+    assert "Скрытая атака" in prompt
+    assert "2d6" in prompt
+    assert roll_generator.die_sequence == []
+
+    calls_after = roll_generator.calls
+    replay = await send_turn(
+        client,
+        campaign_id,
+        "Атакую гоблина Dagger.",
+        client_message_id="sneak-replay",
+    )
+    assert replay["user_message"]["combat"] == combat
+    assert roll_generator.calls == calls_after
+    state = await get_scene(db_session, campaign_id)
+    assert next(iter(state["creatures"].values()))["hp"] == 1
+
+    roll_generator.d20_sequence = [12, 9]
+    roll_generator.die_sequence = [1, 1, 2]
+    second = await send_turn(
+        client, campaign_id, "Атакую гоблина Dagger."
+    )
+    second_combat = second["user_message"]["combat"]
+    assert second_combat is not None
+    assert second_combat["combat_over"] is True
+    second_attack = next(
+        event
+        for event in second_combat["events"]
+        if event["type"] == "attack"
+    )
+    assert second_attack["damage"] == [
+        {
+            "dice": "1d4",
+            "amount": 1,
+            "type": "Piercing",
+            "critical": False,
+        },
+        {
+            "dice": "2d6",
+            "amount": 3,
+            "type": "Piercing",
+            "critical": False,
+            "feature": "Sneak Attack",
+        },
+    ]
+    assert roll_generator.die_sequence == []
+
+
+async def test_rogue_sneak_attack_critical_doubles_dice(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    _character_id, campaign_id, _items = await _rogue_setup(
+        client, db_session, "sneak-crit@example.com"
+    )
+    roll_generator.d20_sequence = [18, 2, 20, 5]
+    roll_generator.die_sequence = [2, 2, 1, 2, 3, 4]
+
+    exchange = await send_turn(
+        client, campaign_id, "Атакую гоблина Dagger."
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    assert combat["combat_over"] is True
+    attack = next(
+        event for event in combat["events"] if event["type"] == "attack"
+    )
+    assert attack["critical"] is True
+    assert attack["damage"] == [
+        {
+            "dice": "1d4",
+            "amount": 4,
+            "type": "Piercing",
+            "critical": True,
+        },
+        {
+            "dice": "2d6",
+            "amount": 10,
+            "type": "Piercing",
+            "critical": True,
+            "feature": "Sneak Attack",
+        },
+    ]
+    damage = next(
+        event for event in combat["events"] if event["type"] == "damage"
+    )
+    assert damage["hp_after"] == 0
+    assert damage["dead"] is True
+    assert roll_generator.die_sequence == []
+
+
+async def test_rogue_sneak_attack_with_ranged_weapon(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    _character_id, campaign_id, _items = await _rogue_setup(
+        client,
+        db_session,
+        "sneak-ranged@example.com",
+        level=1,
+        weapon="Shortbow",
+    )
+    roll_generator.d20_sequence = [18, 2, 15, 5, 1, 2]
+    roll_generator.die_sequence = [2, 3, 4]
+
+    exchange = await send_turn(
+        client, campaign_id, "Атакую гоблина Shortbow."
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    attack = next(
+        event for event in combat["events"] if event["type"] == "attack"
+    )
+    assert attack["damage"] == [
+        {
+            "dice": "1d6",
+            "amount": 2,
+            "type": "Piercing",
+            "critical": False,
+        },
+        {
+            "dice": "1d6",
+            "amount": 3,
+            "type": "Piercing",
+            "critical": False,
+            "feature": "Sneak Attack",
+        },
+    ]
+
+
+async def test_sneak_attack_requires_advantage_and_real_weapon(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    _character_id, campaign_id, _items = await _rogue_setup(
+        client,
+        db_session,
+        "sneak-normal@example.com",
+        invisible=False,
+    )
+    roll_generator.d20_sequence = [14, 16, 12, 18]
+    roll_generator.die_sequence = [1, 2]
+    exchange = await send_turn(
+        client,
+        campaign_id,
+        "Атакую гоблина Dagger, рядом союзник.",
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    attack = next(
+        event for event in combat["events"] if event["type"] == "attack"
+    )
+    assert attack["mode"] == "normal"
+    assert attack["damage"] == [
+        {
+            "dice": "1d4",
+            "amount": 1,
+            "type": "Piercing",
+            "critical": False,
+        }
+    ]
+
+    _character_id, manual_campaign, _items = await _rogue_setup(
+        client,
+        db_session,
+        "sneak-manual@example.com",
+        invisible=True,
+    )
+    await add_sheet_attack(
+        client,
+        _character_id,
+        name="Рапирой",
+        attack_bonus=5,
+        damage="1d4+3 Piercing",
+    )
+    roll_generator.d20_sequence = [18, 2, 15, 5, 1, 2]
+    roll_generator.die_sequence = [2]
+    manual = await send_turn(
+        client, manual_campaign, "Атакую гоблина рапирой."
+    )
+    manual_combat = manual["user_message"]["combat"]
+    assert manual_combat is not None
+    manual_attack = next(
+        event
+        for event in manual_combat["events"]
+        if event["type"] == "attack"
+    )
+    assert manual_attack["mode"] == "advantage"
+    assert manual_attack["damage"] == [
+        {
+            "dice": "1d4+3",
+            "amount": 5,
+            "type": "Piercing",
+            "critical": False,
+        }
+    ]
+
+
+async def test_sneak_attack_not_applied_for_non_rogue_or_spell(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    await seed_monsters(db_session)
+    await load_catalog_rows(
+        db_session,
+        [
+            weapon_row(
+                "Dagger",
+                "1d4 Piercing",
+                finesse=True,
+                traits=["Finesse"],
+            )
+        ],
+    )
+    wizard_id, wizard_campaign = await setup_campaign(
+        client, "sneak-wizard@example.com"
+    )
+    await add_character_condition(
+        db_session, wizard_id, condition_key="Invisible"
+    )
+    roll_generator.d20_sequence = [18, 2, 15, 5, 1, 2]
+    roll_generator.die_sequence = [2]
+    wizard_turn = await send_turn(
+        client, wizard_campaign, "Атакую гоблина Dagger."
+    )
+    wizard_combat = wizard_turn["user_message"]["combat"]
+    assert wizard_combat is not None
+    wizard_attack = next(
+        event for event in wizard_combat["events"] if event["type"] == "attack"
+    )
+    assert wizard_attack["mode"] == "advantage"
+    assert wizard_attack["damage"] == [
+        {
+            "dice": "1d4",
+            "amount": 2,
+            "type": "Piercing",
+            "critical": False,
+        }
+    ]
+
+    await seed_monsters(db_session)
+    rogue_id, rogue_campaign, _items = await _rogue_setup(
+        client, db_session, "sneak-spell@example.com"
+    )
+    spell = CatalogRow(
+        category="spell",
+        name="Fire Bolt",
+        level=0,
+        school="Evocation",
+        properties={
+            "requires_attack_roll": True,
+            "attack_type": "ranged",
+            "damage": "1d10 Fire",
+            "damage_structured": {"dice": "1d10", "type": "Fire"},
+        },
+    )
+    await load_catalog(db_session, [spell])
+    spell_item = await db_session.scalar(
+        select(CatalogItem).where(CatalogItem.name == "Fire Bolt")
+    )
+    assert spell_item is not None
+    await add_sheet_spell(
+        client,
+        rogue_id,
+        name="Fire Bolt",
+        level=0,
+        catalog_item_id=str(spell_item.id),
+    )
+    roll_generator.d20_sequence = [18, 2, 15, 5, 1, 2]
+    roll_generator.die_sequence = [7]
+    spell_turn = await send_turn(
+        client, rogue_campaign, "Кастую огненный снаряд в гоблина."
+    )
+    spell_combat = spell_turn["user_message"]["combat"]
+    assert spell_combat is not None
+    spell_attack = next(
+        event for event in spell_combat["events"] if event["type"] == "attack"
+    )
+    assert spell_attack["mode"] == "advantage"
+    assert spell_attack["damage"] == [
+        {
+            "dice": "1d10",
+            "amount": 7,
+            "type": "Fire",
+            "critical": False,
+        }
+    ]
+
+
+async def test_legacy_rogue_gets_sneak_attack_without_losing_resources(
+    client: AsyncClient,
+    db_session,
+    roll_generator: FixedRollGenerator,
+) -> None:
+    character_id, campaign_id = await setup_campaign(
+        client,
+        "legacy-sneak@example.com",
+        level=3,
+        character_class="Rogue",
+        background="Criminal",
+        background_ability_bonus={"dexterity": 2, "constitution": 1},
+        strength=8,
+        dexterity=16,
+        constitution=14,
+        intelligence=12,
+        wisdom=10,
+        charisma=10,
+        max_hp=24,
+        armor_class=16,
+        data={"skill_proficiencies": ["Deception", "Stealth"]},
+    )
+
+    def corrupt(data: dict) -> None:
+        data["class_resources"] = {
+            "sneak_attack": {"dice": "99d20"},
+            "custom_resource": {"total": 2, "remaining": 1},
+        }
+
+    await _set_character_data(db_session, character_id, corrupt)
+    roll_generator.die_sequence = [4]
+    exchange = await send_turn(
+        client, campaign_id, "Делаю короткий отдых."
+    )
+    combat = exchange["user_message"]["combat"]
+    assert combat is not None
+    event = combat["events"][0]
+    assert "sneak_attack" not in (event.get("resources_restored") or {})
+    character = await get_character_row(db_session, character_id)
+    assert character.data["class_resources"] == {
+        "sneak_attack": {"dice": "2d6"},
+        "custom_resource": {"total": 2, "remaining": 1},
+    }
+
+
+def test_guard_accepts_sneak_attack_feature_amount() -> None:
+    combat = {
+        "version": 1,
+        "kind": "combat",
+        "initiative": [],
+        "events": [
+            {
+                "type": "attack",
+                "attacker": "Rogue",
+                "target": "Гоблин",
+                "attack_bonus": 5,
+                "d20": 10,
+                "dice": [10],
+                "mode": "advantage",
+                "target_ac": 10,
+                "hit": True,
+                "critical": False,
+                "attack_total": 15,
+                "damage": [
+                    {
+                        "dice": "1d4",
+                        "amount": 2,
+                        "type": "Piercing",
+                        "critical": False,
+                    },
+                    {
+                        "dice": "2d6",
+                        "amount": 7,
+                        "type": "Piercing",
+                        "critical": False,
+                        "feature": "Sneak Attack",
+                    },
+                ],
+            }
+        ],
+    }
+    assert not _has_fabricated_mechanics(
+        "Урон составил 7.", None, combat
+    )
+    assert _has_fabricated_mechanics(
+        "Урон составил 99.", None, combat
+    )

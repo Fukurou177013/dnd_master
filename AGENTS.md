@@ -306,7 +306,7 @@ DC = 8 + PB + мод WIS/CHA, провал — Frightened + Incapacitated до
 персонажа показывают ресурсы, ярость и уклонение. Legacy-персонажи без
 `data.class_resources` инициализируются лениво при входе в бой/отдых.
 Отложенные ресурсы
-(Rogue Sneak Attack, Druid Wild Shape, Ranger Favored Enemy, Action Surge,
+(Druid Wild Shape, Ranger Favored Enemy, Action Surge,
 подклассовые способности) — арбитрские, в data их нет.
 
 Механика черт и ASI (ROADMAP §4.5 срез 3) реализована для ASI, Alert, Archery,
@@ -328,12 +328,28 @@ abilities: [a, b]}` (+1/+1 двум разным) в `data.rule_options.asi_allo
 итоги Savage Attacker; клиентские `feat_ability_bonuses`/`asi_allocations` вне
 `rule_selections` отбрасываются и пересчитываются сервером.
 
+Sneak Attack плута (ROADMAP §4.5 срез 4) реализована: прогрессия
+`data.class_resources.sneak_attack = {"dice": "Nd6"}` (`1d6`–`10d6`) читается из
+колонки `Sneak Attack` таблицы `Rogue Features`, не является расходуемым
+ресурсом (без total/remaining, отдых её не восстанавливает), а legacy Rogue без
+неё лениво дополняется без потери остатков других ресурсов. Дополнительный урон
+наносится автоматически один раз за ход при попадании с итоговым преимуществом
+настоящим оружием каталога с Finesse или Ranged: отдельный `DamageRoll` с
+`feature: "Sneak Attack"`, тип урона как у оружия, крит удваивает и кости
+способности; Savage Attacker и GWF перебрасывают/меняют только базовые кости,
+бонус ярости — отдельный плоский ролл. `DamageRoll.feature` опционален;
+промпт и карточка показывают «особенность: Скрытая атака». Путь через союзника в
+5 футах от цели, Steady Aim, реакции и Extra Attack отложены; `hidden_total`
+сам по себе преимущество не даёт.
+
 Известные пробелы: ручные Skilled (нет полного каталога инструментов), Defense,
 Grappler, Magic Initiate, Two-Weapon Fighting и эпические дары отложены и
 отклоняются как ручной выбор; фиксированная Magic Initiate от Acolyte/Sage
 работает только как фон; Initiative Swap не реализован; Savage Attacker/GWF
 применяются только к связанному с каталогом оружию, безоружный удар и ручные
-строки атак явно `is_weapon=false`. Живая БД требует переимпорта каталога
+строки атак явно `is_weapon=false`; у Sneak Attack реализован только триггер
+преимуществом (союзник в 5 футах, Steady Aim, реакции и Extra Attack отложены).
+Живая БД требует переимпорта каталога
 (`uv run python -m app.scripts.import_catalog`) для `healing_structured` — до
 этого лечение использует fallback-кости `HEAL_SPELLS` без upcast. Magic Items
 A–Z отложены. CI в

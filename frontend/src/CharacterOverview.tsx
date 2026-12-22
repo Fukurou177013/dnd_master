@@ -28,6 +28,7 @@ const RESOURCE_LABELS: Record<string, string> = {
 };
 
 const MARTIAL_ARTS_LABEL = "Боевые искусства";
+const SNEAK_ATTACK_LABEL = "Скрытая атака";
 
 function resourceEntries(
   resources: ClassResourcesState | undefined,
@@ -44,6 +45,17 @@ function resourceEntries(
           key,
           label: MARTIAL_ARTS_LABEL,
           text: die,
+        });
+      }
+      continue;
+    }
+    if (key === "sneak_attack") {
+      const dice = (raw as { dice?: string } | null)?.dice;
+      if (dice) {
+        entries.push({
+          key,
+          label: SNEAK_ATTACK_LABEL,
+          text: `${dice} · при преимуществе`,
         });
       }
       continue;

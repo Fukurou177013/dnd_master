@@ -247,6 +247,12 @@ def test_turn_rules_query_skips_pure_narrative(text: str) -> None:
             "Создаю ячейку 1 уровня из очков.",
             "sorcery points sorcerer feature",
         ),
+        ("Использую скрытую атаку.", "sneak attack rogue feature"),
+        ("Внезапная атака по гоблину.", "sneak attack rogue feature"),
+        (
+            "I use Sneak Attack against the goblin.",
+            "sneak attack rogue feature",
+        ),
     ],
 )
 def test_turn_rules_query_ability_queries(text: str, expected: str) -> None:

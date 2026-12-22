@@ -1,9 +1,19 @@
+from types import SimpleNamespace
 from uuid import UUID
 
 from httpx import AsyncClient
 from sqlalchemy import select
 
 from app.models import Character, User
+from app.rules.class_resources import (
+    compute_class_resources,
+    restored_on_long_rest,
+    restored_on_short_rest,
+    sneak_attack_dice_value,
+)
+from app.rules.rules_catalog import RULES_FILE
+from app.scripts.parse_rules import load_rules_file
+from app.services.rules_catalog import RulesIndex
 
 PASSWORD = "correct horse battery staple"
 
@@ -345,6 +355,15 @@ async def test_class_resources_computed_on_create(
         "lay_on_hands": {"total": 15, "remaining": 15},
     }
 
+    rogue = await _create_with_payload(
+        client,
+        "resources-rogue@example.com",
+        _class_payload("Rogue", level=3),
+    )
+    assert rogue["data"]["class_resources"] == {
+        "sneak_attack": {"dice": "2d6"}
+    }
+
     sorcerer = await _create_with_payload(
         client,
         "resources-sorcerer@example.com",
@@ -391,6 +410,111 @@ async def test_class_resources_survive_client_data_and_recompute(
     }
     assert data["rage"] is None
     assert data["dodge"] is None
+
+
+async def test_rogue_sneak_attack_client_override_is_recomputed(
+    client: AsyncClient,
+) -> None:
+    payload = _class_payload("Rogue", level=3)
+    payload["data"] = {
+        "skills": ["Arcana", "History"],
+        "class_resources": {
+            "sneak_attack": {"dice": "99d20"},
+            "custom": {"total": 5, "remaining": 5},
+        },
+    }
+    created = await _create_with_payload(
+        client, "resources-rogue-client@example.com", payload
+    )
+    assert created["data"]["class_resources"] == {
+        "sneak_attack": {"dice": "2d6"}
+    }
+
+
+SNEAK_ATTACK_PROGRESSION = {
+    1: "1d6",
+    2: "1d6",
+    3: "2d6",
+    5: "3d6",
+    7: "4d6",
+    9: "5d6",
+    11: "6d6",
+    13: "7d6",
+    15: "8d6",
+    17: "9d6",
+    19: "10d6",
+    20: "10d6",
+}
+
+
+def test_sneak_attack_progression_and_dice_validation() -> None:
+    rules = RulesIndex(load_rules_file(RULES_FILE))
+    for level, dice in SNEAK_ATTACK_PROGRESSION.items():
+        resources = compute_class_resources(
+            rules,
+            character_class="Rogue",
+            level=level,
+            charisma_mod=0,
+        )
+        assert resources == {"sneak_attack": {"dice": dice}}
+    assert (
+        compute_class_resources(
+            rules,
+            character_class="Wizard",
+            level=1,
+            charisma_mod=0,
+        )
+        == {}
+    )
+    sources = {"sneak_attack": {"dice": "2d6"}}
+    assert restored_on_long_rest(sources) == {}
+    assert "sneak_attack" not in restored_on_short_rest(
+        rules,
+        character_class="Rogue",
+        level=3,
+        class_resources=sources,
+    )
+    assert sneak_attack_dice_value({"dice": "3d6"}) == "3d6"
+    for invalid in (
+        None,
+        "",
+        "-",
+        "d6",
+        "0d6",
+        "11d6",
+        "2d8",
+        "2d20",
+        "bad",
+        {"dice": 3},
+    ):
+        assert sneak_attack_dice_value(invalid) is None
+
+
+def test_sneak_attack_broken_table_cell_creates_no_resource() -> None:
+    class FakeRules:
+        def __init__(self, cell: str) -> None:
+            self._table = SimpleNamespace(
+                properties={
+                    "columns": ["Level", "Proficiency Bonus", "Class Features", "Sneak Attack"],
+                    "rows": [["1", "+2", "Sneak Attack", cell]],
+                }
+            )
+
+        def get(self, category: str, key: str):
+            if category == "resource_table" and key == "Rogue Features":
+                return self._table
+            return None
+
+    for cell in ("-", "", "d6", "0d6", "2d8", "11d6", "2d20"):
+        assert (
+            compute_class_resources(
+                FakeRules(cell),
+                character_class="Rogue",
+                level=1,
+                charisma_mod=0,
+            )
+            == {}
+        )
 
 
 async def test_character_name_is_stripped_and_current_hp_null_rejected(

@@ -143,6 +143,16 @@ ABILITY_RULES_QUERIES: tuple[tuple[re.Pattern[str], str], ...] = (
         "Magical Cunning warlock feature, Pact Magic spell slots",
     ),
     (
+        re.compile(
+            r"\b(?:скрыт\w*\s+атак\w*|внезапн\w*\s+атак\w*"
+            r"|(?:снейк|сник)\w*\s+атак\w*|sneak\s+attack\w*)"
+        ),
+        (
+            "Sneak Attack rogue feature, Advantage, Finesse weapon, "
+            "Ranged weapon, extra damage"
+        ),
+    ),
+    (
         re.compile(r"\bячейк\w*\b.*\bочк\w*\b|\bочк\w*\b.*\bячейк\w*\b"),
         (
             "Sorcery Points sorcerer feature, Creating Spell Slots, "
@@ -186,6 +196,8 @@ _MECHANIC_HINT = re.compile(
     r"|\bшаг\w*\s+ветр\w*"
     r"|\b(?:бардовск\w*\s+вдохновени\w*|вдохновля\w*)"
     r"|\bмагическ\w*\s+хитрост\w*"
+    r"|\bsneak\s+attack\w*\b"
+    r"|\b(?:скрыт\w*\s+атак\w*|внезапн\w*\s+атак\w*)"
     r"|\b(?:оглуша\w*|оглуши\w*|оглушающ\w*)"
     r"|\bтерпелив\w*\s+защит\w*"
     r"|\bуклон\w*"

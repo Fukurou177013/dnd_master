@@ -7,9 +7,10 @@
 всем этим форматам (fail-closed: нераспознанная ячейка = ресурс
 недоступен).
 
-Отложенные (арбитрские) ресурсы не попадают в data: Rogue Sneak
-Attack, Druid Wild Shape, Ranger Favored Enemy, Fighter Action Surge
-и неклассовые способности.
+Отложенные (арбитрские) ресурсы не попадают в data: Druid Wild Shape,
+Ranger Favored Enemy, Fighter Action Surge и неклассовые способности.
+Информационные ячейки (martial_arts, sneak_attack) хранят только описательные
+поля без total/remaining.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ MAX_ROUNDS = 100
 _PLAIN_INT_RE = re.compile(r"^\d+$")
 _SIGNED_INT_RE = re.compile(r"^[+-]\d+$")
 _DIE_CELL_RE = re.compile(r"^(\d*)d(\d+)$", re.IGNORECASE)
+SNEAK_ATTACK_MAX_DICE = 10
 
 DICE_CELLS_KEYS = ("die",)
 
@@ -89,6 +91,25 @@ def _die_cell(value: str | None) -> str | None:
         return None
     count = match.group(1)
     return f"{count}d{int(match.group(2))}" if count else f"d{int(match.group(2))}"
+
+
+def sneak_attack_dice_value(raw: Any) -> str | None:
+    """Валидная кость Sneak Attack: явное число костей 1..10 и только d6."""
+    if isinstance(raw, dict):
+        raw = raw.get("dice")
+    if not isinstance(raw, str):
+        return None
+    match = _DIE_CELL_RE.fullmatch(raw.strip())
+    if match is None:
+        return None
+    count_raw = match.group(1)
+    if not count_raw:
+        return None
+    count = int(count_raw)
+    sides = int(match.group(2))
+    if not 1 <= count <= SNEAK_ATTACK_MAX_DICE or sides != 6:
+        return None
+    return f"{count}d6"
 
 
 def _feature_level(
@@ -164,6 +185,12 @@ def compute_class_resources(
             _int_cell(_cell(table, column="Channel Divinity", level=level)),
         )
         uses("lay_on_hands", 5 * level)
+    elif character_class == "Rogue":
+        die = sneak_attack_dice_value(
+            _cell(table, column="Sneak Attack", level=level)
+        )
+        if die is not None:
+            resources["sneak_attack"] = {"dice": die}
     elif character_class == "Sorcerer":
         sorcery = _int_cell(_cell(table, column="Sorcery Points", level=level))
         uses("sorcery_points", sorcery)

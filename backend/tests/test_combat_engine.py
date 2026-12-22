@@ -55,6 +55,7 @@ from app.rules.conditions import (
 from app.rules.rests import resolve_long_rest, resolve_short_rest
 from app.services.combat import (
     _execute_attack,
+    _prepare_attack,
     _tick_rage_rounds,
     _TurnAttackState,
     attack_candidates,
@@ -130,6 +131,16 @@ def test_damage_roll_payload_optional_feat_fields() -> None:
         "critical": False,
         "applied_feats": ["Great Weapon Fighting", "Savage Attacker"],
         "alternate_amount": 3,
+    }
+    with_feature = DamageRoll(
+        "2d6", 7, "Piercing", feature="Sneak Attack"
+    )
+    assert with_feature.to_payload() == {
+        "dice": "2d6",
+        "amount": 7,
+        "type": "Piercing",
+        "critical": False,
+        "feature": "Sneak Attack",
     }
 
 
@@ -244,6 +255,389 @@ def test_savage_attacker_once_per_turn_and_miss_does_not_consume() -> None:
     assert next_turn.damage[0].amount == 8
     assert next_turn.damage[0].alternate_amount == 6
     assert next_turn.damage[0].applied_feats == ["Savage Attacker"]
+
+
+def _rogue_character(
+    *,
+    character_class: str = "Rogue",
+    dice: str = "2d6",
+    feat_effects: dict | None = None,
+    rage: dict | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        name="Rogue",
+        character_class=character_class,
+        data={
+            "class_resources": {"sneak_attack": {"dice": dice}},
+            "passive_effects": {"feat_effects": feat_effects or {}},
+            "rage": rage,
+        },
+    )
+
+
+def _sneak_creature() -> dict:
+    return {
+        "name": "Гоблин",
+        "hp": 100,
+        "max_hp": 100,
+        "temp_hp": 0,
+        "is_monster": True,
+        "conditions": {},
+        "ac": 10,
+    }
+
+
+def _sneak_attack(
+    *,
+    name: str = "Dagger",
+    damage: str = "1d4 Piercing",
+    ability: str = "dexterity",
+    ranged: bool = False,
+    traits: list[str] | None = None,
+    is_weapon: bool = True,
+    kind: str = "weapon",
+) -> dict:
+    return {
+        "name": name,
+        "attack_bonus": 5,
+        "damage": damage,
+        "ability": ability,
+        "kind": kind,
+        "ranged": ranged,
+        "is_weapon": is_weapon,
+        "weapon_traits": list(traits if traits is not None else ["Finesse"]),
+        "versatile_damage": None,
+        "applied_feats": [],
+    }
+
+
+def _run_sneak_strike(
+    character: SimpleNamespace,
+    generator: FixedRollGenerator,
+    turn_state: _TurnAttackState | None,
+    *,
+    flags: dict | None = None,
+    effects: dict | None = None,
+    attack: dict | None = None,
+    sneak_attack_dice: str | None = "2d6",
+    die_minimum: int | None = None,
+    creature: dict | None = None,
+    state: dict | None = None,
+) -> tuple[dict, list]:
+    chosen_attack = attack or _sneak_attack()
+    if state is None:
+        state = {"creatures": {"goblin-1": creature or _sneak_creature()}}
+    events: list = []
+    _execute_attack(
+        character,
+        attack=chosen_attack,
+        creature_id="goblin-1",
+        creature=state["creatures"]["goblin-1"],
+        state=state,
+        generator=generator,
+        events=events,
+        character_flags=flags,
+        effects=effects,
+        die_minimum=die_minimum,
+        is_weapon=chosen_attack.get("is_weapon") is True,
+        sneak_attack_dice=sneak_attack_dice,
+        turn_state=turn_state,
+    )
+    return state, events
+
+
+def _attack_event(events: list) -> AttackEvent:
+    return next(event for event in events if isinstance(event, AttackEvent))
+
+
+def test_prepare_attack_sneak_suitability() -> None:
+    state = {"creatures": {"goblin-1": _sneak_creature()}}
+
+    def prepared_dice(
+        attack: dict,
+        *,
+        character_class: str = "Rogue",
+        dice: str = "2d6",
+    ) -> str | None:
+        prepared, reason = _prepare_attack(
+            "атакую гоблина",
+            attacks=[attack],
+            state=state,
+            monsters=[],
+            character=_rogue_character(
+                character_class=character_class, dice=dice
+            ),
+        )
+        assert reason is None
+        assert prepared is not None
+        return prepared.sneak_attack_dice
+
+    assert prepared_dice(_sneak_attack(ability="strength")) == "2d6"
+    assert prepared_dice(_sneak_attack(ability="dexterity")) == "2d6"
+    assert (
+        prepared_dice(
+            _sneak_attack(
+                name="Shortbow",
+                damage="1d6 Piercing",
+                ability="dexterity",
+                ranged=True,
+                traits=["Two-Handed"],
+            )
+        )
+        == "2d6"
+    )
+    assert (
+        prepared_dice(_sneak_attack(traits=[]))
+        is None
+    )
+    assert (
+        prepared_dice(
+            _sneak_attack(
+                name="Fire Bolt",
+                damage="1d10 Fire",
+                ranged=True,
+                traits=[],
+                is_weapon=False,
+                kind="spell",
+            )
+        )
+        is None
+    )
+    assert (
+        prepared_dice(_sneak_attack(is_weapon=False, traits=["Finesse"]))
+        is None
+    )
+    assert (
+        prepared_dice(_sneak_attack(is_weapon=False, traits=[])) is None
+    )
+    assert (
+        prepared_dice(_sneak_attack(), character_class="Fighter") is None
+    )
+    assert prepared_dice(_sneak_attack(), dice="99d20") is None
+    assert prepared_dice(_sneak_attack(), dice="bad") is None
+
+
+def test_sneak_attack_requires_advantage_and_weapon() -> None:
+    character = _rogue_character()
+    cases = [
+        ({}, {"conditions": {}, "effects": {}}, [10], [2]),
+        (
+            {"disadvantage_on": ["attack_roll"]},
+            {"conditions": {}, "effects": {}},
+            [10, 8],
+            [2],
+        ),
+        (
+            {"advantage_on": ["attack_roll"], "disadvantage_on": ["attack_roll"]},
+            {"conditions": {}, "effects": {}},
+            [10],
+            [2],
+        ),
+        (
+            {"advantage_on": ["attack_roll"]},
+            {
+                "conditions": {"Invisible": {}},
+                "effects": {
+                    "Invisible": {"attacks_against_disadvantage": True}
+                },
+            },
+            [10],
+            [2],
+        ),
+    ]
+    for flags, target, d20s, dice in cases:
+        generator = FixedRollGenerator(
+            d20_sequence=list(d20s), die_sequence=list(dice)
+        )
+        creature = _sneak_creature()
+        creature["conditions"] = target["conditions"]
+        turn_state = _TurnAttackState()
+        _state, events = _run_sneak_strike(
+            character,
+            generator,
+            turn_state,
+            flags=flags,
+            effects=target["effects"],
+            creature=creature,
+        )
+        attack = _attack_event(events)
+        assert attack.hit is True
+        assert len(attack.damage) == 1
+        assert attack.damage[0].feature is None
+        assert turn_state.sneak_attack_used is False
+
+    generator = FixedRollGenerator(
+        d20_sequence=[10, 5], die_sequence=[2, 3, 4]
+    )
+    turn_state = _TurnAttackState()
+    _state, events = _run_sneak_strike(
+        character,
+        generator,
+        turn_state,
+        flags={"advantage_on": ["attack_roll"]},
+    )
+    attack = _attack_event(events)
+    assert [roll.amount for roll in attack.damage] == [2, 7]
+    sneak = attack.damage[1]
+    assert sneak.dice == "2d6"
+    assert sneak.damage_type == "Piercing"
+    assert sneak.feature == "Sneak Attack"
+    assert sneak.applied_feats == []
+    assert turn_state.sneak_attack_used is True
+    damage_event = next(
+        event for event in events if getattr(event, "type", None) == "damage"
+    )
+    assert damage_event.damage_amount == 9
+
+    no_weapon = _sneak_attack(is_weapon=False, traits=["Finesse"])
+    generator = FixedRollGenerator(
+        d20_sequence=[10, 5], die_sequence=[2]
+    )
+    _state, events = _run_sneak_strike(
+        character,
+        generator,
+        _TurnAttackState(),
+        flags={"advantage_on": ["attack_roll"]},
+        attack=no_weapon,
+    )
+    assert len(_attack_event(events).damage) == 1
+
+
+def test_sneak_attack_miss_and_once_per_turn() -> None:
+    character = _rogue_character()
+    generator = FixedRollGenerator(
+        d20_sequence=[1, 2, 10, 5, 12, 8, 11, 6],
+        die_sequence=[2, 3, 4, 4, 1, 1, 2],
+    )
+    state = {"creatures": {"goblin-1": _sneak_creature()}}
+    turn_state = _TurnAttackState()
+    flags = {"advantage_on": ["attack_roll"]}
+
+    _state, miss_events = _run_sneak_strike(
+        character, generator, turn_state, flags=flags, state=state
+    )
+    miss = _attack_event(miss_events)
+    assert miss.hit is False
+    assert miss.damage == ()
+    assert turn_state.sneak_attack_used is False
+
+    _state, first_events = _run_sneak_strike(
+        character, generator, turn_state, flags=flags, state=state
+    )
+    first = _attack_event(first_events)
+    assert [roll.amount for roll in first.damage] == [2, 7]
+    assert first.damage[1].feature == "Sneak Attack"
+    assert turn_state.sneak_attack_used is True
+
+    _state, second_events = _run_sneak_strike(
+        character, generator, turn_state, flags=flags, state=state
+    )
+    second = _attack_event(second_events)
+    assert [roll.amount for roll in second.damage] == [4]
+    assert second.damage[0].feature is None
+
+    _state, next_events = _run_sneak_strike(
+        character,
+        generator,
+        _TurnAttackState(),
+        flags=flags,
+        state=state,
+    )
+    next_turn = _attack_event(next_events)
+    assert [roll.amount for roll in next_turn.damage] == [1, 3]
+    assert next_turn.damage[1].feature == "Sneak Attack"
+    assert generator.die_sequence == []
+
+
+def test_sneak_attack_critical_doubles_both_pools() -> None:
+    character = _rogue_character()
+    generator = FixedRollGenerator(
+        d20_sequence=[20, 2], die_sequence=[1, 2, 1, 1, 2, 2]
+    )
+    _state, events = _run_sneak_strike(
+        character,
+        generator,
+        _TurnAttackState(),
+        flags={"advantage_on": ["attack_roll"]},
+    )
+    attack = _attack_event(events)
+    assert attack.critical is True
+    assert attack.damage[0].dice == "1d4"
+    assert attack.damage[0].amount == 3
+    sneak = attack.damage[1]
+    assert sneak.dice == "2d6"
+    assert sneak.amount == 6
+    assert sneak.critical is True
+    assert sneak.feature == "Sneak Attack"
+
+
+def test_sneak_attack_with_savage_attacker_rerolls_only_weapon() -> None:
+    character = _rogue_character(
+        feat_effects={"weapon_damage_reroll_once_per_turn": True}
+    )
+    generator = FixedRollGenerator(
+        d20_sequence=[10, 5], die_sequence=[1, 4, 2, 3]
+    )
+    _state, events = _run_sneak_strike(
+        character,
+        generator,
+        _TurnAttackState(),
+        flags={"advantage_on": ["attack_roll"]},
+    )
+    attack = _attack_event(events)
+    base = attack.damage[0]
+    assert base.amount == 4
+    assert base.alternate_amount == 1
+    assert base.applied_feats == ["Savage Attacker"]
+    sneak = attack.damage[1]
+    assert sneak.amount == 5
+    assert sneak.dice == "2d6"
+    assert sneak.feature == "Sneak Attack"
+    assert sneak.applied_feats == []
+    assert generator.die_sequence == []
+
+
+def test_sneak_attack_ignores_gwf_and_rage_adds_flat_once() -> None:
+    character = _rogue_character(rage={"damage_bonus": 2})
+    generator = FixedRollGenerator(
+        d20_sequence=[10, 5], die_sequence=[1, 1, 2]
+    )
+    _state, events = _run_sneak_strike(
+        character,
+        generator,
+        _TurnAttackState(),
+        flags={"advantage_on": ["attack_roll"]},
+        attack=_sneak_attack(ability="strength"),
+        die_minimum=3,
+    )
+    attack = _attack_event(events)
+    base, sneak, rage = attack.damage
+    assert base.amount == 3
+    assert base.applied_feats == ["Great Weapon Fighting"]
+    assert sneak.dice == "2d6"
+    assert sneak.amount == 3
+    assert sneak.feature == "Sneak Attack"
+    assert rage.dice == "+2"
+    assert rage.amount == 2
+    assert rage.feature is None
+
+
+def test_sneak_attack_invalid_dice_never_rolls_extra() -> None:
+    character = _rogue_character(dice="99d20")
+    generator = FixedRollGenerator(
+        d20_sequence=[10, 5], die_sequence=[2]
+    )
+    _state, events = _run_sneak_strike(
+        character,
+        generator,
+        _TurnAttackState(),
+        flags={"advantage_on": ["attack_roll"]},
+        sneak_attack_dice="99d20",
+    )
+    attack = _attack_event(events)
+    assert len(attack.damage) == 1
+    assert attack.damage[0].feature is None
+    assert generator.die_sequence == []
 
 
 def test_scaled_cantrip_dice_follows_character_level() -> None:
