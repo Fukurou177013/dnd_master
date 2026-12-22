@@ -49,6 +49,7 @@ from app.services.llm import (
     EmbeddingProvider,
     ProviderError,
     ProviderUnavailableError,
+    _is_degenerate,
 )
 from app.services.moderation import moderate_content
 from app.services.retrieval import (
@@ -66,8 +67,8 @@ logger = logging.getLogger(__name__)
 
 CAMPAIGN_LOCK_SEED = 20261116
 INTRO_MIN_LENGTH = 80
-INTRO_MAX_OUTPUT_TOKENS = 800
-TURN_MAX_OUTPUT_TOKENS = 800
+INTRO_MAX_OUTPUT_TOKENS = 1600
+TURN_MAX_OUTPUT_TOKENS = 1600
 
 _RESULT_NUMBER = r"(?<![\w+\-−])(?<![+\-−]\s)\d+(?!\s*[dд]\d)"
 _RESULT_NUMBER_RE = re.compile(_RESULT_NUMBER)
@@ -808,14 +809,27 @@ def _chat_messages(
             ),
         ),
     ]
+    pending_user: ChatMessage | None = None
     for message in history[-settings.recent_message_limit :]:
         if (
-            message.role in {"user", "assistant"}
-            and not message.message_metadata.get("policy_blocked")
+            message.role not in {"user", "assistant"}
+            or message.message_metadata.get("policy_blocked")
         ):
-            messages.append(
-                ChatMessage(role=message.role, content=message.content)
-            )
+            continue
+        content = message.content.strip()
+        if not content:
+            continue
+        if message.role == "user":
+            pending_user = ChatMessage(role="user", content=content)
+            continue
+        if _is_degenerate(content, "stop"):
+            continue
+        if pending_user is not None:
+            messages.append(pending_user)
+            pending_user = None
+        messages.append(ChatMessage(role="assistant", content=content))
+    if pending_user is not None:
+        messages.append(pending_user)
     return messages
 
 
@@ -1027,14 +1041,15 @@ async def _ensure_user_message(
     roll_generator: RollGenerator,
     incoming_blocked: bool,
     inspiration_awarded: bool,
+    existing_user: CampaignMessage | None = None,
 ) -> tuple[CampaignMessage, dict[str, Any] | None, dict[str, Any] | None, CampaignExchange | None]:
     await _lock_campaign(db, campaign.id)
     try:
         await db.refresh(character)
         if inspiration_awarded and character.inspiration:
             inspiration_awarded = False
-        user_message: CampaignMessage | None = None
-        if payload.client_message_id:
+        user_message: CampaignMessage | None = existing_user
+        if user_message is None and payload.client_message_id:
             user_message = await get_message_by_client_id(
                 db, campaign.id, payload.client_message_id
             )
@@ -1269,25 +1284,35 @@ async def run_turn(
         existing_user = await get_message_by_client_id(
             db, campaign.id, payload.client_message_id
         )
-        if existing_user is not None:
-            existing_assistant = await get_assistant_reply(
-                db, campaign.id, existing_user.id
-            )
-            if existing_assistant is not None:
-                await db.commit()
-                return CampaignExchange(
-                    user_message=_to_public(existing_user),
-                    assistant_message=_to_public(existing_assistant),
-                    memory_update_scheduled=False,
-                    inspiration_awarded=bool(
-                        existing_user.message_metadata.get(
-                            "inspiration_awarded"
-                        )
-                    ),
+    if existing_user is None:
+        latest = await list_messages(db, campaign.id, limit=1)
+        if latest and latest[-1].role == "user":
+            candidate = latest[-1]
+            if candidate.content.strip() == payload.content.strip():
+                existing_assistant = await get_assistant_reply(
+                    db, campaign.id, candidate.id
                 )
-            incoming_blocked = bool(
-                existing_user.message_metadata.get("policy_blocked")
+                if existing_assistant is None:
+                    existing_user = candidate
+    if existing_user is not None:
+        existing_assistant = await get_assistant_reply(
+            db, campaign.id, existing_user.id
+        )
+        if existing_assistant is not None:
+            await db.commit()
+            return CampaignExchange(
+                user_message=_to_public(existing_user),
+                assistant_message=_to_public(existing_assistant),
+                memory_update_scheduled=False,
+                inspiration_awarded=bool(
+                    existing_user.message_metadata.get(
+                        "inspiration_awarded"
+                    )
+                ),
             )
+        incoming_blocked = bool(
+            existing_user.message_metadata.get("policy_blocked")
+        )
     await db.commit()
 
     inspiration_awarded = False
@@ -1320,6 +1345,7 @@ async def run_turn(
         roll_generator=roll_generator,
         incoming_blocked=incoming_blocked,
         inspiration_awarded=inspiration_awarded,
+        existing_user=existing_user,
     )
     if replay is not None:
         return replay

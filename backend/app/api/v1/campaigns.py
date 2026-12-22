@@ -1,3 +1,4 @@
+import logging
 import uuid
 from typing import Annotated
 
@@ -44,6 +45,8 @@ from app.services.llm import (
 from app.services.moderation import moderate_content
 from app.services.rate_limit import allow_request
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
@@ -53,6 +56,13 @@ Moderation = Annotated[ChatProvider, Depends(get_moderation_provider)]
 Inspiration = Annotated[ChatProvider, Depends(get_inspiration_provider)]
 Embeddings = Annotated[EmbeddingProvider, Depends(get_embedding_provider)]
 Rolls = Annotated[RollGenerator, Depends(get_roll_generator)]
+
+
+def _failure_reason(exc: Exception) -> str:
+    reason = str(exc).strip()
+    if not reason:
+        return "причина неизвестна"
+    return reason[:240]
 
 
 @router.get("", response_model=list[CampaignPublic])
@@ -128,16 +138,19 @@ async def create_my_campaign(
             detail="Персонаж не найден",
         ) from exc
     except ProviderTimeoutError as exc:
+        logger.warning("Мастер не ответил вовремя при создании кампании: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             detail="Мастер не ответил вовремя. Кампания не создана, повторите запрос.",
         ) from exc
     except ProviderUnavailableError as exc:
+        logger.warning("Не удалось начать кампанию: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
                 "Не удалось начать кампанию: провайдер модели недоступен или "
-                "вернул ошибку. Кампания не создана, повторите запрос."
+                f"вернул ошибку ({_failure_reason(exc)}). "
+                "Кампания не создана, повторите запрос."
             ),
         ) from exc
 
@@ -244,15 +257,18 @@ async def send_campaign_message(
             detail=str(exc),
         ) from exc
     except ProviderTimeoutError as exc:
+        logger.warning("Мастер не ответил вовремя в кампании %s: %s", campaign_id, exc)
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             detail="Мастер не ответил вовремя. Сообщение сохранено, повторите запрос.",
         ) from exc
     except ProviderUnavailableError as exc:
+        logger.warning("Мастер недоступен в кампании %s: %s", campaign_id, exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
                 "Не удалось получить ответ мастера: провайдер модели недоступен "
-                "или вернул ошибку. Сообщение сохранено, повторите запрос."
+                f"или вернул ошибку ({_failure_reason(exc)}). "
+                "Сообщение сохранено, повторите запрос."
             ),
         ) from exc
