@@ -20,6 +20,7 @@ from app.services.game_master import (
     TURN_MAX_OUTPUT_TOKENS,
     _ensure_assistant_message,
     _has_fabricated_mechanics,
+    _has_language_corruption,
     _has_untranslated_terms,
     _update_campaign_summary,
 )
@@ -361,6 +362,7 @@ async def test_campaign_creation_releases_db_transaction_before_llm(
         *,
         temperature: float,
         max_tokens: int,
+        frequency_penalty: float | None = None,
     ) -> str:
         transaction_states.append(
             (
@@ -372,6 +374,7 @@ async def test_campaign_creation_releases_db_transaction_before_llm(
             messages,
             temperature=temperature,
             max_tokens=max_tokens,
+            frequency_penalty=frequency_penalty,
         )
 
     fake_chat.complete = inspect_transaction
@@ -892,6 +895,131 @@ def test_prompts_include_russian_terminology_glossary() -> None:
     assert (
         _has_untranslated_terms("Ваш покровитель заключил договор.") is False
     )
+    assert (
+        _has_language_corruption(
+            "Мы возьмём то же самое наinstru **и** на рассвете."
+        )
+        is True
+    )
+    assert (
+        _has_language_corruption(
+            "Снаружи раздаётся стук: creepy creepily creep creep."
+        )
+        is True
+    )
+    assert (
+        _has_language_corruption(
+            "Сер Каллоглот из Ветр scene... из полка Чёрной Гривы."
+        )
+        is True
+    )
+    assert _has_language_corruption("Он выглядит «newer» в этом свете.") is True
+    assert _has_language_corruption("The guard steps forward and waits.") is True
+    assert (
+        _has_language_corruption(
+            "Ты бросаешь Eldritch Blast в сыщика, а Hex искажает тень."
+        )
+        is False
+    )
+    assert (
+        _has_language_corruption(
+            "Заклинание Protection from Evil and Good окутывает тебя."
+        )
+        is False
+    )
+    assert (
+        _has_language_corruption(
+            "Ты — тифлинг-воин (Fighter), проверка d20 против AC и DC."
+        )
+        is False
+    )
+    assert _has_language_corruption("Свиньи на заставе есть — и не одна.") is False
+
+
+async def test_intro_language_corruption_is_retried(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    await register_and_login(client, "intro-language@example.com")
+    character_id = await create_character(client)
+    clean_intro = fake_chat.intro_response
+    fake_chat.intro_responses = [
+        f"Снаружи раздаётся creepy creepily creep. {clean_intro}",
+        clean_intro,
+    ]
+
+    response = await client.post(
+        "/api/v1/campaigns",
+        json=campaign_payload(character_id),
+    )
+    assert response.status_code == 201, response.text
+    assert len(fake_chat.intro_calls) == 2
+    assert "Не вставляй английские" in fake_chat.intro_calls[1][0].content
+    intro_call_index = fake_chat.calls.index(fake_chat.intro_calls[-1])
+    assert fake_chat.frequency_penalties[intro_call_index] == 0.0
+
+    messages = (
+        await client.get(
+            f"/api/v1/campaigns/{response.json()['id']}/messages"
+        )
+    ).json()
+    assert messages[0]["content"] == clean_intro
+
+
+async def test_master_language_corruption_is_retried(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_chat.answers = [
+        "Снаружи раздаётся стук: creepy creepily creep creep.",
+        "Снаружи раздаётся тихий стук копыт по грязи.",
+    ]
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я прислушиваюсь.",
+            "client_message_id": "language-retry",
+        },
+    )
+    assert response.status_code == 200, response.text
+    exchange = response.json()
+    assert (
+        exchange["assistant_message"]["content"]
+        == "Снаружи раздаётся тихий стук копыт по грязи."
+    )
+    assert len(fake_chat.answer_calls) == 2
+    assert (
+        "Не вставляй английские" in fake_chat.answer_calls[1][0].content
+    )
+    retry_index = fake_chat.calls.index(fake_chat.answer_calls[-1])
+    assert fake_chat.frequency_penalties[retry_index] == 0.0
+
+
+async def test_master_mixed_script_rejected_after_retry(
+    client: AsyncClient,
+    fake_chat: FakeChatProvider,
+) -> None:
+    _, campaign_id = await setup_campaign(client)
+    fake_chat.answers = [
+        "Мы возьмём то же самое наinstru и на рассвете.",
+        "Снова сцена с Ветр scene и creepy creepily.",
+    ]
+
+    response = await client.post(
+        f"/api/v1/campaigns/{campaign_id}/messages",
+        json={
+            "content": "Я жду.",
+            "client_message_id": "language-rejected",
+        },
+    )
+    assert response.status_code == 503
+    assert len(fake_chat.answer_calls) == 2
+    messages = (
+        await client.get(f"/api/v1/campaigns/{campaign_id}/messages")
+    ).json()
+    assert messages[-1]["role"] == "user"
 
 
 async def test_master_untranslated_terms_are_retried(
@@ -1300,16 +1428,23 @@ async def test_history_drops_orphans_duplicates_and_degenerate_replies(
     await add_message(
         db_session,
         campaign_id=campaign.id,
+        role="assistant",
+        content="Конь рвётся из стреножения огн rel==[\"\"]",
+        metadata={"reply_to": "broken"},
+    )
+    await add_message(
+        db_session,
+        campaign_id=campaign.id,
         role="user",
-        content="Пойти ближе",
+        content="Я оглядываюсь.",
         metadata={},
     )
     await add_message(
         db_session,
         campaign_id=campaign.id,
         role="assistant",
-        content="Конь рвётся из стреножения огн rel==[\"\"]",
-        metadata={"reply_to": "broken"},
+        content="Снаружи раздаётся стук: creepy creepily creep creep.",
+        metadata={"reply_to": "broken-language"},
     )
 
     response = await client.post(
@@ -1321,6 +1456,7 @@ async def test_history_drops_orphans_duplicates_and_degenerate_replies(
     contents = [message.content for message in fake_chat.answer_calls[-1]]
     assert "Пойти ближе" not in contents
     assert all("rel==" not in content for content in contents)
+    assert all("creepy" not in content for content in contents)
     assert (
         sum(
             message.role == "user" and message.content == "Я иду вперёд."
@@ -1494,8 +1630,9 @@ class _GatedSummaryChat:
         temperature: float,
         max_tokens: int,
         timeout: float | None = None,
+        frequency_penalty: float | None = None,
     ) -> str:
-        del messages, temperature, max_tokens, timeout
+        del messages, temperature, max_tokens, timeout, frequency_penalty
         self.started.set()
         await self.release.wait()
         return (
