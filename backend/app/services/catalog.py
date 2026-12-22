@@ -52,12 +52,15 @@ async def validate_catalog_ids(
     catalog_ids: set[uuid.UUID],
     *,
     category: CatalogCategory | None = None,
+    categories: tuple[CatalogCategory, ...] | None = None,
 ) -> dict[uuid.UUID, CatalogItem]:
     if not catalog_ids:
         return {}
     statement = select(CatalogItem).where(CatalogItem.id.in_(catalog_ids))
     if category is not None:
         statement = statement.where(CatalogItem.category == category)
+    if categories is not None:
+        statement = statement.where(CatalogItem.category.in_(categories))
     items = list(await db.scalars(statement))
     found = {item.id: item for item in items}
     if catalog_ids - found.keys():

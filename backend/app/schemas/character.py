@@ -57,6 +57,13 @@ REQUIRED_UPDATE_FIELDS = {
 }
 
 
+def _strip_name(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("Имя не может быть пустым")
+    return stripped
+
+
 class CharacterBase(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     level: int = Field(ge=1, le=20)
@@ -75,6 +82,11 @@ class CharacterBase(BaseModel):
     speed: int = Field(ge=0)
     notes: str | None = Field(default=None, max_length=10000)
     data: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def strip_character_name(cls, value: str) -> str:
+        return _strip_name(value)
 
     @field_validator("data")
     @classmethod
@@ -121,6 +133,13 @@ class CharacterUpdate(BaseModel):
     speed: int | None = Field(default=None, ge=0)
     notes: str | None = Field(default=None, max_length=10000)
     data: dict[str, Any] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def strip_character_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        return _strip_name(value)
 
     @field_validator("data")
     @classmethod
@@ -223,6 +242,7 @@ class CharacterSheetUpdate(BaseModel):
 class CharacterPublic(CharacterBase):
     id: uuid.UUID
     inspiration: bool = False
+    temp_hp: int = 0
     inventory: list[CharacterItemPublic] = Field(default_factory=list)
     spells: list[CharacterSpellPublic] = Field(default_factory=list)
     attacks: list[CharacterAttackPublic] = Field(default_factory=list)
@@ -236,6 +256,7 @@ class CharacterPublic(CharacterBase):
 class CharacterSummary(CharacterBase):
     id: uuid.UUID
     inspiration: bool = False
+    temp_hp: int = 0
     created_at: datetime
     updated_at: datetime
 

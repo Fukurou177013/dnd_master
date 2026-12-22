@@ -331,6 +331,10 @@ export function CharacterForm({
   const [method, setMethod] = useState<AbilityScoreMethod | null>(
     initial.ability_score_method,
   );
+  const methodRef = useRef(method);
+  useEffect(() => {
+    methodRef.current = method;
+  }, [method]);
   const [stats, setStats] = useState<Stats>(initial.stats);
   const [standardPicks, setStandardPicks] = useState<
     Partial<Record<AbilityKey, number>>
@@ -642,6 +646,14 @@ export function CharacterForm({
       options.level.max,
     );
     setLevel(clamped);
+    if (subclass) {
+      const selectedSubclass = options.subclasses.find(
+        (item) => item.key === subclass,
+      );
+      if (selectedSubclass && selectedSubclass.level_requirement > clamped) {
+        setSubclass("");
+      }
+    }
     reconcileFeats(clamped, species, characterClass, background);
     setLanguages((previous) =>
       reconcileLanguages(previous, options, characterClass, clamped),
@@ -661,11 +673,28 @@ export function CharacterForm({
   }
 
   function toggleFeat(key: string) {
-    setFeats((previous) =>
-      previous.includes(key)
-        ? previous.filter((item) => item !== key)
-        : [...previous, key],
-    );
+    const feat = featByKey.get(key);
+    setFeats((previous) => {
+      if (previous.includes(key)) {
+        return previous.filter((item) => item !== key);
+      }
+      let next = previous;
+      if (feat?.category === "Origin") {
+        next = next.filter((item) => {
+          const other = featByKey.get(item);
+          return !(
+            other?.category === "Origin" &&
+            item !== featContext.backgroundOriginFeat
+          );
+        });
+      }
+      if (feat?.category === "Fighting Style") {
+        next = next.filter(
+          (item) => featByKey.get(item)?.category !== "Fighting Style",
+        );
+      }
+      return [...next, key];
+    });
   }
 
   function toggleLanguage(language: string) {
@@ -733,10 +762,14 @@ export function CharacterForm({
   }
 
   async function handleRoll() {
+    const requestMethod = method;
     setRolling(true);
     setFormError(null);
     try {
       const result = await api.rollAbilityScores();
+      if (methodRef.current !== requestMethod) {
+        return;
+      }
       setStats({ ...result.scores });
       setRolled(true);
     } catch (rollError) {
@@ -1050,7 +1083,15 @@ export function CharacterForm({
                     onChange={() => toggleFeat(feat.key)}
                   />
                   <span>{feat.name}</span>
-                  <small className="muted">{feat.category ?? "черта"}</small>
+                  <small className="muted">
+                    {[
+                      feat.category ?? "черта",
+                      feat.prerequisites,
+                      feat.repeatable ? "повторяемая" : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </small>
                 </label>
               ))}
             </div>

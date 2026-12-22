@@ -165,10 +165,17 @@ def compute_class_resources(
         )
         uses("lay_on_hands", 5 * level)
     elif character_class == "Sorcerer":
-        uses(
-            "sorcery_points",
-            _int_cell(_cell(table, column="Sorcery Points", level=level)),
+        sorcery = _int_cell(_cell(table, column="Sorcery Points", level=level))
+        uses("sorcery_points", sorcery)
+        feature = _feature_level(
+            rules, character_class, "Sorcerous Restoration"
         )
+        if (
+            feature is not None
+            and level >= feature
+            and "sorcery_points" in resources
+        ):
+            resources["sorcery_points"]["sorcerous_restoration_used"] = False
     elif character_class == "Warlock":
         available = _feature_level(rules, character_class, "Magical Cunning")
         if available is not None and level >= available:
@@ -202,14 +209,19 @@ def preserve_remaining(
             and previous_entry["total"] == total
         ):
             remaining = min(max(previous_entry["remaining"], 0), total)
-            preserved[key] = {**entry, "remaining": remaining}
+            preserved_entry = {**entry, "remaining": remaining}
+            if isinstance(entry.get("sorcerous_restoration_used"), bool):
+                preserved_entry["sorcerous_restoration_used"] = bool(
+                    previous_entry.get("sorcerous_restoration_used", False)
+                )
+            preserved[key] = preserved_entry
         else:
             preserved[key] = entry
     return preserved
 
 
 SHORT_REST_FULL_KEYS = ("focus_points",)
-SHORT_REST_PLUS_ONE_KEYS = ("second_wind", "channel_divinity")
+SHORT_REST_PLUS_ONE_KEYS = ("second_wind", "channel_divinity", "rages")
 SORCERY_SLOT_COST: dict[int, int] = {1: 2, 2: 3, 3: 5, 4: 6, 5: 7}
 SORCERY_SLOT_MAX_LEVEL = 5
 
@@ -223,11 +235,12 @@ def restored_on_short_rest(
 ) -> dict[str, int]:
     """Восстановление классовых ресурсов коротким отдыхом.
 
-    Focus Points — полностью (Monk's Focus); Second Wind и Channel
-    Divinity — по 1 (кап тотала); Bardic Inspiration — полностью с
-    Font of Inspiration (уровень 5); Sorcery Points — половина
-    (округление вверх) с Sorcerous Restoration (уровень 5). Rages и
-    Magical Cunning коротким отдыхом не восстанавливаются."""
+    Focus Points — полностью (Monk's Focus); Second Wind, Channel
+    Divinity и Rages — по 1 (кап тотала); Bardic Inspiration — полностью с
+    Font of Inspiration (уровень 5); Sorcery Points — не больше половины
+    уровня чародея (вниз) с Sorcerous Restoration (уровень 5, один раз
+    до долгого отдыха). Magical Cunning коротким отдыхом не
+    восстанавливается."""
     if not isinstance(class_resources, dict):
         return {}
     restored: dict[str, int] = {}
@@ -274,12 +287,17 @@ def restored_on_short_rest(
             rules, character_class, "Sorcerous Restoration"
         )
         if feature is not None and level >= feature:
-            value = remaining("sorcery_points")
-            if value is not None:
-                total = class_resources["sorcery_points"]["total"]
-                amount = min((total + 1) // 2, total - value)
-                if amount > 0:
-                    restored["sorcery_points"] = amount
+            resource = class_resources.get("sorcery_points")
+            if (
+                isinstance(resource, dict)
+                and not resource.get("sorcerous_restoration_used")
+            ):
+                value = remaining("sorcery_points")
+                if value is not None:
+                    total = resource["total"]
+                    amount = min(level // 2, total - value)
+                    if amount > 0:
+                        restored["sorcery_points"] = amount
     return restored
 
 

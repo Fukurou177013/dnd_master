@@ -1582,6 +1582,10 @@ async def resolve_combat_turn(
             return _deferred(
                 "оглушающий удар доступен только монаху", "attack"
             )
+        if int(getattr(character, "level", 1) or 1) < 5:
+            return _deferred(
+                "оглушающий удар доступен монаху с 5 уровня", "attack"
+            )
         focus = _resource_entry(data_at_start, "focus_points")
         if focus is None or focus["remaining"] <= 0:
             return _deferred(
@@ -2488,10 +2492,17 @@ async def _execute_ability(
         if entry is None:
             return
         wis_mod = _ability_modifier(character, "wisdom")
-        roll = roll_damage(
-            generator,
-            f"1d8{wis_mod:+d}" if wis_mod else "1d8",
+        character_level = int(getattr(character, "level", 1) or 1)
+        dice_count = (
+            1
+            + (1 if character_level >= 7 else 0)
+            + (1 if character_level >= 13 else 0)
+            + (1 if character_level >= 18 else 0)
         )
+        dice_expr = (
+            f"{dice_count}d8{wis_mod:+d}" if wis_mod else f"{dice_count}d8"
+        )
+        roll = roll_damage(generator, dice_expr)
         events.append(
             ResourceEvent(
                 actor=character.name,
@@ -2613,7 +2624,10 @@ async def _execute_ability(
             )
         )
         current_creature = creature
-        for _ in range(2):
+        strike_count = (
+            3 if int(getattr(character, "level", 1) or 1) >= 10 else 2
+        )
+        for _ in range(strike_count):
             _execute_attack(
                 character,
                 attack=unarmed,
@@ -2785,7 +2799,11 @@ async def _execute_ability(
             and isinstance(remaining, int)
             and not isinstance(remaining, bool)
         ):
-            restored = min((total + 1) // 2, total - remaining)
+            character_level = int(getattr(character, "level", 1) or 1)
+            if character_level >= 20:
+                restored = total - remaining
+            else:
+                restored = min((total + 1) // 2, total - remaining)
             if restored > 0:
                 character.data = {
                     **data,
@@ -3849,9 +3867,17 @@ async def _resolve_rest(
         )
         resources_restored: dict[str, int] | None = None
         if restored:
-            updated_data["class_resources"] = _apply_resource_restore(
+            applied_resources = _apply_resource_restore(
                 updated_data.get("class_resources"), restored
             )
+            if "sorcery_points" in restored:
+                sorcery_entry = applied_resources.get("sorcery_points")
+                if isinstance(sorcery_entry, dict):
+                    applied_resources["sorcery_points"] = {
+                        **sorcery_entry,
+                        "sorcerous_restoration_used": True,
+                    }
+            updated_data["class_resources"] = applied_resources
             resources_restored = restored
         if updated_data.get("rage") is not None:
             updated_data["rage"] = None
@@ -3940,11 +3966,26 @@ async def _resolve_rest(
             db, character, updated_data, rest_kind="long"
         )
         long_resources_restored: dict[str, int] | None = None
+        applied_resources = updated_data.get("class_resources")
         if long_restored:
-            updated_data["class_resources"] = _apply_resource_restore(
-                updated_data.get("class_resources"), long_restored
+            applied_resources = _apply_resource_restore(
+                applied_resources, long_restored
             )
             long_resources_restored = long_restored
+        if isinstance(applied_resources, dict):
+            sorcery_entry = applied_resources.get("sorcery_points")
+            if (
+                isinstance(sorcery_entry, dict)
+                and "sorcerous_restoration_used" in sorcery_entry
+            ):
+                applied_resources = {
+                    **applied_resources,
+                    "sorcery_points": {
+                        **sorcery_entry,
+                        "sorcerous_restoration_used": False,
+                    },
+                }
+            updated_data["class_resources"] = applied_resources
         updated_data["rage"] = None
         updated_data["dodge"] = None
         rest_events: list[Any] = []

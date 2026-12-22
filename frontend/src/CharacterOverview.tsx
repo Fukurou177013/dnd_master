@@ -85,9 +85,13 @@ function slotsText(character: CharacterSummary): string | null {
     return `Ячейки: ${slots.remaining}/${slots.total} (уровень ${slots.slot_level})`;
   }
   const entries = Object.entries(slots.slots)
-    .filter(([, value]) => value.total > 0)
+    .filter(([, value]) => value.total > 0 || value.remaining > 0)
     .sort((left, right) => Number(left[0]) - Number(right[0]))
-    .map(([level, value]) => `${level}-й: ${value.remaining}/${value.total}`);
+    .map(([level, value]) =>
+      value.total > 0
+        ? `${level}-й: ${value.remaining}/${value.total}`
+        : `${level}-й: ${value.remaining} (создана)`,
+    );
   return entries.length > 0 ? `Ячейки: ${entries.join(" · ")}` : null;
 }
 

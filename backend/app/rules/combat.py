@@ -19,12 +19,21 @@ CONCENTRATION_DC_MAX = 30
 DICE_EXPR_RE = re.compile(
     r"^(?P<count>\d+)d(?P<sides>\d+)(?:\s*(?P<sign>[+-])\s*(?P<flat>\d+))?$"
 )
+FLAT_EXPR_RE = re.compile(r"^[+-]?\d+$")
 
 CHECK_MODES = ("normal", "advantage", "disadvantage")
 
 
 def parse_dice_expression(expression: str) -> tuple[int, int, int]:
-    match = DICE_EXPR_RE.match(expression.strip().replace(" ", ""))
+    text = expression.strip().replace(" ", "")
+    if FLAT_EXPR_RE.fullmatch(text):
+        flat = int(text)
+        if abs(flat) > 1000:
+            raise CharacterRulesError(
+                f"Некорректное выражение урона: {expression}"
+            )
+        return 0, 0, flat
+    match = DICE_EXPR_RE.match(text)
     if match is None:
         raise CharacterRulesError(
             f"Некорректное выражение урона: {expression}"
@@ -354,7 +363,10 @@ def _damage_potential(damage: list[Any]) -> int:
             )
         except CharacterRulesError:
             return 0
-        potential += count * sides // 2 + 1 + flat
+        if count > 0:
+            potential += count * sides // 2 + 1 + flat
+        else:
+            potential += flat
     return potential
 
 

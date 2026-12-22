@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+
+_FENCE_RE = re.compile(
+    r"^```[A-Za-z0-9_-]*\s*\n?(.*?)\n?```\s*$",
+    re.DOTALL,
+)
 
 
 def extract_json_object(raw: str) -> dict[str, Any]:
     text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
+    fence = _FENCE_RE.match(text)
+    if fence is not None:
+        text = fence.group(1).strip()
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end == -1 or end < start:

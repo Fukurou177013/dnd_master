@@ -21,8 +21,8 @@ _STUTTER_RE = re.compile(
     r"\b([A-Za-zА-Яа-яЁё]{2,})\.{2,}\s+\1\.{2,}", re.IGNORECASE
 )
 _TRUNCATION_RE = re.compile(
-    r"\b[A-Za-zА-Яа-яЁё]{1,4}\.{2,}\s*$",
-    re.IGNORECASE | re.MULTILINE,
+    r"\b[A-Za-zА-Яа-яЁё]{1,4}\.{2,}\s*\Z",
+    re.IGNORECASE,
 )
 
 
@@ -436,10 +436,15 @@ class OpenAIEmbeddingProvider:
             )
 
         try:
-            rows: list[dict[str, Any]] = response.json()["data"]
-            rows.sort(key=lambda row: row["index"])
+            payload_data = response.json()
+            raw_rows = payload_data["data"]
+            if not isinstance(raw_rows, list):
+                raise TypeError("data embeddings не список")
+            rows: list[dict[str, Any]] = sorted(
+                raw_rows, key=lambda row: row["index"]
+            )
             vectors = [row["embedding"] for row in rows]
-        except (KeyError, TypeError, ValueError) as exc:
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ProviderUnavailableError(
                 "Embedding-провайдер вернул неожиданный ответ"
             ) from exc
@@ -449,7 +454,9 @@ class OpenAIEmbeddingProvider:
                 "Embedding-провайдер вернул неверное число векторов"
             )
         for vector in vectors:
-            if len(vector) != settings.llm_embedding_dimensions:
+            if not isinstance(vector, list) or len(vector) != (
+                settings.llm_embedding_dimensions
+            ):
                 raise ProviderUnavailableError(
                     "Размерность embeddings не совпадает с настройками"
                 )

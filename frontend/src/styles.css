@@ -951,30 +951,6 @@ select:disabled {
   margin-left: auto;
 }
 
-.check-controls {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  flex-wrap: wrap;
-}
-
-.check-controls select {
-  width: auto;
-  min-width: 8.5rem;
-}
-
-.dc-field {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  color: var(--muted);
-  font-size: 0.82rem;
-}
-
-.dc-field input {
-  width: 4.2rem;
-}
-
 .send-error {
   display: flex;
   align-items: center;

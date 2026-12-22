@@ -48,7 +48,7 @@ async def decide_inspiration(text: str, inspiration: ChatProvider) -> bool:
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "Арбитр вдохновения недоступен или вернул некорректный ответ "
-            "(model=%s): %s; награда не выдаётся (fail-open)",
+            "(model=%s): %s; награда не выдаётся, ход продолжается",
             settings.moderation_model,
             exc,
         )

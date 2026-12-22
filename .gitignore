@@ -1,6 +1,8 @@
 .venv/
 .run/
 .env
+.env.*
+!.env.example
 .kilo/skills/
 __pycache__/
 *.pyc

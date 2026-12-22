@@ -55,8 +55,8 @@ def _parse_verdict(raw: str) -> tuple[bool, str | None]:
     if not isinstance(blocked, bool):
         raise TypeError("В JSON модератора нет булева поля blocked")
     reason = parsed.get("reason")
-    if reason is not None and not isinstance(reason, str):
-        raise TypeError("Поле reason модератора должно быть строкой или null")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = None
     return blocked, reason
 
 
