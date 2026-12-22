@@ -351,6 +351,15 @@ Dwarven Resilience (сопротивление Poison и преимуществ�
 Poisoned), Stonecunning и остальные видовые особенности отложены; массового
 backfill нет — старые Dwarf пересчитываются при следующем `PATCH`.
 
+Gnomish Cunning (ROADMAP §4.5 срез 6) — видовая пассивная механика Gnome:
+преимущество на спасброски Intelligence/Wisdom/Charisma (`decide_check` получает
+`species=character.species`, `mode_source="gnomish_cunning"`; также
+save-действия монстров и спасброски персонажа с длительностью `save_ends`).
+Помеха отменяет преимущество в `normal`, спасброски существ, физические и
+смертельные спасброски, концентрация и проверки не меняются; боевой `SaveEvent`
+по-прежнему хранит один выбранный d20, новых полей API/JSONB и backfill нет;
+`Gnomish Lineage` и остальные видовые особенности отложены.
+
 Известные пробелы: ручные Skilled (нет полного каталога инструментов), Defense,
 Grappler, Magic Initiate, Two-Weapon Fighting и эпические дары отложены и
 отклоняются как ручной выбор; фиксированная Magic Initiate от Acolyte/Sage
