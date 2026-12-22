@@ -1129,6 +1129,21 @@ def _roll_attack_d20(
     return d20, (d20,)
 
 
+def _character_resistances(character: Any) -> set[str]:
+    data = _character_data(character)
+    passive = data.get("passive_effects")
+    if not isinstance(passive, dict):
+        return set()
+    raw = passive.get("resistances")
+    if not isinstance(raw, list):
+        return set()
+    return {
+        item.strip().casefold()
+        for item in raw
+        if isinstance(item, str) and item.strip()
+    }
+
+
 async def _apply_character_damage(
     db: AsyncSession,
     character: Any,
@@ -1144,13 +1159,15 @@ async def _apply_character_damage(
     временные хиты, концентрация, правила 0 хитов, снятие until_damage.
     Возвращает True, если персонаж погиб."""
     raging = isinstance(_character_data(character).get("rage"), dict)
+    resistances = _character_resistances(character)
     effective: list[tuple[DamageRoll, int]] = []
     for roll in damage_rolls:
         amount = roll.amount
-        if (
-            raging
-            and str(roll.damage_type or "").casefold() in RAGE_RESIST_TYPES
-        ):
+        damage_type = str(roll.damage_type or "").casefold()
+        resisted = damage_type in resistances or (
+            raging and damage_type in RAGE_RESIST_TYPES
+        )
+        if resisted:
             amount = amount // 2
         if amount > 0:
             effective.append((roll, amount))

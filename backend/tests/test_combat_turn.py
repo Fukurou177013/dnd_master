@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import AsyncClient
@@ -15,11 +15,13 @@ from app.models import (
     Character,
     CharacterCondition,
 )
+from app.rules.combat_events import DamageRoll
 from app.scripts.import_catalog import load_catalog
 from app.scripts.import_monsters import load_monsters
 from app.scripts.parse_catalog import CatalogRow
 from app.scripts.parse_monsters import MONSTERS_FILE, load_monsters_file
 from app.services.combat import (
+    _apply_character_damage,
     _monster_save_action,
     _tick_condition_durations,
 )
@@ -5720,3 +5722,127 @@ async def test_resourceful_survives_moderation_answer_rollback(
     metadata = message.message_metadata
     assert metadata["inspiration_awarded"] is False
     assert metadata["inspiration_applied"] is False
+
+
+def _resistance_character(
+    resistances: object = None,
+    *,
+    temp_hp: int = 0,
+    rage: dict | None = None,
+    concentration: dict | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=uuid4(),
+        name="Ariel",
+        current_hp=20,
+        max_hp=20,
+        temp_hp=temp_hp,
+        data={
+            "passive_effects": {"resistances": resistances},
+            "rage": rage,
+            "concentration": concentration,
+            "ability_modifiers": {"constitution": 0},
+            "death_saves": {
+                "successes": 0,
+                "failures": 0,
+                "stable": False,
+                "dead": False,
+            },
+        },
+    )
+
+
+async def test_passive_resistance_halves_character_damage(
+    db_session,
+) -> None:
+    async def hit(
+        damage_type: str,
+        amount: int,
+        *,
+        resistances: object = None,
+        temp_hp: int = 0,
+        rage: dict | None = None,
+    ) -> tuple[SimpleNamespace, list]:
+        character = _resistance_character(
+            resistances, temp_hp=temp_hp, rage=rage
+        )
+        events: list = []
+        await _apply_character_damage(
+            db_session,
+            character,
+            source="тест",
+            damage_rolls=[DamageRoll("1d10", amount, damage_type)],
+            events=events,
+            generator=FixedRollGenerator(),
+        )
+        return character, events
+
+    resisted, events = await hit("Poison", 9, resistances=["Poison"])
+    assert resisted.current_hp == 16
+    assert events[0].damage_amount == 4
+
+    lower, _events = await hit("poison", 9, resistances=["Poison"])
+    assert lower.current_hp == 16
+
+    untyped, _events = await hit("Poison", 9, resistances=["Fire"])
+    assert untyped.current_hp == 11
+
+    invalid, _events = await hit("Poison", 9, resistances="Poison")
+    assert invalid.current_hp == 11
+
+    invalid_list, _events = await hit(
+        "Poison", 9, resistances=[None, "", 5]
+    )
+    assert invalid_list.current_hp == 11
+
+    zero, zero_events = await hit("Poison", 1, resistances=["Poison"])
+    assert zero.current_hp == 20
+    assert zero_events == []
+
+    rounded, _events = await hit("Poison", 3, resistances=["Poison"])
+    assert rounded.current_hp == 19
+
+    absorbed, absorbed_events = await hit(
+        "Poison", 9, resistances=["Poison"], temp_hp=5
+    )
+    assert absorbed.current_hp == 20
+    assert absorbed.temp_hp == 1
+    assert absorbed_events[0].temp_hp_before == 5
+    assert absorbed_events[0].temp_hp_after == 1
+
+    plain, _events = await hit("Slashing", 9, temp_hp=5)
+    assert plain.current_hp == 16
+    assert plain.temp_hp == 0
+
+    once, _events = await hit(
+        "Slashing",
+        9,
+        resistances=["Slashing"],
+        rage={"rounds_left": 3, "damage_bonus": 2},
+    )
+    assert once.current_hp == 16
+
+
+async def test_passive_resistance_concentration_uses_reduced_damage(
+    db_session,
+) -> None:
+    character = _resistance_character(
+        ["Poison"], concentration={"name": "Bless"}
+    )
+    events: list = []
+    generator = FixedRollGenerator(d20_sequence=[1])
+    await _apply_character_damage(
+        db_session,
+        character,
+        source="тест",
+        damage_rolls=[DamageRoll("1d10", 9, "Poison")],
+        events=events,
+        generator=generator,
+    )
+    save = next(
+        event for event in events if getattr(event, "type", None) == "concentration_save"
+    )
+    assert save.dc == 10
+    assert save.damage_amount == 4
+    assert character.current_hp == 16
+    assert character.data["concentration"] is None

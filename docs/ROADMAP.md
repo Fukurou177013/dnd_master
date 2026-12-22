@@ -275,6 +275,13 @@ implementation-планом конкретной задачи (это файлы
   снимает Resourceful; короткий/отклонённый отдых награду не дают, стеков и
   новых JSONB-полей/миграций нет. Heroic Inspiration как переброс d20, Human
   Skillful/Versatile отложены.
+- Срез 8 «Пассивные сопротивления урону» — сделано (2026-12-22):
+  `_apply_character_damage` читает `data.passive_effects.resistances` (канон
+  Poison у Dwarf/Green Dragonborn/Abyssal Tiefling) и делит подходящий
+  `DamageRoll` пополам с округлением вниз до временных хитов, концентрации и
+  правил 0 хитов; сравнение типов без учёта регистра, одно деление с яростью,
+  нулевой effective-ролл не создаёт событие; только персонаж, не существа;
+  Dwarven Resilience против Poisoned и иммунитеты отложены.
 - Остальные ресурсы классов: Eldritch Invocations, подклассовые способности,
   Wild Shape Druid, Favored Enemy Ranger, Action Surge — арбитрские/отложены
   (в `data.class_resources` их нет).
